@@ -1,0 +1,3418 @@
+use crate::model::{Category, CategoryStats, CleanItem, CleanTarget, DiskSnapshot, WorkerEvent};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use walkdir::WalkDir;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    DeleteFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, RemoveDirectoryW,
+    SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHQUERYRBINFO,
+};
+
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(30);
+const MIN_DUP_BYTES: u64 = 1_048_576; // 1 MB
+const MIN_INSTALLER_BYTES: u64 = 1_048_576; // 1 MB
+
+struct FindHandle(HANDLE);
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+}
+
+pub fn is_reparse_or_cloud_only(attrs: u32) -> bool {
+    (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN))
+        != 0
+}
+
+#[inline]
+fn is_auth_or_session_segment_bytes(seg_lower: &[u8]) -> bool {
+    matches!(
+        seg_lower,
+        b"cookies"
+            | b"cookies-journal"
+            | b"login data"
+            | b"login data for account"
+            | b"web data"
+            | b"local storage"
+            | b"session storage"
+            | b"indexeddb"
+            | b"sessions"
+            | b"session"
+            | b"preferences"
+            | b"secure preferences"
+            | b"local state"
+            | b"bookmarks"
+            | b"history"
+            | b"extension state"
+            | b"extensions"
+            | b"extension rules"
+            | b"extension scripts"
+            | b"dnr extension rules"
+            | b"local extension settings"
+            | b"sync extension settings"
+            | b"managed extension settings"
+            | b"service worker"
+            | b"shared dictionary"
+            | b"webstorage"
+            | b"web applications"
+            | b"component_crx_cache"
+            | b"extensions_crx_cache"
+            | b"scriptcache"
+            | b"cachestorage"
+            | b"sync data"
+            | b"accounts"
+            | b"key4.db"
+            | b"key3.db"
+            | b"logins.json"
+            | b"cookies.sqlite"
+            | b"places.sqlite"
+            | b"cert9.db"
+            | b"webappsstore.sqlite"
+            | b"zalo.db"
+            | b"tdata"
+            | b"auth"
+            | b"token"
+            | b"tokens"
+            | b"credentials"
+            | b"vault"
+            | b"wallet"
+            | b"keystore"
+    ) || seg_lower.starts_with(b"cookies.sqlite")
+        || seg_lower.starts_with(b"places.sqlite")
+        || seg_lower.starts_with(b"webappsstore.sqlite")
+        || seg_lower.starts_with(b"login data")
+        || seg_lower.starts_with(b"zalo.db")
+}
+
+#[inline]
+fn is_auth_or_session_segment_u16(name: &[u16]) -> bool {
+    if name.len() > 64 {
+        let s = String::from_utf16_lossy(name).to_ascii_lowercase();
+        return is_auth_or_session_segment_bytes(s.as_bytes());
+    }
+    let mut lower = [0u8; 64];
+    for (i, &w) in name.iter().enumerate() {
+        if w > 0x7F {
+            return false;
+        }
+        lower[i] = (w as u8).to_ascii_lowercase();
+    }
+    is_auth_or_session_segment_bytes(&lower[..name.len()])
+}
+
+/// Hard denylist ensuring browser/social logins, cookies, tokens, and session DBs are NEVER deleted.
+pub fn contains_auth_or_session_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if is_auth_or_session_segment_bytes(s.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn query_disk_space(root: &str) -> Option<(u64, u64, u64)> {
+    let wide = to_wide_null(root);
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok != 0 && total > 0 {
+        Some((total, total.saturating_sub(total_free), free_avail))
+    } else {
+        None
+    }
+}
+
+pub fn list_fixed_drives() -> Vec<String> {
+    const DRIVE_FIXED: u32 = 3;
+    let profile_letter = std::env::var_os("USERPROFILE").and_then(|p| {
+        let s = p.to_string_lossy();
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            Some((bytes[0] as char).to_ascii_uppercase())
+        } else {
+            None
+        }
+    });
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    for idx in 0..26u32 {
+        if (mask & (1 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx as u8) as char;
+        let root = format!("{letter}:\\");
+        let wide = to_wide_null(&root);
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if dtype == DRIVE_FIXED && query_disk_space(&root).is_some() {
+            drives.push((letter, root));
+        }
+    }
+
+    if let Some(os_l) = profile_letter {
+        drives.sort_by_key(|(l, _)| if *l == os_l { (0u8, *l) } else { (1u8, *l) });
+    }
+    drives.into_iter().map(|(_, r)| r).collect()
+}
+
+pub fn query_recycle_bin(root: &str) -> (u64, u64) {
+    let wide = to_wide_null(root);
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let hr = unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) };
+    if hr == 0 {
+        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn empty_recycle_bin_api(root: &str) {
+    let wide = to_wide_null(root);
+    unsafe {
+        SHEmptyRecycleBinW(
+            std::ptr::null_mut(),
+            wide.as_ptr(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        );
+    }
+}
+
+#[cfg(test)]
+pub fn parse_recycle_i_file(data: &[u8]) -> Option<String> {
+    if data.len() < 28 {
+        return None;
+    }
+    let version = u64::from_le_bytes(data[0..8].try_into().ok()?);
+    let path_offset = match version {
+        1 => 24,
+        2 => {
+            if data.len() < 32 {
+                return None;
+            }
+            28
+        }
+        _ => return None,
+    };
+    let u16_slice: Vec<u16> = data[path_offset..]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    if u16_slice.is_empty() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&u16_slice);
+    full.rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or(Some(full))
+}
+
+fn normalize_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn normalize_str_key_into(s: &str, out: &mut String) {
+    out.clear();
+    out.reserve(s.len());
+    for b in s.bytes() {
+        out.push(if b == b'/' {
+            '\\'
+        } else {
+            (b as char).to_ascii_lowercase()
+        });
+    }
+    while out.ends_with('\\') {
+        out.pop();
+    }
+}
+
+pub fn shorten_path_str(s: &str, user_profile: Option<&Path>) -> String {
+    if let Some(up) = user_profile {
+        let up_s = up.to_string_lossy();
+        let up_norm = up_s.trim_end_matches(['\\', '/']);
+        if s.len() >= up_norm.len()
+            && s[..up_norm.len()].eq_ignore_ascii_case(up_norm)
+            && (s.len() == up_norm.len()
+                || matches!(s.as_bytes()[up_norm.len()], b'\\' | b'/'))
+        {
+            let rest = &s[up_norm.len()..];
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            return format!("~{rest}");
+        }
+    }
+    s.to_owned()
+}
+
+fn is_universal_cache_dirname(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "cache"
+            | "cache_data"
+            | "code cache"
+            | "gpucache"
+            | "dawncache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "grshadercache"
+            | "shadercache"
+            | "cacheddata"
+            | "cachedextensionvsixs"
+            | "cache2"
+            | "startupcache"
+            | "jumplistcache"
+            | "shader-cache"
+            | "htmlcache"
+            | "media cache"
+            | "browsermetrics"
+            | "imagecache"
+            | "stickercache"
+            | "mediacache"
+            | "squirreltemp"
+    )
+}
+
+fn discover_dynamic_caches_under(parent: &Path, out: &mut Vec<PathBuf>) {
+    if !parent.is_dir() {
+        return;
+    }
+    let iter = WalkDir::new(parent)
+        .min_depth(1)
+        .max_depth(6)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return false;
+            }
+            let p = e.path();
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if is_reparse_or_cloud_only(meta.file_attributes()) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            let name_lower = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if contains_auth_or_session_path(p) {
+                return false;
+            }
+            if e.depth() == 2 && name_lower == "windows" {
+                if p.parent()
+                    .and_then(|pr| pr.file_name())
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("microsoft"))
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            if name_lower == "sccache" {
+                return false;
+            }
+            if is_universal_cache_dirname(&name_lower)
+                || (e.depth() == 1 && name_lower.ends_with("-updater"))
+                || (name_lower == "reports"
+                    && p.parent()
+                        .and_then(|pr| pr.file_name())
+                        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("crashpad"))
+                        .unwrap_or(false))
+            {
+                out.push(p.to_path_buf());
+                return false;
+            }
+            true
+        });
+
+    for _ in iter {}
+}
+
+fn is_file_in_use(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    match OpenOptions::new().read(true).write(true).share_mode(0).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(e.raw_os_error(), Some(32 | 33)),
+    }
+}
+
+pub fn is_browser_cache_in_use(cache_dir: &Path) -> bool {
+    let leaf = cache_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        leaf.as_str(),
+        "reports" | "browsermetrics" | "crashes" | "logs" | "log" | "temp"
+    ) {
+        return false;
+    }
+
+    let cache_data = cache_dir.join("Cache_Data");
+    for base in [cache_dir, cache_data.as_path()] {
+        for fname in ["data_0", "index", "the-real-index", "LOCK"] {
+            if is_file_in_use(&base.join(fname)) {
+                return true;
+            }
+        }
+    }
+
+    for anc in cache_dir.ancestors().skip(1).take(4) {
+        if is_file_in_use(&anc.join("lockfile")) || is_file_in_use(&anc.join("parent.lock")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    candidates.retain(|p| {
+        p.is_dir()
+            && !contains_auth_or_session_path(p)
+            && !is_browser_cache_in_use(p)
+            && fs::symlink_metadata(p)
+                .map(|m| !is_reparse_or_cloud_only(m.file_attributes()))
+                .unwrap_or(false)
+    });
+    candidates.sort_by_key(|p| p.as_os_str().len());
+    let mut claimed = HashSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        let key = normalize_key(&p);
+        if !has_claimed_or_excluded(&key, &claimed) {
+            claimed.insert(key);
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub fn discover_safe_cache_roots(
+    user_profile: &Path,
+    local_appdata: &Path,
+    appdata: &Path,
+    drive_root: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        local_appdata.join("Temp"),
+        local_appdata.join("CrashDumps"),
+        local_appdata.join("SquirrelTemp"),
+        local_appdata.join("cache"),
+        local_appdata.join("D3DSCache"),
+        local_appdata.join("NVIDIA").join("DXCache"),
+        local_appdata.join("NVIDIA").join("GLCache"),
+        local_appdata.join("NVIDIA Corporation").join("NV_Cache"),
+        local_appdata.join("AMD").join("DxCache"),
+        local_appdata.join("AMD").join("GLCache"),
+        local_appdata.join("Intel").join("ShaderCache"),
+        local_appdata.join("Spotify").join("Data"),
+        local_appdata.join("Spotify").join("Browser"),
+        local_appdata.join("Steam").join("htmlcache"),
+        local_appdata.join("Steam").join("appcache").join("httpcache"),
+        local_appdata.join("DiscordPhoenix").join("crashes"),
+        local_appdata.join("DiscordPhoenix").join("logs"),
+        local_appdata.join("Microsoft").join("Windows").join("INetCache"),
+        local_appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("WER")
+            .join("ReportArchive"),
+        local_appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("WER")
+            .join("ReportQueue"),
+        user_profile.join(".cache"),
+        user_profile.join(".thumbnails"),
+        PathBuf::from(format!("{drive_root}Windows\\Temp")),
+        PathBuf::from(format!("{drive_root}Windows\\Logs")),
+        PathBuf::from(format!("{drive_root}Windows\\Panther")),
+        PathBuf::from(format!("{drive_root}Windows\\Prefetch")),
+        PathBuf::from(format!("{drive_root}Windows\\Minidump")),
+        PathBuf::from(format!("{drive_root}Windows\\LiveKernelReports")),
+        PathBuf::from(format!("{drive_root}Windows\\SoftwareDistribution\\Download")),
+        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportArchive")),
+        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportQueue")),
+        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\Temp")),
+        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\DeliveryOptimization\\Cache")),
+        PathBuf::from(format!("{drive_root}Windows\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache")),
+        PathBuf::from(format!("{drive_root}Program Files (x86)\\Google\\GoogleUpdater\\crx_cache")),
+        PathBuf::from(format!("{drive_root}Program Files\\Google\\GoogleUpdater\\crx_cache")),
+        local_appdata.join("Google").join("GoogleUpdater").join("crx_cache"),
+        PathBuf::from(format!("{drive_root}Program Files (x86)\\Google\\Update\\Download")),
+        PathBuf::from(format!("{drive_root}Program Files\\Google\\Update\\Download")),
+        local_appdata.join("Google").join("Update").join("Download"),
+        PathBuf::from(format!("{drive_root}Program Files (x86)\\Microsoft\\EdgeUpdate\\Download")),
+        PathBuf::from(format!("{drive_root}Program Files\\Microsoft\\EdgeUpdate\\Download")),
+        local_appdata.join("Microsoft").join("EdgeUpdate").join("Download"),
+    ];
+
+    for zalo_base in [
+        local_appdata.join("ZaloPC"),
+        appdata.join("ZaloData"),
+        local_appdata.join("Zalo"),
+    ] {
+        for leaf in [
+            "Cache",
+            "GPUCache",
+            "Code Cache",
+            "DawnCache",
+            "ImageCache",
+            "StickerCache",
+            "MediaCache",
+            "Temp",
+            "Log",
+            "Logs",
+        ] {
+            candidates.push(zalo_base.join(leaf));
+        }
+    }
+
+    discover_dynamic_caches_under(local_appdata, &mut candidates);
+    discover_dynamic_caches_under(appdata, &mut candidates);
+
+    finalize_non_nested_roots(candidates)
+}
+
+pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathBuf, u64)> {
+    let mut out = Vec::new();
+    let Ok(app_dirs) = fs::read_dir(local_appdata) else {
+        return out;
+    };
+    for entry in app_dirs.flatten() {
+        let app_dir = entry.path();
+        if !app_dir.is_dir() {
+            continue;
+        }
+        let packages_dir = app_dir.join("packages");
+        if !packages_dir.is_dir() {
+            continue;
+        }
+        if let Ok(m) = fs::symlink_metadata(&packages_dir) {
+            if is_reparse_or_cloud_only(m.file_attributes()) {
+                continue;
+            }
+        }
+        let app_name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(pkg_entries) = fs::read_dir(&packages_dir) else {
+            continue;
+        };
+        for f in pkg_entries.flatten() {
+            let fp = f.path();
+            let Ok(meta) = fs::symlink_metadata(&fp) else {
+                continue;
+            };
+            if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_file() {
+                continue;
+            }
+            let is_nupkg = fp
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("nupkg"))
+                .unwrap_or(false);
+            if is_nupkg && meta.len() > 0 && !contains_auth_or_session_path(&fp) {
+                out.push((app_name.clone(), fp, meta.len()));
+            }
+        }
+    }
+    out
+}
+
+pub fn discover_clearable_dev_cache_roots(
+    user_profile: &Path,
+    local_appdata: &Path,
+    appdata: &Path,
+) -> Vec<PathBuf> {
+    let candidates = vec![
+        local_appdata.join("Mozilla").join("sccache"),
+        user_profile.join(".cargo").join("registry").join("cache"),
+        user_profile.join(".cargo").join("registry").join("src"),
+        user_profile.join(".cargo").join("git").join("checkouts"),
+        user_profile.join(".rustup").join("downloads"),
+        user_profile.join(".rustup").join("tmp"),
+        user_profile.join(".gradle").join("caches"),
+        user_profile.join(".gradle").join("wrapper").join("dists"),
+        user_profile.join(".gradle").join("daemon"),
+        user_profile.join(".nuget").join("packages"),
+        user_profile.join(".m2").join("repository"),
+        user_profile.join(".npm").join("_cacache"),
+        user_profile.join(".conda").join("pkgs"),
+        user_profile.join("go").join("pkg").join("mod").join("cache"),
+        local_appdata.join("pip").join("Cache"),
+        local_appdata.join("uv").join("cache"),
+        local_appdata.join("npm-cache"),
+        appdata.join("npm-cache"),
+        local_appdata.join("Yarn").join("Cache"),
+        local_appdata.join("pnpm").join("store"),
+        local_appdata.join("pnpm-cache"),
+        local_appdata.join("NuGet").join("v3-cache"),
+        local_appdata.join("go-build"),
+        local_appdata.join("bun").join("install").join("cache"),
+        user_profile.join(".bun").join("install").join("cache"),
+        local_appdata.join("ms-playwright"),
+        local_appdata.join("electron").join("Cache"),
+        local_appdata.join("electron-builder").join("Cache"),
+        local_appdata.join("node-gyp").join("Cache"),
+        local_appdata.join("pypoetry").join("Cache"),
+        local_appdata.join("ruff").join("cache"),
+        local_appdata.join("deno").join("deps"),
+        local_appdata.join("deno").join("gen"),
+        // Safe AI & model caches (never chats, brain artifacts, auth, or user models)
+        user_profile.join(".cache").join("huggingface"),
+        user_profile.join(".cache").join("torch"),
+        user_profile.join(".cache").join("whisper"),
+        user_profile.join(".cache").join("ms-playwright"),
+        local_appdata.join("huggingface").join("hub"),
+        local_appdata.join("torch"),
+        local_appdata.join("Ollama").join("updates"),
+        user_profile.join(".gemini").join("cache"),
+        user_profile.join(".gemini").join("tmp"),
+        user_profile.join(".gemini").join("logs"),
+        user_profile.join(".codex").join("cache"),
+        user_profile.join(".codex").join(".tmp"),
+        user_profile.join(".codex").join("tmp"),
+        user_profile.join(".claude").join("debug"),
+        user_profile.join(".claude").join("cache"),
+    ];
+    finalize_non_nested_roots(candidates)
+}
+
+pub fn classify_cache_category(path: &Path, is_dev_cache: bool) -> Category {
+    if is_dev_cache {
+        return Category::Developer;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("-updater")
+        || lower.contains("googleupdater")
+        || lower.contains("\\google\\update\\download")
+        || lower.contains("edgeupdate")
+        || lower.contains("squirreltemp")
+        || lower.contains("softwaredistribution")
+        || lower.contains("deliveryoptimization")
+    {
+        return Category::Installers;
+    }
+    if lower.contains("\\code\\")
+        || lower.contains("\\cursor\\")
+        || lower.contains("\\antigravity")
+        || lower.contains("\\codex")
+        || lower.ends_with("\\.cache")
+        || lower.ends_with("\\appdata\\local\\cache")
+    {
+        return Category::Developer;
+    }
+    if [
+        "\\google\\chrome",
+        "\\microsoft\\edge",
+        "\\bravesoftware",
+        "\\opera",
+        "\\vivaldi",
+        "\\helium",
+        "\\imput\\",
+        "\\mozilla\\firefox",
+        "\\zen\\",
+        "\\floorp",
+        "\\waterfox",
+        "\\coccoc",
+        "\\arc\\",
+        "\\zalo",
+        "\\discord",
+        "\\telegram",
+        "\\ayugram",
+        "\\messenger",
+        "\\slack",
+        "\\whatsapp",
+        "\\teams",
+        "\\steam\\htmlcache",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Category::SocialBrowser;
+    }
+    if [
+        "\\spotify\\",
+        "\\.thumbnails",
+        "\\adobe",
+        "\\capcut",
+        "\\obs",
+        "\\davinci",
+        "\\blender",
+        "\\steam\\appcache\\httpcache",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Category::Media;
+    }
+    Category::Caches
+}
+
+fn is_social_or_browser_app_dirname(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "google"
+            | "imput"
+            | "mozilla"
+            | "bravesoftware"
+            | "opera software"
+            | "vivaldi"
+            | "zalopc"
+            | "zalodata"
+            | "zalo"
+            | "discord"
+            | "discordphoenix"
+            | "telegram desktop"
+            | "ayugram"
+            | "whatsapp"
+            | "slack"
+            | "coccoc"
+            | "arc"
+            | "zen"
+            | "edge"
+    )
+}
+
+fn cache_display_label(path: &Path, local_appdata: &Path, appdata: &Path) -> String {
+    let lower_full = path.to_string_lossy().to_ascii_lowercase();
+    if lower_full.contains("googleupdater") || lower_full.contains("\\google\\update\\") {
+        return "GoogleUpdater".to_string();
+    }
+    if lower_full.contains("edgeupdate") {
+        return "EdgeUpdate".to_string();
+    }
+    if lower_full.contains("deliveryoptimization") || lower_full.contains("softwaredistribution") {
+        return "Windows Update".to_string();
+    }
+    if lower_full.contains("\\windows\\logs") {
+        return "Windows Logs".to_string();
+    }
+    if lower_full.contains("\\windows\\prefetch") {
+        return "Prefetch".to_string();
+    }
+    if lower_full.contains("\\windows\\panther") {
+        return "Setup Logs".to_string();
+    }
+    if lower_full.contains("\\windows\\minidump")
+        || lower_full.contains("livekernelreports")
+        || lower_full.contains("\\wer\\")
+        || lower_full.ends_with("\\crashdumps")
+    {
+        return "Crash Dumps".to_string();
+    }
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if is_universal_cache_dirname(&lower)
+        || matches!(
+            lower.as_str(),
+            "data" | "browser" | "reports" | "crashes" | "logs" | "log" | "download"
+        )
+    {
+        for base in [local_appdata, appdata] {
+            if let Ok(rel) = path.strip_prefix(base) {
+                if let Some(first) = rel.components().next() {
+                    let app_name = first.as_os_str().to_string_lossy().into_owned();
+                    if !app_name.is_empty() {
+                        return if app_name.eq_ignore_ascii_case("imput") {
+                            "Helium".to_string()
+                        } else {
+                            app_name
+                        };
+                    }
+                }
+            }
+        }
+        if lower == "download" {
+            return "Windows Update".to_string();
+        }
+        if let Some(parent) = path.parent().and_then(|p| p.file_name()) {
+            return parent.to_string_lossy().into_owned();
+        }
+    }
+    name
+}
+
+#[cfg(test)]
+pub fn is_within_whitelisted_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let p_key = normalize_key(path);
+    roots.iter().any(|root| {
+        let r_key = normalize_key(root);
+        p_key == r_key || p_key.starts_with(&format!("{r_key}\\"))
+    })
+}
+
+#[inline]
+fn is_installer_ext_bytes(ext_lower: &[u8]) -> bool {
+    matches!(
+        ext_lower,
+        b"exe" | b"msi" | b"msix" | b"msp" | b"iso" | b"appx" | b"appxbundle" | b"cab" | b"nupkg"
+    )
+}
+
+#[inline]
+fn classify_extension_bytes(ext_lower: &[u8]) -> Category {
+    match ext_lower {
+        b"jpg" | b"jpeg" | b"png" | b"gif" | b"webp" | b"heic" | b"heif" | b"bmp"
+        | b"tiff" | b"tif" | b"raw" | b"cr2" | b"nef" | b"arw" | b"dng" | b"svg"
+        | b"avif" | b"ico" | b"mp4" | b"mov" | b"mkv" | b"avi" | b"wmv" | b"webm"
+        | b"m4v" | b"flv" | b"mpg" | b"mpeg" | b"ts" | b"mp3" | b"wav" | b"flac"
+        | b"aac" | b"m4a" | b"ogg" | b"opus" | b"wma" | b"aiff" | b"mid" | b"midi" => {
+            Category::Media
+        }
+        b"exe" | b"msi" | b"msix" | b"appx" | b"dll" | b"sys" | b"pak" | b"asar"
+        | b"bin" | b"dat" | b"db" | b"sqlite" | b"sqlite3" | b"ldb" | b"vdf"
+        | b"nupkg" | b"vhdx" => Category::Apps,
+        b"rs" | b"py" | b"js" | b"tsbuildinfo" | b"tsx" | b"jsx" | b"c" | b"cpp"
+        | b"h" | b"hpp" | b"go" | b"java" | b"cs" | b"rlib" | b"rmeta" | b"pdb"
+        | b"obj" | b"lib" | b"wasm" => Category::Developer,
+        _ => Category::Documents,
+    }
+}
+
+#[cfg(test)]
+pub fn classify_extension(ext: &str) -> Category {
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return Category::Documents;
+    }
+    let mut lower = [0u8; 16];
+    for (i, &b) in bytes.iter().enumerate() {
+        lower[i] = b.to_ascii_lowercase();
+    }
+    classify_extension_bytes(&lower[..bytes.len()])
+}
+
+#[inline]
+fn classify_file_u16(name: &[u16], len: u64, in_downloads: bool) -> (Category, bool) {
+    let Some(dot) = name.iter().rposition(|&c| c == b'.' as u16) else {
+        return (Category::Documents, false);
+    };
+    let ext = &name[dot + 1..];
+    if ext.is_empty() || ext.len() > 16 {
+        return (Category::Documents, false);
+    }
+    let mut lower = [0u8; 16];
+    for (i, &w) in ext.iter().enumerate() {
+        if w > 0x7F {
+            return (Category::Documents, false);
+        }
+        lower[i] = (w as u8).to_ascii_lowercase();
+    }
+    let ext_slice = &lower[..ext.len()];
+    if in_downloads && len >= MIN_INSTALLER_BYTES && is_installer_ext_bytes(ext_slice) {
+        return (Category::Installers, true);
+    }
+    (classify_extension_bytes(ext_slice), false)
+}
+
+#[inline]
+fn is_dev_dir_name_u16(name: &[u16]) -> bool {
+    if name.len() < 4 || name.len() > 12 {
+        return false;
+    }
+    let mut lower = [0u8; 12];
+    for (i, &w) in name.iter().enumerate() {
+        if w > 0x7F {
+            return false;
+        }
+        lower[i] = (w as u8).to_ascii_lowercase();
+    }
+    matches!(
+        &lower[..name.len()],
+        b"node_modules"
+            | b"target"
+            | b".git"
+            | b".venv"
+            | b"venv"
+            | b"__pycache__"
+            | b".next"
+            | b".gradle"
+    )
+}
+
+/// Builds a `\\?\<dir>\*\0` UTF-16 pattern for `FindFirstFileExW` without `MAX_PATH` limits.
+pub fn build_extended_search_pattern(dir: &str, buf: &mut Vec<u16>) {
+    buf.clear();
+    let trimmed = dir.trim_end_matches(['\\', '/']);
+    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
+        for b in br"\\?\" {
+            buf.push(*b as u16);
+        }
+    }
+    for w in trimmed.encode_utf16() {
+        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
+    }
+    buf.push(b'\\' as u16);
+    buf.push(b'*' as u16);
+    buf.push(0);
+}
+
+const MARKER_CARGO_OR_POM: u8 = 1 << 0;
+const MARKER_PACKAGE_JSON: u8 = 1 << 1;
+const MARKER_GRADLE_OR_CMAKE: u8 = 1 << 2;
+const MARKER_PYTHON: u8 = 1 << 3;
+const MARKER_DOTNET: u8 = 1 << 4;
+const MARKER_ASAR: u8 = 1 << 5;
+
+#[inline]
+fn ends_with_ignore_ascii_case_u16(name: &[u16], suffix_lower: &[u8]) -> bool {
+    if name.len() < suffix_lower.len() {
+        return false;
+    }
+    let tail = &name[name.len() - suffix_lower.len()..];
+    for (&w, &sb) in tail.iter().zip(suffix_lower.iter()) {
+        if w > 0x7F || (w as u8).to_ascii_lowercase() != sb {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn update_dir_markers_u16(name: &[u16], markers: &mut u8) {
+    if ends_with_ignore_ascii_case_u16(name, b".asar") {
+        *markers |= MARKER_ASAR;
+    }
+    if ends_with_ignore_ascii_case_u16(name, b".csproj")
+        || ends_with_ignore_ascii_case_u16(name, b".fsproj")
+        || ends_with_ignore_ascii_case_u16(name, b".sln")
+    {
+        *markers |= MARKER_DOTNET;
+    }
+    if name.len() < 6 || name.len() > 17 {
+        return;
+    }
+    let mut lower = [0u8; 17];
+    for (i, &w) in name.iter().enumerate() {
+        if w > 0x7F {
+            return;
+        }
+        lower[i] = (w as u8).to_ascii_lowercase();
+    }
+    match &lower[..name.len()] {
+        b"cargo.toml" | b"pom.xml" => *markers |= MARKER_CARGO_OR_POM,
+        b"package.json" => *markers |= MARKER_PACKAGE_JSON,
+        b"build.gradle" | b"build.gradle.kts" | b"settings.gradle" | b"settings.gradle.kts"
+        | b"cmakelists.txt" => *markers |= MARKER_GRADLE_OR_CMAKE,
+        b"pyproject.toml" | b"requirements.txt" | b"setup.py" => *markers |= MARKER_PYTHON,
+        _ => {}
+    }
+}
+
+pub fn is_app_bundle_path(dir_path: &str) -> bool {
+    let lower = dir_path.to_ascii_lowercase();
+    lower.contains("\\resources\\app")
+        || lower.contains(".asar.unpacked")
+        || lower.contains("\\program files")
+        || lower.contains("\\appdata\\")
+        || lower.contains("\\.gemini\\")
+        || lower.contains("\\.vscode")
+        || lower.contains("\\.cursor\\")
+        || lower.contains("\\.antigravity")
+}
+
+pub fn is_verified_build_subdir(name_lower: &str, markers: u8) -> bool {
+    if (markers & MARKER_ASAR) != 0 {
+        return false;
+    }
+    match name_lower {
+        "target" => (markers & MARKER_CARGO_OR_POM) != 0,
+        "node_modules" | ".next" | ".nuxt" | ".svelte-kit" | ".turbo" | ".vite"
+        | ".parcel-cache" | "dist" => (markers & MARKER_PACKAGE_JSON) != 0,
+        ".gradle" | "build" => (markers & MARKER_GRADLE_OR_CMAKE) != 0,
+        ".venv" | "venv" => (markers & MARKER_PYTHON) != 0,
+        "__pycache__" => true,
+        "obj" => (markers & MARKER_DOTNET) != 0,
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+struct DirTask {
+    path: String,
+    fixed_cat: Option<Category>,
+    clearable_cat: Option<Category>,
+    collect_dups: bool,
+    in_downloads: bool,
+    detect_build_dirs: bool,
+    top_bucket: Option<usize>,
+    bucket_cat: Option<Category>,
+    clean_bucket: Option<usize>,
+    dynamic_clean_bytes: Option<Arc<AtomicU64>>,
+}
+
+struct WorkQueue {
+    tasks: Vec<DirTask>,
+    active: usize,
+    done: bool,
+}
+
+struct TopBucket {
+    cat: Category,
+    label: String,
+    bytes: AtomicU64,
+}
+
+struct CleanBucket {
+    category: Category,
+    path: PathBuf,
+    bytes: AtomicU64,
+}
+
+struct DynamicCleanBucket {
+    category: Category,
+    path: PathBuf,
+    label: String,
+    bytes: Arc<AtomicU64>,
+}
+
+struct ScanShared {
+    cat_bytes: [AtomicU64; 9],
+    cat_counts: [AtomicU64; 9],
+    clearable_by_cat: [AtomicU64; 9],
+    top_buckets: Vec<TopBucket>,
+    clean_buckets: Vec<CleanBucket>,
+    dynamic_clean_buckets: Mutex<Vec<DynamicCleanBucket>>,
+    claimed_files: HashSet<String>,
+    dup_candidates: Mutex<Vec<(u64, String, Category)>>,
+    installer_files: Mutex<Vec<(u64, String)>>,
+    dir_exclusions: HashSet<String>,
+    queue: Mutex<WorkQueue>,
+    cv: Condvar,
+    latest_dir: Mutex<String>,
+    last_path_ms: AtomicU64,
+    start: Instant,
+    user_profile: PathBuf,
+}
+
+struct Scratch {
+    pattern: Vec<u16>,
+    child_name: String,
+    child_path: String,
+    key: String,
+    sub_tasks: Vec<DirTask>,
+    sub_names_lower: Vec<String>,
+    local_dups: Vec<(u64, String, Category)>,
+    local_installers: Vec<(u64, String)>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            pattern: Vec::with_capacity(512),
+            child_name: String::with_capacity(128),
+            child_path: String::with_capacity(512),
+            key: String::with_capacity(512),
+            sub_tasks: Vec::with_capacity(64),
+            sub_names_lower: Vec::with_capacity(64),
+            local_dups: Vec::with_capacity(32),
+            local_installers: Vec::with_capacity(16),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
+
+fn scan_single_dir(
+    task: &DirTask,
+    shared: &ScanShared,
+    cancel: &AtomicBool,
+    scratch: &mut Scratch,
+) {
+    let dir_trimmed = task.path.trim_end_matches(['\\', '/']);
+    build_extended_search_pattern(dir_trimmed, &mut scratch.pattern);
+
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            scratch.pattern.as_ptr(),
+            FindExInfoBasic,
+            (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return;
+    }
+    let _guard = FindHandle(handle);
+
+    let mut local_bytes = [0u64; 9];
+    let mut local_counts = [0u64; 9];
+    let mut local_clearable = [0u64; 9];
+    let mut local_top_bytes: u64 = 0;
+    let mut local_clean_bytes: u64 = 0;
+    let mut local_dyn_bytes: u64 = 0;
+    let mut dir_markers: u8 = 0;
+    let track_markers = task.detect_build_dirs;
+    scratch.sub_tasks.clear();
+    scratch.sub_names_lower.clear();
+    scratch.local_dups.clear();
+    scratch.local_installers.clear();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let attrs = find_data.dwFileAttributes;
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_u16 = &find_data.cFileName[..name_len];
+
+        let is_dot = (name_len == 1 && name_u16[0] == b'.' as u16)
+            || (name_len == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
+
+        if !is_dot && !is_reparse_or_cloud_only(attrs) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                scratch.child_name.clear();
+                for c in std::char::decode_utf16(name_u16.iter().copied()) {
+                    scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
+                }
+                scratch.child_path.clear();
+                scratch.child_path.push_str(dir_trimmed);
+                scratch.child_path.push('\\');
+                scratch.child_path.push_str(&scratch.child_name);
+
+                normalize_str_key_into(&scratch.child_path, &mut scratch.key);
+                if !shared.dir_exclusions.contains(&scratch.key) {
+                    let is_dev_sub = task.fixed_cat.is_none() && is_dev_dir_name_u16(name_u16);
+                    let next_fixed = if task.fixed_cat.is_some() {
+                        task.fixed_cat
+                    } else if is_dev_sub {
+                        Some(Category::Developer)
+                    } else {
+                        None
+                    };
+                    if track_markers {
+                        scratch
+                            .sub_names_lower
+                            .push(scratch.child_name.to_ascii_lowercase());
+                    }
+                    scratch.sub_tasks.push(DirTask {
+                        path: scratch.child_path.clone(),
+                        fixed_cat: next_fixed,
+                        clearable_cat: task.clearable_cat,
+                        collect_dups: task.collect_dups && !is_dev_sub,
+                        in_downloads: task.in_downloads && !is_dev_sub,
+                        detect_build_dirs: task.detect_build_dirs && !is_dev_sub,
+                        top_bucket: task.top_bucket,
+                        bucket_cat: task.bucket_cat,
+                        clean_bucket: task.clean_bucket,
+                        dynamic_clean_bytes: task.dynamic_clean_bytes.clone(),
+                    });
+                }
+            } else {
+                if track_markers {
+                    update_dir_markers_u16(name_u16, &mut dir_markers);
+                }
+
+                let mut skip_claimed = false;
+                if !shared.claimed_files.is_empty()
+                    && ends_with_ignore_ascii_case_u16(name_u16, b".nupkg")
+                {
+                    scratch.child_name.clear();
+                    for c in std::char::decode_utf16(name_u16.iter().copied()) {
+                        scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
+                    }
+                    scratch.child_path.clear();
+                    scratch.child_path.push_str(dir_trimmed);
+                    scratch.child_path.push('\\');
+                    scratch.child_path.push_str(&scratch.child_name);
+                    normalize_str_key_into(&scratch.child_path, &mut scratch.key);
+                    if shared.claimed_files.contains(&scratch.key) {
+                        skip_claimed = true;
+                    }
+                }
+
+                if !skip_claimed {
+                    let len =
+                        ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+                    let (cat, is_dl_installer) = if let Some(c) = task.fixed_cat {
+                        (c, false)
+                    } else {
+                        classify_file_u16(name_u16, len, task.in_downloads)
+                    };
+                    let idx = cat.index();
+                    local_bytes[idx] = local_bytes[idx].saturating_add(len);
+                    local_counts[idx] = local_counts[idx].saturating_add(1);
+                    if let Some(cc) = task.clearable_cat {
+                        local_clearable[cc.index()] =
+                            local_clearable[cc.index()].saturating_add(len);
+                    }
+                    if is_dl_installer {
+                        local_clearable[Category::Installers.index()] =
+                            local_clearable[Category::Installers.index()].saturating_add(len);
+                    }
+                    if task.bucket_cat == Some(cat) {
+                        local_top_bytes = local_top_bytes.saturating_add(len);
+                    }
+                    if task.clean_bucket.is_some() {
+                        local_clean_bytes = local_clean_bytes.saturating_add(len);
+                    }
+                    if task.dynamic_clean_bytes.is_some() {
+                        local_dyn_bytes = local_dyn_bytes.saturating_add(len);
+                    }
+                    if is_dl_installer || (task.collect_dups && len >= MIN_DUP_BYTES) {
+                        scratch.child_name.clear();
+                        for c in std::char::decode_utf16(name_u16.iter().copied()) {
+                            scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
+                        }
+                        scratch.child_path.clear();
+                        scratch.child_path.push_str(dir_trimmed);
+                        scratch.child_path.push('\\');
+                        scratch.child_path.push_str(&scratch.child_name);
+                        if is_dl_installer {
+                            scratch
+                                .local_installers
+                                .push((len, scratch.child_path.clone()));
+                        } else if task.collect_dups && len >= MIN_DUP_BYTES {
+                            scratch
+                                .local_dups
+                                .push((len, scratch.child_path.clone(), cat));
+                        }
+                    }
+                }
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+            break;
+        }
+    }
+
+    if track_markers && (dir_markers & MARKER_ASAR) == 0 && !is_app_bundle_path(dir_trimmed) {
+        let parent_name = Path::new(dir_trimmed)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut promoted: Vec<DynamicCleanBucket> = Vec::new();
+        for (sub_task, sub_lower) in scratch
+            .sub_tasks
+            .iter_mut()
+            .zip(scratch.sub_names_lower.iter())
+        {
+            if is_verified_build_subdir(sub_lower, dir_markers) {
+                let bytes = Arc::new(AtomicU64::new(0));
+                let label = if parent_name.is_empty() {
+                    sub_lower.clone()
+                } else {
+                    format!("{parent_name}\\{sub_lower}")
+                };
+                promoted.push(DynamicCleanBucket {
+                    category: Category::Developer,
+                    path: PathBuf::from(&sub_task.path),
+                    label,
+                    bytes: bytes.clone(),
+                });
+                sub_task.fixed_cat = Some(Category::Developer);
+                sub_task.clearable_cat = Some(Category::Developer);
+                sub_task.detect_build_dirs = false;
+                sub_task.collect_dups = false;
+                sub_task.in_downloads = false;
+                sub_task.top_bucket = None;
+                sub_task.bucket_cat = None;
+                sub_task.dynamic_clean_bytes = Some(bytes);
+            }
+        }
+        if !promoted.is_empty() {
+            if let Ok(mut guard) = shared.dynamic_clean_buckets.lock() {
+                guard.extend(promoted);
+            }
+        }
+    }
+
+    for i in 0..9 {
+        if local_bytes[i] > 0 {
+            shared.cat_bytes[i].fetch_add(local_bytes[i], Ordering::Relaxed);
+        }
+        if local_counts[i] > 0 {
+            shared.cat_counts[i].fetch_add(local_counts[i], Ordering::Relaxed);
+        }
+        if local_clearable[i] > 0 {
+            shared.clearable_by_cat[i].fetch_add(local_clearable[i], Ordering::Relaxed);
+        }
+    }
+    if let Some(bucket_idx) = task.top_bucket {
+        if local_top_bytes > 0 {
+            shared.top_buckets[bucket_idx]
+                .bytes
+                .fetch_add(local_top_bytes, Ordering::Relaxed);
+        }
+    }
+    if let Some(cb_idx) = task.clean_bucket {
+        if local_clean_bytes > 0 {
+            shared.clean_buckets[cb_idx]
+                .bytes
+                .fetch_add(local_clean_bytes, Ordering::Relaxed);
+        }
+    }
+    if let Some(ref dyn_bytes) = task.dynamic_clean_bytes {
+        if local_dyn_bytes > 0 {
+            dyn_bytes.fetch_add(local_dyn_bytes, Ordering::Relaxed);
+        }
+    }
+    if !scratch.local_dups.is_empty() {
+        if let Ok(mut guard) = shared.dup_candidates.lock() {
+            guard.append(&mut scratch.local_dups);
+        }
+    }
+    if !scratch.local_installers.is_empty() {
+        if let Ok(mut guard) = shared.installer_files.lock() {
+            guard.append(&mut scratch.local_installers);
+        }
+    }
+
+    let elapsed_ms = shared.start.elapsed().as_millis() as u64;
+    let prev_ms = shared.last_path_ms.load(Ordering::Relaxed);
+    if elapsed_ms.saturating_sub(prev_ms) >= 22
+        && shared
+            .last_path_ms
+            .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Ok(mut guard) = shared.latest_dir.try_lock() {
+            *guard = shorten_path_str(dir_trimmed, Some(&shared.user_profile));
+        }
+    }
+}
+
+fn fnv1a_128_step(mut hash: u128, data: &[u8]) -> u128 {
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+    for &b in data {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn quick_head_tail_hash(path: &Path, len: u64) -> Option<u128> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D ^ (len as u128);
+    let n1 = f.read(&mut buf).ok()?;
+    h = fnv1a_128_step(h, &buf[..n1]);
+    if len > buf.len() as u64 {
+        let seek_pos = len.saturating_sub(buf.len() as u64);
+        f.seek(SeekFrom::Start(seek_pos)).ok()?;
+        let n2 = f.read(&mut buf).ok()?;
+        h = fnv1a_128_step(h, &buf[..n2]);
+    }
+    Some(h)
+}
+
+fn full_file_hash(path: &Path) -> Option<u128> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h = fnv1a_128_step(h, &buf[..n]);
+    }
+    Some(h)
+}
+
+/// 3-stage duplicate file finder (exact size -> 32KB head+tail hash -> full 128-bit FNV-1a).
+/// Keeps the oldest original copy untouched and emits only extra copies.
+pub fn find_duplicate_files(candidates: Vec<(u64, String, Category)>) -> Vec<CleanItem> {
+    let mut by_size: HashMap<u64, Vec<(String, Category)>> = HashMap::new();
+    for (len, path, cat) in candidates {
+        by_size.entry(len).or_default().push((path, cat));
+    }
+
+    let mut items = Vec::new();
+    for (len, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut by_quick: HashMap<u128, Vec<(String, Category)>> = HashMap::new();
+        for (path, cat) in group {
+            if let Some(qh) = quick_head_tail_hash(Path::new(&path), len) {
+                by_quick.entry(qh).or_default().push((path, cat));
+            }
+        }
+        for (_, q_group) in by_quick {
+            if q_group.len() < 2 {
+                continue;
+            }
+            let mut by_full: HashMap<u128, Vec<(String, Category, u64)>> = HashMap::new();
+            for (path, cat) in q_group {
+                let p = Path::new(&path);
+                if let Some(fh) = full_file_hash(p) {
+                    let mtime = fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(u64::MAX);
+                    by_full.entry(fh).or_default().push((path, cat, mtime));
+                }
+            }
+            for (_, mut dup_set) in by_full {
+                if dup_set.len() < 2 {
+                    continue;
+                }
+                dup_set.sort_by_key(|(_, _, mt)| *mt);
+                for (path_str, cat, _) in dup_set.into_iter().skip(1) {
+                    let p = PathBuf::from(&path_str);
+                    if contains_auth_or_session_path(&p) {
+                        continue;
+                    }
+                    items.push(CleanItem {
+                        id: format!("dup:{}", normalize_key(&p)),
+                        category: cat,
+                        bytes: len,
+                        target: CleanTarget::SingleFile(p),
+                    });
+                }
+            }
+        }
+    }
+    items
+}
+
+fn has_claimed_or_excluded(key: &str, claimed: &HashSet<String>) -> bool {
+    if claimed.contains(key) {
+        return true;
+    }
+    let mut cur = key;
+    while let Some(pos) = cur.rfind('\\') {
+        cur = &cur[..pos];
+        if claimed.contains(cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn snapshot_categories(shared: &ScanShared) -> ([CategoryStats; 9], u64) {
+    let mut categories: [CategoryStats; 9] = std::array::from_fn(|_| CategoryStats::default());
+    let mut total: u64 = 0;
+    for i in 0..9 {
+        let b = shared.cat_bytes[i].load(Ordering::Relaxed);
+        let c = shared.cat_counts[i].load(Ordering::Relaxed);
+        categories[i].bytes = b;
+        categories[i].file_count = c;
+        categories[i].clearable_bytes = shared.clearable_by_cat[i].load(Ordering::Relaxed);
+        total = total.saturating_add(b);
+    }
+    (categories, total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_root_task(
+    path: PathBuf,
+    fixed_cat: Option<Category>,
+    clearable_cat: Option<Category>,
+    collect_dups: bool,
+    in_downloads: bool,
+    detect_build_dirs: bool,
+    bucket_cat: Option<Category>,
+    bucket_label: Option<String>,
+    clean_bucket: Option<usize>,
+    exclusions: &mut HashSet<String>,
+    top_buckets: &mut Vec<TopBucket>,
+    initial_tasks: &mut Vec<DirTask>,
+    key_buf: &mut String,
+) {
+    if !path.is_dir() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if is_reparse_or_cloud_only(meta.file_attributes()) {
+            return;
+        }
+    }
+    let s = path.to_string_lossy().into_owned();
+    normalize_str_key_into(&s, key_buf);
+    if has_claimed_or_excluded(key_buf, exclusions) {
+        return;
+    }
+    exclusions.insert(key_buf.clone());
+
+    let bucket_idx = if let Some(cat) = bucket_cat {
+        let label = bucket_label.unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| s.clone())
+        });
+        let idx = top_buckets.len();
+        top_buckets.push(TopBucket {
+            cat,
+            label,
+            bytes: AtomicU64::new(0),
+        });
+        Some(idx)
+    } else {
+        None
+    };
+
+    initial_tasks.push(DirTask {
+        path: s,
+        fixed_cat,
+        clearable_cat,
+        collect_dups,
+        in_downloads,
+        detect_build_dirs,
+        top_bucket: bucket_idx,
+        bucket_cat,
+        clean_bucket,
+        dynamic_clean_bytes: None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fan_out_subdirs(
+    parent: &Path,
+    detect_social_apps: bool,
+    exclusions: &mut HashSet<String>,
+    top_buckets: &mut Vec<TopBucket>,
+    initial_tasks: &mut Vec<DirTask>,
+    key_buf: &mut String,
+    direct_bytes: &mut [u64; 9],
+    direct_counts: &mut [u64; 9],
+) {
+    if !parent.is_dir() {
+        return;
+    }
+    let parent_s = parent.to_string_lossy().into_owned();
+    normalize_str_key_into(&parent_s, key_buf);
+    if exclusions.contains(key_buf) {
+        return;
+    }
+    exclusions.insert(key_buf.clone());
+
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_or_cloud_only(meta.file_attributes()) {
+                continue;
+            }
+            if meta.is_dir() {
+                let sub_s = p.to_string_lossy().into_owned();
+                normalize_str_key_into(&sub_s, key_buf);
+                if !exclusions.contains(key_buf) {
+                    exclusions.insert(key_buf.clone());
+                    let raw_name = entry.file_name().to_string_lossy().into_owned();
+                    let lower = raw_name.to_ascii_lowercase();
+                    let cat = if detect_social_apps && is_social_or_browser_app_dirname(&lower) {
+                        Category::SocialBrowser
+                    } else if detect_social_apps && lower == "spotify" {
+                        Category::Media
+                    } else {
+                        Category::Apps
+                    };
+                    let label = if raw_name.eq_ignore_ascii_case("imput") {
+                        "Helium".to_string()
+                    } else {
+                        raw_name
+                    };
+                    let idx = top_buckets.len();
+                    top_buckets.push(TopBucket {
+                        cat,
+                        label,
+                        bytes: AtomicU64::new(0),
+                    });
+                    initial_tasks.push(DirTask {
+                        path: sub_s,
+                        fixed_cat: Some(cat),
+                        clearable_cat: None,
+                        collect_dups: false,
+                        in_downloads: false,
+                        detect_build_dirs: false,
+                        top_bucket: Some(idx),
+                        bucket_cat: Some(cat),
+                        clean_bucket: None,
+                        dynamic_clean_bytes: None,
+                    });
+                }
+            } else {
+                let idx = Category::Apps.index();
+                direct_bytes[idx] = direct_bytes[idx].saturating_add(meta.len());
+                direct_counts[idx] = direct_counts[idx].saturating_add(1);
+            }
+        }
+    }
+}
+
+fn dir_has_app_bundle_markers(dir: &Path) -> bool {
+    if dir.join("resources").join("app.asar").is_file() || dir.join("resources").join("app").is_dir() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten().take(48) {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".asar") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn run_scan_sync(
+    drive_root: String,
+    cancel: Arc<AtomicBool>,
+    on_start: impl FnOnce(&str, u64, u64, u64),
+    on_progress: impl Fn(String, [CategoryStats; 9], u64),
+) -> Option<DiskSnapshot> {
+    let user_profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Users"));
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+    let appdata = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+
+    let profile_drive = {
+        let s = user_profile.to_string_lossy();
+        if s.len() >= 2 && s.as_bytes()[1] == b':' {
+            format!("{}:\\", &s[0..1].to_ascii_uppercase())
+        } else {
+            "C:\\".to_string()
+        }
+    };
+    let drive_root = {
+        let trimmed = drive_root.trim();
+        if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+            format!("{}:\\", trimmed[0..1].to_ascii_uppercase())
+        } else {
+            profile_drive.clone()
+        }
+    };
+    let is_os_drive = drive_root.eq_ignore_ascii_case(&profile_drive);
+
+    let (total_bytes, used_bytes, free_bytes) = query_disk_space(&drive_root).unwrap_or((1, 0, 0));
+    let (trash_bytes, trash_items) = query_recycle_bin(&drive_root);
+
+    on_start(&drive_root, total_bytes, used_bytes, free_bytes);
+
+    let mut exclusions: HashSet<String> = [
+        format!("{drive_root}$recycle.bin").to_ascii_lowercase(),
+        format!("{drive_root}system volume information").to_ascii_lowercase(),
+        format!("{drive_root}windows\\winsxs").to_ascii_lowercase(),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut initial_tasks: Vec<DirTask> = Vec::new();
+    let mut top_buckets: Vec<TopBucket> = Vec::new();
+    let mut clean_buckets: Vec<CleanBucket> = Vec::new();
+    let mut claimed_files: HashSet<String> = HashSet::new();
+    let mut squirrel_items: Vec<CleanItem> = Vec::new();
+    let mut squirrel_tops: HashMap<String, u64> = HashMap::new();
+    let mut key_buf = String::with_capacity(256);
+    let mut direct_bytes = [0u64; 9];
+    let mut direct_counts = [0u64; 9];
+    let mut direct_clearable = [0u64; 9];
+
+    if is_os_drive {
+        // Priority 1: Safe rebuildable Caches & Orphaned Updaters routed straight into their owning Category
+        let cache_roots =
+            discover_safe_cache_roots(&user_profile, &local_appdata, &appdata, &drive_root);
+        for r in &cache_roots {
+            let cat = classify_cache_category(r, false);
+            let label = cache_display_label(r, &local_appdata, &appdata);
+            let cb_idx = clean_buckets.len();
+            clean_buckets.push(CleanBucket {
+                category: cat,
+                path: r.clone(),
+                bytes: AtomicU64::new(0),
+            });
+            add_root_task(
+                r.clone(),
+                Some(cat),
+                Some(cat),
+                false,
+                false,
+                false,
+                Some(cat),
+                Some(label),
+                Some(cb_idx),
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+            );
+        }
+
+        // Priority 1b: Squirrel / Electron leftover .nupkg packages in %LOCALAPPDATA%\<App>\packages
+        for (app_name, pkg_path, pkg_bytes) in discover_squirrel_nupkg_files(&local_appdata) {
+            let key = normalize_key(&pkg_path);
+            claimed_files.insert(key.clone());
+            let idx = Category::Installers.index();
+            direct_bytes[idx] = direct_bytes[idx].saturating_add(pkg_bytes);
+            direct_counts[idx] = direct_counts[idx].saturating_add(1);
+            direct_clearable[idx] = direct_clearable[idx].saturating_add(pkg_bytes);
+            *squirrel_tops.entry(app_name).or_insert(0) += pkg_bytes;
+            squirrel_items.push(CleanItem {
+                id: format!("nupkg:{key}"),
+                category: Category::Installers,
+                bytes: pkg_bytes,
+                target: CleanTarget::SingleFile(pkg_path),
+            });
+        }
+
+        // Priority 2a: Clearable Developer & safe AI caches
+        let dev_cache_roots =
+            discover_clearable_dev_cache_roots(&user_profile, &local_appdata, &appdata);
+        for r in &dev_cache_roots {
+            let label = r
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "dev-cache".to_string());
+            let nice_label = if r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".cargo"))
+            {
+                format!("cargo-{label}")
+            } else if r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".gradle")) {
+                format!("gradle-{label}")
+            } else {
+                label
+            };
+            let cb_idx = clean_buckets.len();
+            clean_buckets.push(CleanBucket {
+                category: Category::Developer,
+                path: r.clone(),
+                bytes: AtomicU64::new(0),
+            });
+            add_root_task(
+                r.clone(),
+                Some(Category::Developer),
+                Some(Category::Developer),
+                false,
+                false,
+                false,
+                Some(Category::Developer),
+                Some(nice_label),
+                Some(cb_idx),
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+            );
+        }
+
+        // Claim .codex\worktrees before .codex non-clearable root so worktree build dirs are clearable
+        add_root_task(
+            user_profile.join(".codex").join("worktrees"),
+            None,
+            None,
+            false,
+            false,
+            true,
+            Some(Category::Developer),
+            Some(".codex-worktrees".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+
+        // Priority 2b: Developer tools, AI coding agents, SDKs, and toolchains
+        let dev_roots = [
+            user_profile.join(".gemini"),
+            user_profile.join(".codex"),
+            user_profile.join(".claude"),
+            user_profile.join(".copilot"),
+            user_profile.join(".agents"),
+            user_profile.join(".antigravity-ide"),
+            user_profile.join(".xwin"),
+            user_profile.join(".cargo"),
+            user_profile.join(".rustup"),
+            user_profile.join(".gradle"),
+            user_profile.join(".m2"),
+            user_profile.join(".nuget"),
+            user_profile.join(".dotnet"),
+            user_profile.join(".bun"),
+            user_profile.join(".android"),
+            user_profile.join(".vscode"),
+            user_profile.join(".vscode-shared"),
+            user_profile.join(".cursor"),
+            user_profile.join(".docker"),
+            user_profile.join(".lmstudio"),
+            user_profile.join(".supabase"),
+            user_profile.join(".commandcode"),
+            user_profile.join(".ch-relay"),
+            user_profile.join("go"),
+            local_appdata.join("Android"),
+            local_appdata.join("Docker"),
+            local_appdata.join("JetBrains"),
+            local_appdata.join("ms-playwright"),
+            appdata.join("Code"),
+            appdata.join("Cursor"),
+            appdata.join("Codex"),
+            appdata.join("npm"),
+            appdata.join("antigravity"),
+            appdata.join("Antigravity IDE"),
+        ];
+        for r in dev_roots {
+            add_root_task(
+                r,
+                Some(Category::Developer),
+                None,
+                false,
+                false,
+                false,
+                Some(Category::Developer),
+                None,
+                None,
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+            );
+        }
+
+        // Priority 3: Apps, Social & Browser non-cache app data, and AppData Windows SystemData
+        let app_roots = [
+            PathBuf::from(format!("{drive_root}Program Files")),
+            PathBuf::from(format!("{drive_root}Program Files (x86)")),
+            local_appdata.join("Programs"),
+        ];
+        for root in &app_roots {
+            fan_out_subdirs(
+                root,
+                false,
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+                &mut direct_bytes,
+                &mut direct_counts,
+            );
+        }
+
+        add_root_task(
+            local_appdata.join("Microsoft").join("Windows"),
+            Some(Category::SystemData),
+            None,
+            false,
+            false,
+            false,
+            Some(Category::SystemData),
+            Some("AppData\\Windows".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+        // Fan out Local\Microsoft so Edge goes to SocialBrowser while remaining goes to Apps
+        fan_out_subdirs(
+            &local_appdata.join("Microsoft"),
+            true,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+            &mut direct_bytes,
+            &mut direct_counts,
+        );
+
+        let locallow = user_profile.join("AppData").join("LocalLow");
+        for ad_root in [&local_appdata, &appdata, &locallow] {
+            fan_out_subdirs(
+                ad_root,
+                true,
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+                &mut direct_bytes,
+                &mut direct_counts,
+            );
+        }
+        let appdata_base = user_profile.join("AppData");
+        normalize_str_key_into(&appdata_base.to_string_lossy(), &mut key_buf);
+        exclusions.insert(key_buf.clone());
+
+        // Priority 4: Media, Documents (with BuildDir detection), and Downloads (installers + duplicate detection)
+        add_root_task(
+            user_profile.join("Pictures"),
+            Some(Category::Media),
+            None,
+            true,
+            false,
+            false,
+            Some(Category::Media),
+            Some("Pictures".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+        add_root_task(
+            user_profile.join("ansel"),
+            Some(Category::Media),
+            None,
+            true,
+            false,
+            false,
+            Some(Category::Media),
+            Some("Ansel".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+        add_root_task(
+            user_profile.join("Videos"),
+            Some(Category::Media),
+            None,
+            true,
+            false,
+            false,
+            Some(Category::Media),
+            Some("Videos".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+        add_root_task(
+            user_profile.join("Music"),
+            Some(Category::Media),
+            None,
+            true,
+            false,
+            false,
+            Some(Category::Media),
+            Some("Music".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+        for folder in ["Documents", "Desktop"] {
+            add_root_task(
+                user_profile.join(folder),
+                None,
+                None,
+                true,
+                false,
+                true,
+                Some(Category::Documents),
+                Some(folder.to_string()),
+                None,
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+            );
+        }
+        add_root_task(
+            user_profile.join("Downloads"),
+            None,
+            None,
+            true,
+            true,
+            true,
+            Some(Category::Documents),
+            Some("Downloads".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+
+        // Priority 5: Remaining %USERPROFILE% entries
+        if let Ok(entries) = fs::read_dir(&user_profile) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_reparse_or_cloud_only(meta.file_attributes()) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        add_root_task(
+                            p,
+                            Some(Category::Apps),
+                            None,
+                            false,
+                            false,
+                            false,
+                            Some(Category::Apps),
+                            Some(name),
+                            None,
+                            &mut exclusions,
+                            &mut top_buckets,
+                            &mut initial_tasks,
+                            &mut key_buf,
+                        );
+                    } else {
+                        add_root_task(
+                            p,
+                            None,
+                            None,
+                            false,
+                            false,
+                            true,
+                            Some(Category::Documents),
+                            Some(name),
+                            None,
+                            &mut exclusions,
+                            &mut top_buckets,
+                            &mut initial_tasks,
+                            &mut key_buf,
+                        );
+                    }
+                } else {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let bytes = ext.as_bytes();
+                    let cat = if bytes.is_empty() || bytes.len() > 16 {
+                        Category::Documents
+                    } else {
+                        let mut lower = [0u8; 16];
+                        for (i, &b) in bytes.iter().enumerate() {
+                            lower[i] = b.to_ascii_lowercase();
+                        }
+                        classify_extension_bytes(&lower[..bytes.len()])
+                    };
+                    let idx = cat.index();
+                    direct_bytes[idx] = direct_bytes[idx].saturating_add(meta.len());
+                    direct_counts[idx] = direct_counts[idx].saturating_add(1);
+                }
+            }
+        }
+        normalize_str_key_into(&user_profile.to_string_lossy(), &mut key_buf);
+        exclusions.insert(key_buf.clone());
+
+        // Priority 6: ProgramData & Windows OS files (Immutable SystemData; Windows\Logs already claimed as Caches)
+        add_root_task(
+            PathBuf::from(format!("{drive_root}ProgramData")),
+            Some(Category::SystemData),
+            None,
+            false,
+            false,
+            false,
+            Some(Category::SystemData),
+            Some("ProgramData".to_string()),
+            None,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+        );
+
+        for sys_file in ["pagefile.sys", "hiberfil.sys", "swapfile.sys"] {
+            let p = PathBuf::from(format!("{drive_root}{sys_file}"));
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                let idx = Category::SystemData.index();
+                direct_bytes[idx] = direct_bytes[idx].saturating_add(meta.len());
+                direct_counts[idx] = direct_counts[idx].saturating_add(1);
+            }
+        }
+    } else if let Ok(entries) = fs::read_dir(&drive_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_or_cloud_only(meta.file_attributes()) {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                let is_app_root = matches!(
+                    lower.as_str(),
+                    "program files"
+                        | "program files (x86)"
+                        | "steamlibrary"
+                        | "games"
+                        | "xboxgames"
+                        | "riot games"
+                ) || dir_has_app_bundle_markers(&p);
+                if is_app_root {
+                    add_root_task(
+                        p,
+                        Some(Category::Apps),
+                        None,
+                        false,
+                        false,
+                        false,
+                        Some(Category::Apps),
+                        Some(name),
+                        None,
+                        &mut exclusions,
+                        &mut top_buckets,
+                        &mut initial_tasks,
+                        &mut key_buf,
+                    );
+                } else {
+                    add_root_task(
+                        p,
+                        None,
+                        None,
+                        false,
+                        false,
+                        true,
+                        Some(Category::Documents),
+                        Some(name),
+                        None,
+                        &mut exclusions,
+                        &mut top_buckets,
+                        &mut initial_tasks,
+                        &mut key_buf,
+                    );
+                }
+            } else {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let bytes = ext.as_bytes();
+                let cat = if bytes.is_empty() || bytes.len() > 16 {
+                    Category::Documents
+                } else {
+                    let mut lower = [0u8; 16];
+                    for (i, &b) in bytes.iter().enumerate() {
+                        lower[i] = b.to_ascii_lowercase();
+                    }
+                    classify_extension_bytes(&lower[..bytes.len()])
+                };
+                let idx = cat.index();
+                direct_bytes[idx] = direct_bytes[idx].saturating_add(meta.len());
+                direct_counts[idx] = direct_counts[idx].saturating_add(1);
+            }
+        }
+    }
+
+    let queue_done = initial_tasks.is_empty();
+    let shared = Arc::new(ScanShared {
+        cat_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
+        cat_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        clearable_by_cat: std::array::from_fn(|_| AtomicU64::new(0)),
+        top_buckets,
+        clean_buckets,
+        dynamic_clean_buckets: Mutex::new(Vec::with_capacity(64)),
+        claimed_files,
+        dup_candidates: Mutex::new(Vec::with_capacity(512)),
+        installer_files: Mutex::new(Vec::with_capacity(32)),
+        dir_exclusions: exclusions,
+        queue: Mutex::new(WorkQueue {
+            tasks: initial_tasks,
+            active: 0,
+            done: queue_done,
+        }),
+        cv: Condvar::new(),
+        latest_dir: Mutex::new(String::new()),
+        last_path_ms: AtomicU64::new(0),
+        start: Instant::now(),
+        user_profile,
+    });
+
+    for i in 0..9 {
+        if direct_bytes[i] > 0 {
+            shared.cat_bytes[i].store(direct_bytes[i], Ordering::Relaxed);
+        }
+        if direct_counts[i] > 0 {
+            shared.cat_counts[i].store(direct_counts[i], Ordering::Relaxed);
+        }
+        if direct_clearable[i] > 0 {
+            shared.clearable_by_cat[i].store(direct_clearable[i], Ordering::Relaxed);
+        }
+    }
+    shared.cat_bytes[Category::Trash.index()].store(trash_bytes, Ordering::Relaxed);
+    shared.cat_counts[Category::Trash.index()].store(trash_items, Ordering::Relaxed);
+    shared.clearable_by_cat[Category::Trash.index()].store(trash_bytes, Ordering::Relaxed);
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16);
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let shared = &shared;
+            let cancel = &cancel;
+            s.spawn(move || {
+                TLS_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    loop {
+                        let task = {
+                            let mut q = shared.queue.lock().unwrap();
+                            loop {
+                                if cancel.load(Ordering::Relaxed) || q.done {
+                                    return;
+                                }
+                                if let Some(t) = q.tasks.pop() {
+                                    q.active += 1;
+                                    break t;
+                                }
+                                if q.active == 0 {
+                                    q.done = true;
+                                    shared.cv.notify_all();
+                                    return;
+                                }
+                                q = shared.cv.wait(q).unwrap();
+                            }
+                        };
+
+                        scan_single_dir(&task, shared, cancel, &mut scratch);
+
+                        let mut q = shared.queue.lock().unwrap();
+                        q.active -= 1;
+                        let pushed = scratch.sub_tasks.len();
+                        if pushed > 0 {
+                            q.tasks.append(&mut scratch.sub_tasks);
+                        }
+                        if q.tasks.is_empty() && q.active == 0 {
+                            q.done = true;
+                            shared.cv.notify_all();
+                        } else if pushed > 1 {
+                            shared.cv.notify_all();
+                        } else if pushed == 1 {
+                            shared.cv.notify_one();
+                        }
+                    }
+                });
+            });
+        }
+
+        loop {
+            let is_done = {
+                let q = shared.queue.lock().unwrap();
+                if q.done || cancel.load(Ordering::Relaxed) {
+                    true
+                } else {
+                    let (q_after, _) = shared.cv.wait_timeout(q, PROGRESS_INTERVAL).unwrap();
+                    q_after.done || cancel.load(Ordering::Relaxed)
+                }
+            };
+
+            let (cats, scanned_total) = snapshot_categories(&shared);
+            let path = shared.latest_dir.lock().map(|g| g.clone()).unwrap_or_default();
+            on_progress(path, cats, scanned_total);
+
+            if is_done {
+                break;
+            }
+        }
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let (mut categories, _) = snapshot_categories(&shared);
+
+    for bucket in &shared.top_buckets {
+        let b = bucket.bytes.load(Ordering::Relaxed);
+        if b > 0 {
+            categories[bucket.cat.index()].record_top_folder(bucket.label.clone(), b);
+        }
+    }
+    for (app_name, b) in squirrel_tops {
+        if b > 0 {
+            categories[Category::Installers.index()].record_top_folder(app_name, b);
+        }
+    }
+
+    // Reconcile against real OS volume stats so sum(9 categories) == used_bytes
+    let (final_total, final_used, final_free) =
+        query_disk_space(&drive_root).unwrap_or((total_bytes, used_bytes, free_bytes));
+    let (final_trash, final_trash_items) = query_recycle_bin(&drive_root);
+    categories[Category::Trash.index()].bytes = final_trash;
+    categories[Category::Trash.index()].file_count = final_trash_items;
+    categories[Category::Trash.index()].clearable_bytes = final_trash;
+
+    let non_sys_sum: u64 = Category::ALL
+        .iter()
+        .filter(|&&c| c != Category::SystemData)
+        .map(|c| categories[c.index()].bytes)
+        .sum();
+
+    if non_sys_sum <= final_used {
+        categories[Category::SystemData.index()].bytes = final_used.saturating_sub(non_sys_sum);
+    } else {
+        categories[Category::SystemData.index()].bytes = 0;
+        let scale = final_used as f64 / non_sys_sum.max(1) as f64;
+        for c in Category::ALL {
+            if c != Category::SystemData && c != Category::Trash && c != Category::Caches {
+                categories[c.index()].bytes =
+                    ((categories[c.index()].bytes as f64) * scale) as u64;
+            }
+        }
+    }
+    // System data is strictly Immutable
+    categories[Category::SystemData.index()].clearable_bytes = 0;
+
+    let mut clean_items = Vec::new();
+    if is_os_drive {
+        let reg_items = crate::registry::scan_abandoned_registry(&list_fixed_drives());
+        categories[Category::Caches.index()].registry_count = reg_items.len() as u64;
+        clean_items.extend(reg_items);
+    }
+    clean_items.extend(squirrel_items);
+    for cb in &shared.clean_buckets {
+        let b = cb.bytes.load(Ordering::Relaxed);
+        if b > 0 {
+            clean_items.push(CleanItem {
+                id: format!("dir:{}", normalize_key(&cb.path)),
+                category: cb.category,
+                bytes: b,
+                target: CleanTarget::CacheDir(cb.path.clone()),
+            });
+        }
+    }
+
+    if let Ok(mut dyn_buckets) = shared.dynamic_clean_buckets.lock() {
+        for db in dyn_buckets.drain(..) {
+            let b = db.bytes.load(Ordering::Relaxed);
+            if b > 0 && !contains_auth_or_session_path(&db.path) {
+                categories[db.category.index()].record_top_folder(db.label, b);
+                clean_items.push(CleanItem {
+                    id: format!("build:{}", normalize_key(&db.path)),
+                    category: db.category,
+                    bytes: b,
+                    target: CleanTarget::BuildDir(db.path),
+                });
+            }
+        }
+    }
+
+    let inst_raw = shared
+        .installer_files
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let mut inst_total = 0u64;
+    for (len, path_str) in inst_raw {
+        let p = PathBuf::from(&path_str);
+        if contains_auth_or_session_path(&p) {
+            continue;
+        }
+        inst_total = inst_total.saturating_add(len);
+        clean_items.push(CleanItem {
+            id: format!("inst:{}", normalize_key(&p)),
+            category: Category::Installers,
+            bytes: len,
+            target: CleanTarget::SingleFile(p),
+        });
+    }
+    if inst_total > 0 {
+        categories[Category::Installers.index()].record_top_folder("Downloads", inst_total);
+    }
+
+    let dup_raw = shared
+        .dup_candidates
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let dup_items = find_duplicate_files(dup_raw);
+    let mut dup_bytes = 0u64;
+    for item in dup_items {
+        dup_bytes = dup_bytes.saturating_add(item.bytes);
+        clean_items.push(item);
+    }
+    categories[Category::Documents.index()].clearable_bytes = categories
+        [Category::Documents.index()]
+    .clearable_bytes
+    .saturating_add(dup_bytes);
+
+    if final_trash > 0 {
+        clean_items.push(CleanItem {
+            id: "trash:bin".to_string(),
+            category: Category::Trash,
+            bytes: final_trash,
+            target: CleanTarget::RecycleBin,
+        });
+    }
+
+    Some(DiskSnapshot {
+        drive_root,
+        total_bytes: final_total,
+        used_bytes: final_used,
+        free_bytes: final_free,
+        categories,
+        clean_items,
+    })
+}
+
+pub fn spawn_scan(drive_root: String, tx: Sender<WorkerEvent>, cancel: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let result = run_scan_sync(
+            drive_root,
+            cancel,
+            |drive_root, total_bytes, used_bytes, free_bytes| {
+                let _ = tx.send(WorkerEvent::ScanStarted {
+                    drive_root: drive_root.to_string(),
+                    total_bytes,
+                    used_bytes,
+                    free_bytes,
+                });
+            },
+            |current_path, categories, scanned_total| {
+                let _ = tx.send(WorkerEvent::ScanProgress {
+                    current_path,
+                    categories,
+                    scanned_total,
+                });
+            },
+        );
+        if let Some(snapshot) = result {
+            let _ = tx.send(WorkerEvent::ScanFinished { snapshot });
+        }
+    });
+}
+
+fn build_extended_dir_prefix(dir: &str, buf: &mut Vec<u16>) -> usize {
+    buf.clear();
+    let trimmed = dir.trim_end_matches(['\\', '/']);
+    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
+        for b in br"\\?\" {
+            buf.push(*b as u16);
+        }
+    }
+    for w in trimmed.encode_utf16() {
+        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
+    }
+    buf.push(b'\\' as u16);
+    buf.len()
+}
+
+fn build_extended_file_path(path: &str, buf: &mut Vec<u16>) {
+    buf.clear();
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
+        for b in br"\\?\" {
+            buf.push(*b as u16);
+        }
+    }
+    for w in trimmed.encode_utf16() {
+        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
+    }
+    buf.push(0);
+}
+
+#[derive(Clone)]
+enum ClearTask {
+    Dir {
+        path: String,
+        cat: Category,
+        depth: u16,
+    },
+    SingleFile {
+        id: String,
+        path: String,
+        cat: Category,
+        bytes: u64,
+        readonly: bool,
+    },
+}
+
+struct ClearQueue {
+    tasks: Vec<ClearTask>,
+    active: usize,
+    done: bool,
+}
+
+struct ClearShared {
+    freed_by_cat: [AtomicU64; 9],
+    total_freed: AtomicU64,
+    active_cat_idx: AtomicUsize,
+    latest_path: Mutex<String>,
+    last_path_ms: AtomicU64,
+    cleared_ids: Mutex<Vec<String>>,
+    prune_dirs: Mutex<Vec<(u16, Vec<u16>)>>,
+    queue: Mutex<ClearQueue>,
+    cv: Condvar,
+    start: Instant,
+    user_profile: Option<PathBuf>,
+}
+
+struct ClearScratch {
+    wide_path: Vec<u16>,
+    child_name: String,
+    child_path: String,
+    sub_tasks: Vec<ClearTask>,
+    local_prune: Vec<(u16, Vec<u16>)>,
+}
+
+impl ClearScratch {
+    fn new() -> Self {
+        Self {
+            wide_path: Vec::with_capacity(512),
+            child_name: String::with_capacity(128),
+            child_path: String::with_capacity(512),
+            sub_tasks: Vec::with_capacity(32),
+            local_prune: Vec::with_capacity(32),
+        }
+    }
+}
+
+fn delete_single_dir(
+    dir_path: &str,
+    cat: Category,
+    depth: u16,
+    shared: &ClearShared,
+    cancel: &AtomicBool,
+    scratch: &mut ClearScratch,
+) {
+    let dir_trimmed = dir_path.trim_end_matches(['\\', '/']);
+    let prefix_len = build_extended_dir_prefix(dir_trimmed, &mut scratch.wide_path);
+    scratch.wide_path.push(b'*' as u16);
+    scratch.wide_path.push(0);
+
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            scratch.wide_path.as_ptr(),
+            FindExInfoBasic,
+            (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return;
+    }
+    let _guard = FindHandle(handle);
+
+    let mut local_freed: u64 = 0;
+    scratch.sub_tasks.clear();
+    scratch.local_prune.clear();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let attrs = find_data.dwFileAttributes;
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_u16 = &find_data.cFileName[..name_len];
+
+        let is_dot = (name_len == 1 && name_u16[0] == b'.' as u16)
+            || (name_len == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
+
+        if !is_dot
+            && !is_reparse_or_cloud_only(attrs)
+            && !is_auth_or_session_segment_u16(name_u16)
+        {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                scratch.child_name.clear();
+                for c in std::char::decode_utf16(name_u16.iter().copied()) {
+                    scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
+                }
+                scratch.child_path.clear();
+                scratch.child_path.push_str(dir_trimmed);
+                scratch.child_path.push('\\');
+                scratch.child_path.push_str(&scratch.child_name);
+
+                let child_depth = depth.saturating_add(1);
+                scratch.sub_tasks.push(ClearTask::Dir {
+                    path: scratch.child_path.clone(),
+                    cat,
+                    depth: child_depth,
+                });
+
+                scratch.wide_path.truncate(prefix_len);
+                scratch.wide_path.extend_from_slice(name_u16);
+                scratch.wide_path.push(0);
+                scratch
+                    .local_prune
+                    .push((child_depth, scratch.wide_path.clone()));
+            } else {
+                scratch.wide_path.truncate(prefix_len);
+                scratch.wide_path.extend_from_slice(name_u16);
+                scratch.wide_path.push(0);
+
+                if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+                    unsafe {
+                        SetFileAttributesW(
+                            scratch.wide_path.as_ptr(),
+                            attrs & !FILE_ATTRIBUTE_READONLY,
+                        );
+                    }
+                }
+                if unsafe { DeleteFileW(scratch.wide_path.as_ptr()) } != 0 {
+                    let len = ((find_data.nFileSizeHigh as u64) << 32)
+                        | (find_data.nFileSizeLow as u64);
+                    local_freed = local_freed.saturating_add(len);
+                }
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+            break;
+        }
+    }
+
+    if local_freed > 0 {
+        shared.freed_by_cat[cat.index()].fetch_add(local_freed, Ordering::Relaxed);
+        shared.total_freed.fetch_add(local_freed, Ordering::Relaxed);
+        shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
+    }
+    if !scratch.local_prune.is_empty() {
+        if let Ok(mut guard) = shared.prune_dirs.lock() {
+            guard.append(&mut scratch.local_prune);
+        }
+    }
+
+    let elapsed_ms = shared.start.elapsed().as_millis() as u64;
+    let prev_ms = shared.last_path_ms.load(Ordering::Relaxed);
+    if elapsed_ms.saturating_sub(prev_ms) >= 22
+        && shared
+            .last_path_ms
+            .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Ok(mut guard) = shared.latest_path.try_lock() {
+            *guard = shorten_path_str(dir_trimmed, shared.user_profile.as_deref());
+        }
+    }
+}
+
+pub struct ClearSummary {
+    pub bytes_freed: u64,
+    pub freed_by_cat: [u64; 9],
+    pub cleared_item_ids: Vec<String>,
+    pub remaining_items: u64,
+    pub registry_cleared: u64,
+    pub disk_used: u64,
+    pub disk_free: u64,
+}
+
+pub fn run_clear_selected_sync(
+    items: Vec<CleanItem>,
+    drive_root: String,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl Fn(Category, String, u64, [u64; 9]),
+) -> ClearSummary {
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let mut initial_tasks = Vec::with_capacity(items.len());
+    let mut dir_item_ids = Vec::new();
+    let mut initial_prune: Vec<(u16, Vec<u16>)> = Vec::new();
+    let mut recycle_item: Option<(String, u64)> = None;
+    let mut reg_items: Vec<(String, CleanTarget)> = Vec::new();
+
+    for item in items {
+        if item.category == Category::SystemData {
+            continue;
+        }
+        match item.target {
+            CleanTarget::SingleFile(p) => {
+                if contains_auth_or_session_path(&p) {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    let attrs = meta.file_attributes();
+                    if !is_reparse_or_cloud_only(attrs) && meta.is_file() {
+                        initial_tasks.push(ClearTask::SingleFile {
+                            id: item.id,
+                            path: p.to_string_lossy().into_owned(),
+                            cat: item.category,
+                            bytes: meta.len(),
+                            readonly: (attrs & FILE_ATTRIBUTE_READONLY) != 0,
+                        });
+                    }
+                }
+            }
+            CleanTarget::CacheDir(root) => {
+                if contains_auth_or_session_path(&root) || is_browser_cache_in_use(&root) {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&root) {
+                    if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
+                        dir_item_ids.push(item.id);
+                        initial_tasks.push(ClearTask::Dir {
+                            path: root.to_string_lossy().into_owned(),
+                            cat: item.category,
+                            depth: 0,
+                        });
+                    }
+                }
+            }
+            CleanTarget::BuildDir(root) => {
+                if contains_auth_or_session_path(&root) {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&root) {
+                    if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
+                        let root_str = root.to_string_lossy().into_owned();
+                        let mut root_wide = Vec::new();
+                        build_extended_file_path(&root_str, &mut root_wide);
+                        initial_prune.push((1, root_wide));
+                        dir_item_ids.push(item.id);
+                        initial_tasks.push(ClearTask::Dir {
+                            path: root_str,
+                            cat: item.category,
+                            depth: 1,
+                        });
+                    }
+                }
+            }
+            CleanTarget::RecycleBin => {
+                recycle_item = Some((item.id, item.bytes));
+            }
+            target @ (CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. }) => {
+                reg_items.push((item.id, target));
+            }
+        }
+    }
+
+    let queue_done = initial_tasks.is_empty();
+    let reg_cleared = AtomicU64::new(0);
+    let shared = Arc::new(ClearShared {
+        freed_by_cat: std::array::from_fn(|_| AtomicU64::new(0)),
+        total_freed: AtomicU64::new(0),
+        active_cat_idx: AtomicUsize::new(Category::Caches.index()),
+        latest_path: Mutex::new(String::new()),
+        last_path_ms: AtomicU64::new(0),
+        cleared_ids: Mutex::new(dir_item_ids),
+        prune_dirs: Mutex::new(initial_prune),
+        queue: Mutex::new(ClearQueue {
+            tasks: initial_tasks,
+            active: 0,
+            done: queue_done,
+        }),
+        cv: Condvar::new(),
+        start: Instant::now(),
+        user_profile,
+    });
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16);
+
+    std::thread::scope(|s| {
+        if !reg_items.is_empty() {
+            let shared = &shared;
+            let reg_cleared = &reg_cleared;
+            let cancel = &cancel;
+            s.spawn(move || {
+                let mut ok_ids = Vec::new();
+                for (id, target) in reg_items {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (ok, display) = match &target {
+                        CleanTarget::RegistryValue { subkey, value_name } => (
+                            crate::registry::delete_registry_value_hkcu(subkey, value_name),
+                            format!("HKCU\\{subkey}"),
+                        ),
+                        CleanTarget::RegistrySubkey {
+                            parent_subkey,
+                            subkey_name,
+                        } => (
+                            crate::registry::delete_registry_subkey_hkcu(
+                                parent_subkey,
+                                subkey_name,
+                            ),
+                            format!("HKCU\\{parent_subkey}\\{subkey_name}"),
+                        ),
+                        _ => (false, String::new()),
+                    };
+                    if ok {
+                        reg_cleared.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .active_cat_idx
+                            .store(Category::Caches.index(), Ordering::Relaxed);
+                        ok_ids.push(id);
+                        if let Ok(mut g) = shared.latest_path.try_lock() {
+                            *g = display;
+                        }
+                    }
+                }
+                if !ok_ids.is_empty() {
+                    if let Ok(mut g) = shared.cleared_ids.lock() {
+                        g.extend(ok_ids);
+                    }
+                }
+            });
+        }
+        if let Some((trash_id, initial_trash_b)) = &recycle_item {
+            let shared = &shared;
+            let drive = &drive_root;
+            let trash_id = trash_id.clone();
+            let initial_trash_b = *initial_trash_b;
+            s.spawn(move || {
+                if let Ok(mut g) = shared.latest_path.try_lock() {
+                    *g = "~\\Recycle Bin".to_string();
+                }
+                empty_recycle_bin_api(drive);
+                let (rem_b, _) = query_recycle_bin(drive);
+                let freed = initial_trash_b.saturating_sub(rem_b);
+                if freed > 0 {
+                    shared.freed_by_cat[Category::Trash.index()]
+                        .fetch_add(freed, Ordering::Relaxed);
+                    shared.total_freed.fetch_add(freed, Ordering::Relaxed);
+                    shared
+                        .active_cat_idx
+                        .store(Category::Trash.index(), Ordering::Relaxed);
+                }
+                if let Ok(mut g) = shared.cleared_ids.lock() {
+                    g.push(trash_id);
+                }
+            });
+        }
+
+        if !queue_done {
+            for _ in 0..worker_count {
+                let shared = &shared;
+                let cancel = &cancel;
+                s.spawn(move || {
+                    let mut scratch = ClearScratch::new();
+                    loop {
+                        let task = {
+                            let mut q = shared.queue.lock().unwrap();
+                            loop {
+                                if cancel.load(Ordering::Relaxed) || q.done {
+                                    return;
+                                }
+                                if let Some(t) = q.tasks.pop() {
+                                    q.active += 1;
+                                    break t;
+                                }
+                                if q.active == 0 {
+                                    q.done = true;
+                                    shared.cv.notify_all();
+                                    return;
+                                }
+                                q = shared.cv.wait(q).unwrap();
+                            }
+                        };
+
+                        match task {
+                            ClearTask::Dir { path, cat, depth } => {
+                                delete_single_dir(&path, cat, depth, shared, cancel, &mut scratch);
+                            }
+                            ClearTask::SingleFile {
+                                id,
+                                path,
+                                cat,
+                                bytes,
+                                readonly,
+                            } => {
+                                build_extended_file_path(&path, &mut scratch.wide_path);
+                                if readonly {
+                                    unsafe {
+                                        SetFileAttributesW(scratch.wide_path.as_ptr(), 0x80);
+                                    }
+                                }
+                                if unsafe { DeleteFileW(scratch.wide_path.as_ptr()) } != 0 {
+                                    shared.freed_by_cat[cat.index()]
+                                        .fetch_add(bytes, Ordering::Relaxed);
+                                    shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
+                                    shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
+                                    if let Ok(mut g) = shared.cleared_ids.lock() {
+                                        g.push(id);
+                                    }
+                                    if let Ok(mut g) = shared.latest_path.try_lock() {
+                                        *g = shorten_path_str(
+                                            &path,
+                                            shared.user_profile.as_deref(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut q = shared.queue.lock().unwrap();
+                        q.active -= 1;
+                        let pushed = scratch.sub_tasks.len();
+                        if pushed > 0 {
+                            q.tasks.append(&mut scratch.sub_tasks);
+                        }
+                        if q.tasks.is_empty() && q.active == 0 {
+                            q.done = true;
+                            shared.cv.notify_all();
+                        } else if pushed > 1 {
+                            shared.cv.notify_all();
+                        } else if pushed == 1 {
+                            shared.cv.notify_one();
+                        }
+                    }
+                });
+            }
+
+            loop {
+                let is_done = {
+                    let q = shared.queue.lock().unwrap();
+                    if q.done || cancel.load(Ordering::Relaxed) {
+                        true
+                    } else {
+                        let (q_after, _) = shared.cv.wait_timeout(q, PROGRESS_INTERVAL).unwrap();
+                        q_after.done || cancel.load(Ordering::Relaxed)
+                    }
+                };
+
+                let mut by_cat = [0u64; 9];
+                for i in 0..9 {
+                    by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
+                }
+                let tot = shared.total_freed.load(Ordering::Relaxed);
+                let cat = Category::ALL[shared.active_cat_idx.load(Ordering::Relaxed).min(8)];
+                let path = shared.latest_path.lock().map(|g| g.clone()).unwrap_or_default();
+                on_progress(cat, path, tot, by_cat);
+
+                if is_done {
+                    break;
+                }
+            }
+        }
+    });
+
+    if !cancel.load(Ordering::Relaxed) {
+        let mut dirs = shared
+            .prune_dirs
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        if !dirs.is_empty() {
+            dirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut start = 0;
+            while start < dirs.len() {
+                let d = dirs[start].0;
+                let mut end = start + 1;
+                while end < dirs.len() && dirs[end].0 == d {
+                    end += 1;
+                }
+                let slice = &dirs[start..end];
+                if slice.len() > 32 {
+                    let chunk_sz = (slice.len() + worker_count - 1) / worker_count;
+                    std::thread::scope(|s| {
+                        for chunk in slice.chunks(chunk_sz) {
+                            s.spawn(move || {
+                                for (_, wpath) in chunk {
+                                    unsafe {
+                                        RemoveDirectoryW(wpath.as_ptr());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for (_, wpath) in slice {
+                        unsafe {
+                            RemoveDirectoryW(wpath.as_ptr());
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
+    }
+
+    let mut freed_by_cat = [0u64; 9];
+    for i in 0..9 {
+        freed_by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
+    }
+    let bytes_freed = shared.total_freed.load(Ordering::Relaxed);
+    let cleared_item_ids = shared
+        .cleared_ids
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let (_, remaining_items) = query_recycle_bin(&drive_root);
+    let (_, disk_used, disk_free) = query_disk_space(&drive_root).unwrap_or((0, 0, 0));
+
+    ClearSummary {
+        bytes_freed,
+        freed_by_cat,
+        cleared_item_ids,
+        remaining_items,
+        registry_cleared: reg_cleared.load(Ordering::Relaxed),
+        disk_used,
+        disk_free,
+    }
+}
+
+pub fn spawn_clear_selected(
+    category: Option<Category>,
+    items: Vec<CleanItem>,
+    drive_root: String,
+    tx: Sender<WorkerEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let summary = run_clear_selected_sync(
+            items,
+            drive_root,
+            cancel,
+            |active_cat, current_path, bytes_freed, freed_by_cat| {
+                let _ = tx.send(WorkerEvent::ClearProgress {
+                    active_cat,
+                    current_path,
+                    bytes_freed,
+                    freed_by_cat,
+                });
+            },
+        );
+        let _ = tx.send(WorkerEvent::ClearFinished {
+            category,
+            bytes_freed: summary.bytes_freed,
+            freed_by_cat: summary.freed_by_cat,
+            cleared_item_ids: summary.cleared_item_ids,
+            remaining_items: summary.remaining_items,
+            registry_cleared: summary.registry_cleared,
+            disk_used: summary.disk_used,
+            disk_free: summary.disk_free,
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparse_and_cloud_attributes_detected() {
+        assert!(!is_reparse_or_cloud_only(0x20));
+        assert!(is_reparse_or_cloud_only(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(is_reparse_or_cloud_only(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
+        assert!(is_reparse_or_cloud_only(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+    }
+
+    #[test]
+    fn zero_logout_denylist_protects_all_sessions_and_allows_caches() {
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Google\Chrome\User Data\Default\Cookies")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Google\Chrome\User Data\Default\Login Data")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Google\Chrome\User Data\Default\Local Storage\leveldb")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Google\Chrome\User Data\Default\IndexedDB")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Roaming\Mozilla\Firefox\Profiles\abc\cookies.sqlite")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Roaming\Mozilla\Firefox\Profiles\abc\logins.json")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\DiscordPhoenix\accounts\token.json")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\ZaloPC\zalo.db")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Service Worker\ScriptCache")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Service Worker\CacheStorage")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Shared Dictionary\cache")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\WebStorage\104\CacheStorage")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Extensions\abc\cache")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\DNR Extension Rules")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Local Extension Settings\abc")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\component_crx_cache")));
+        assert!(contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\extensions_crx_cache")));
+
+        assert!(!contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\GPUCache")));
+        assert!(!contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data")));
+        assert!(!contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\imput\Helium\User Data\Default\Code Cache")));
+        assert!(!contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\ZaloPC\ImageCache")));
+        assert!(!contains_auth_or_session_path(Path::new(r"C:\Users\w\AppData\Local\Mozilla\Firefox\Profiles\abc\cache2")));
+    }
+
+    #[test]
+    fn locked_browser_profile_cache_is_skipped_on_scan_and_delete() {
+        let base = std::env::temp_dir().join(format!("dopamine_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_data = base.join("User Data");
+        let cache_dir = user_data.join("Default").join("Cache");
+        let cache_data = cache_dir.join("Cache_Data");
+        fs::create_dir_all(&cache_data).unwrap();
+        let cached_entry = cache_data.join("f_000001");
+        fs::write(&cached_entry, b"cached_http_payload").unwrap();
+
+        let lockfile = user_data.join("lockfile");
+        let lock_handle = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lockfile)
+            .unwrap();
+
+        assert!(is_browser_cache_in_use(&cache_dir));
+
+        let items = vec![CleanItem {
+            id: "dir:locked".to_string(),
+            category: Category::SocialBrowser,
+            bytes: 19,
+            target: CleanTarget::CacheDir(cache_dir.clone()),
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let summary = run_clear_selected_sync(items.clone(), "C:\\".to_string(), cancel.clone(), |_, _, _, _| {});
+        assert_eq!(summary.bytes_freed, 0);
+        assert!(cached_entry.is_file(), "locked live browser cache must stay untouched");
+
+        drop(lock_handle);
+        assert!(!is_browser_cache_in_use(&cache_dir));
+
+        let summary2 = run_clear_selected_sync(items, "C:\\".to_string(), cancel, |_, _, _, _| {});
+        assert!(summary2.bytes_freed >= 19);
+        assert!(!cached_entry.exists(), "closed browser cache should be cleaned cleanly");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_detector_keeps_oldest_and_flags_only_extra_copies() {
+        let base = std::env::temp_dir().join(format!("dopamine_dup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let f1 = base.join("orig.bin");
+        let f2 = base.join("copy.bin");
+        let f3 = base.join("diff.bin");
+
+        let mut payload = vec![0xABu8; 1_100_000];
+        fs::write(&f1, &payload).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&f2, &payload).unwrap();
+        payload[500_000] = 0xCD;
+        fs::write(&f3, &payload).unwrap();
+
+        let candidates = vec![
+            (1_100_000, f1.to_string_lossy().into_owned(), Category::Documents),
+            (1_100_000, f2.to_string_lossy().into_owned(), Category::Documents),
+            (1_100_000, f3.to_string_lossy().into_owned(), Category::Documents),
+        ];
+        let dups = find_duplicate_files(candidates);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].category, Category::Documents);
+        assert!(matches!(&dups[0].target, CleanTarget::SingleFile(p) if p.ends_with("copy.bin")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn whitelist_prefix_check_is_strict() {
+        let roots = vec![PathBuf::from(r"C:\Users\w00t\AppData\Local\Temp")];
+        assert!(is_within_whitelisted_roots(
+            Path::new(r"C:\Users\w00t\AppData\Local\Temp\foo.tmp"),
+            &roots
+        ));
+        assert!(!is_within_whitelisted_roots(
+            Path::new(r"C:\Users\w00t\AppData\Local\Temp2\foo.tmp"),
+            &roots
+        ));
+        assert!(!is_within_whitelisted_roots(
+            Path::new(r"C:\Users\w00t\Documents\secret.docx"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn parse_recycle_i_v2_extracts_filename() {
+        let mut buf = vec![0u8; 28];
+        buf[0..8].copy_from_slice(&2u64.to_le_bytes());
+        let name: Vec<u16> = r"C:\Users\w00t\Videos\Screen recording.mp4"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        for w in name {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(
+            parse_recycle_i_file(&buf).as_deref(),
+            Some("Screen recording.mp4")
+        );
+    }
+
+    #[test]
+    fn extension_classification_maps_expected_categories() {
+        assert_eq!(classify_extension("png"), Category::Media);
+        assert_eq!(classify_extension("MKV"), Category::Media);
+        assert_eq!(classify_extension("flac"), Category::Media);
+        assert_eq!(classify_extension("rs"), Category::Developer);
+        assert_eq!(classify_extension("pdf"), Category::Documents);
+        assert_eq!(classify_extension("pak"), Category::Apps);
+        assert_eq!(classify_extension("asar"), Category::Apps);
+        assert_eq!(classify_extension("sqlite"), Category::Apps);
+        assert_eq!(classify_extension("ldb"), Category::Apps);
+    }
+
+    #[test]
+    fn dynamic_cache_discovery_finds_nested_app_caches() {
+        let base = std::env::temp_dir().join(format!("dopamine_cache_test_{}", std::process::id()));
+        let gpu = base.join("Helium").join("User Data").join("Default").join("GPUCache");
+        let cdata = base.join("SomeApp").join("Cache").join("Cache_Data");
+        let ff = base.join("Fox").join("Profiles").join("abc").join("cache2");
+        fs::create_dir_all(&gpu).unwrap();
+        fs::create_dir_all(&cdata).unwrap();
+        fs::create_dir_all(&ff).unwrap();
+
+        let mut found = Vec::new();
+        discover_dynamic_caches_under(&base, &mut found);
+        let norm: Vec<PathBuf> = finalize_non_nested_roots(found);
+        assert!(norm.contains(&gpu));
+        assert!(norm.contains(&ff));
+        assert!(norm.contains(&base.join("SomeApp").join("Cache")));
+        assert!(!norm.contains(&cdata));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn utf16_classifiers_match_zero_alloc() {
+        let img: Vec<u16> = "vacation.JPEG".encode_utf16().collect();
+        let dev_dir: Vec<u16> = "node_modules".encode_utf16().collect();
+        let normal_dir: Vec<u16> = "Projects".encode_utf16().collect();
+        assert_eq!(classify_file_u16(&img, 1024, false).0, Category::Media);
+        assert_eq!(
+            classify_file_u16(&"setup.exe".encode_utf16().collect::<Vec<u16>>(), 2_000_000, true),
+            (Category::Installers, true)
+        );
+        assert!(is_dev_dir_name_u16(&dev_dir));
+        assert!(!is_dev_dir_name_u16(&normal_dir));
+    }
+
+    #[test]
+    fn extended_search_pattern_formats_cleanly() {
+        let mut buf = Vec::new();
+        build_extended_search_pattern(r"C:\Program Files\", &mut buf);
+        assert_eq!(String::from_utf16_lossy(&buf[..buf.len() - 1]), r"\\?\C:\Program Files\*");
+        build_extended_search_pattern(r"C:\", &mut buf);
+        assert_eq!(String::from_utf16_lossy(&buf[..buf.len() - 1]), r"\\?\C:\*");
+    }
+
+    #[test]
+    fn parallel_delete_respects_zero_logout_and_cleans_fast() {
+        let base = std::env::temp_dir().join(format!("dopamine_pdel_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        for d in 0..40 {
+            let sub = base.join(format!("sub_{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..50 {
+                fs::write(sub.join(format!("f_{f:02}.tmp")), b"cache_bytes_1234").unwrap();
+            }
+        }
+
+        let ro_file = base.join("readonly_cache.tmp");
+        fs::write(&ro_file, b"readonly").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        let decoy_cookies = base.join("Cookies");
+        let decoy_login = base.join("Login Data");
+        fs::write(&decoy_cookies, b"session_cookie").unwrap();
+        fs::write(&decoy_login, b"saved_password").unwrap();
+
+        let items = vec![CleanItem {
+            id: "test:cache".to_string(),
+            category: Category::SocialBrowser,
+            bytes: 2001 * 16,
+            target: CleanTarget::CacheDir(base.clone()),
+        }];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let summary = run_clear_selected_sync(items, "C:\\".to_string(), cancel, |_, _, _, _| {});
+
+        assert!(base.is_dir(), "root cache dir must remain");
+        assert!(decoy_cookies.is_file(), "Cookies must NOT be deleted");
+        assert!(decoy_login.is_file(), "Login Data must NOT be deleted");
+        assert!(!ro_file.exists(), "read-only cache file must be deleted");
+        for d in 0..40 {
+            assert!(
+                !base.join(format!("sub_{d:02}")).exists(),
+                "empty subdir sub_{d:02} must be pruned"
+            );
+        }
+        assert!(summary.bytes_freed >= 2000 * 16);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_category_routes_updaters_and_windows_logs_correctly() {
+        assert_eq!(
+            classify_cache_category(
+                Path::new(r"C:\Program Files (x86)\Google\GoogleUpdater\crx_cache"),
+                false
+            ),
+            Category::Installers
+        );
+        assert_eq!(
+            classify_cache_category(
+                Path::new(r"C:\Program Files (x86)\Microsoft\EdgeUpdate\Download"),
+                false
+            ),
+            Category::Installers
+        );
+        assert_eq!(
+            classify_cache_category(
+                Path::new(r"C:\ProgramData\Microsoft\Windows\DeliveryOptimization\Cache"),
+                false
+            ),
+            Category::Installers
+        );
+        assert_eq!(
+            classify_cache_category(Path::new(r"C:\Windows\Logs"), false),
+            Category::Caches
+        );
+        assert_eq!(
+            classify_cache_category(Path::new(r"C:\Windows\Prefetch"), false),
+            Category::Caches
+        );
+        assert_eq!(
+            classify_cache_category(Path::new(r"C:\Windows\Minidump"), false),
+            Category::Caches
+        );
+        assert_eq!(
+            classify_cache_category(
+                Path::new(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"),
+                false
+            ),
+            Category::Caches
+        );
+    }
+
+    #[test]
+    fn build_subdir_verification_requires_manifests_and_blocks_app_bundles() {
+        assert!(is_verified_build_subdir("target", MARKER_CARGO_OR_POM));
+        assert!(!is_verified_build_subdir("target", MARKER_PACKAGE_JSON));
+        assert!(is_verified_build_subdir("node_modules", MARKER_PACKAGE_JSON));
+        assert!(is_verified_build_subdir(".next", MARKER_PACKAGE_JSON));
+        assert!(!is_verified_build_subdir("node_modules", 0));
+        assert!(!is_verified_build_subdir("node_modules", MARKER_PACKAGE_JSON | MARKER_ASAR));
+        assert!(is_verified_build_subdir(".gradle", MARKER_GRADLE_OR_CMAKE));
+        assert!(is_verified_build_subdir(".venv", MARKER_PYTHON));
+        assert!(is_verified_build_subdir("obj", MARKER_DOTNET));
+        assert!(is_app_bundle_path(r"D:\Antigravity IDE\resources\app"));
+        assert!(is_app_bundle_path(r"D:\CrosshairX\resources\app.asar.unpacked"));
+        assert!(!is_app_bundle_path(r"D:\CodeShii\Dopamine"));
+    }
+
+    #[test]
+    fn squirrel_discovery_finds_only_nupkg_files() {
+        let base = std::env::temp_dir().join(format!("dopamine_squir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pkgs = base.join("GitHubDesktop").join("packages");
+        fs::create_dir_all(&pkgs).unwrap();
+        let nupkg = pkgs.join("GitHubDesktop-4.0.0-full.nupkg");
+        let releases = pkgs.join("RELEASES");
+        fs::write(&nupkg, b"zip_payload_nupkg").unwrap();
+        fs::write(&releases, b"SHA1 GitHubDesktop-4.0.0-full.nupkg 17").unwrap();
+
+        let found = discover_squirrel_nupkg_files(&base);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "GitHubDesktop");
+        assert_eq!(found[0].1, nupkg);
+        assert!(releases.is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_dir_clear_removes_root_directory_and_respects_zero_logout() {
+        let base = std::env::temp_dir().join(format!("dopamine_builddir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let build = base.join("target");
+        let sub = build.join("debug");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("app.rlib"), b"compiled_artifact").unwrap();
+
+        let items = vec![CleanItem {
+            id: "build:test".to_string(),
+            category: Category::Developer,
+            bytes: 17,
+            target: CleanTarget::BuildDir(build.clone()),
+        }];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let summary = run_clear_selected_sync(items, "C:\\".to_string(), cancel, |_, _, _, _| {});
+        assert!(!build.exists(), "BuildDir root must be removed once emptied");
+        assert_eq!(summary.bytes_freed, 17);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_real_scan_speed() {
+        let t0 = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let snap = run_scan_sync("C:\\".to_string(), cancel, |_, _, _, _| {}, |_, _, _| {})
+            .expect("scan should complete");
+        let elapsed = t0.elapsed();
+        let total_files: u64 = snap.categories.iter().map(|c| c.file_count).sum();
+        let total_gb = snap.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "Parallel FindFirstFileExW scan finished in {:.2}ms | {} files | {:.2} GB used",
+            elapsed.as_secs_f64() * 1000.0,
+            total_files,
+            total_gb
+        );
+        for cat in Category::ALL {
+            let st = &snap.categories[cat.index()];
+            let top: Vec<String> = st
+                .top_folders
+                .iter()
+                .take(3)
+                .map(|(n, b)| format!("{n}={:.2}G", *b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                .collect();
+            println!(
+                "  {:<16} {:>7.2} GB  clear={:>6.2} GB  ({:>6} files)  top: [{}]",
+                cat.label(),
+                st.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                st.clearable_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                st.file_count,
+                top.join(", ")
+            );
+        }
+        assert!(snap.total_bytes > 0);
+    }
+}

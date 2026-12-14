@@ -1,0 +1,125 @@
+use crate::model::Category;
+use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, vec2};
+
+// Verified Apple SF Symbols PUA glyphs embedded in SF-Pro-Rounded-Heavy.otf
+pub const SF_APPS: char = '\u{100688}'; // square.grid.2x2.fill
+pub const SF_DEVELOPER: char = '\u{100A8F}'; // apple.terminal.fill
+pub const SF_SOCIAL_BROWSER: char = '\u{1001AA}'; // globe
+pub const SF_MEDIA: char = '\u{1003B7}'; // film.fill
+pub const SF_DOCUMENTS: char = '\u{100240}'; // text.document.fill
+pub const SF_INSTALLERS: char = '\u{10041B}'; // shippingbox.fill
+pub const SF_SYSTEM_DATA: char = '\u{1003A1}'; // lock.fill
+pub const SF_CACHES: char = '\u{10041F}'; // square.stack.3d.up.fill
+pub const SF_TRASH: char = '\u{100212}'; // trash.fill
+
+pub const SF_RESCAN: char = '\u{100148}'; // arrow.clockwise
+pub const SF_SPINNER: char = '\u{1001EF}'; // rays
+pub const SF_CHECK: char = '\u{100063}'; // checkmark.circle.fill
+pub const SF_CLOSE: char = '\u{100184}'; // xmark
+pub const SF_OPEN_ARROW: char = '\u{10012F}'; // arrow.up.right
+
+pub fn sf_symbol_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("sf_symbols".into()))
+}
+
+pub const fn category_symbol(cat: Category) -> char {
+    match cat {
+        Category::Apps => SF_APPS,
+        Category::Developer => SF_DEVELOPER,
+        Category::SocialBrowser => SF_SOCIAL_BROWSER,
+        Category::Media => SF_MEDIA,
+        Category::Documents => SF_DOCUMENTS,
+        Category::Installers => SF_INSTALLERS,
+        Category::SystemData => SF_SYSTEM_DATA,
+        Category::Caches => SF_CACHES,
+        Category::Trash => SF_TRASH,
+    }
+}
+
+fn draw_sf_symbol(
+    painter: &Painter,
+    center: Pos2,
+    glyph: char,
+    size: f32,
+    color: Color32,
+    angle: f32,
+) {
+    let galley = painter.layout_no_wrap(glyph.to_string(), sf_symbol_font(size), color);
+    let vc = if galley.mesh_bounds.is_finite() {
+        galley.mesh_bounds.center().to_vec2()
+    } else {
+        galley.rect.center().to_vec2()
+    };
+    let (sin_a, cos_a) = angle.sin_cos();
+    let rotated = vec2(vc.x * cos_a - vc.y * sin_a, vc.x * sin_a + vc.y * cos_a);
+    let pos = center - rotated;
+
+    let mut shape = egui::epaint::TextShape::new(pos, galley, Color32::WHITE);
+    shape.angle = angle;
+    painter.add(egui::Shape::Text(shape));
+}
+
+pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: Category, alpha: f32) {
+    let size = rect.height().min(rect.width()) * 0.92;
+    let color = cat.color().gamma_multiply(alpha);
+    draw_sf_symbol(painter, rect.center(), category_symbol(cat), size, color, 0.0);
+}
+
+pub fn draw_rescan_icon(painter: &Painter, center: Pos2, size: f32, color: Color32, angle: f32) {
+    draw_sf_symbol(painter, center, SF_RESCAN, size, color, angle);
+}
+
+pub fn draw_spinner(painter: &Painter, center: Pos2, size: f32, time: f64, color: Color32) {
+    let angle = ((time as f32) * 3.4) % std::f32::consts::TAU;
+    draw_sf_symbol(painter, center, SF_SPINNER, size, color, angle);
+}
+
+pub fn draw_check_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    draw_sf_symbol(painter, center, SF_CHECK, size, color, 0.0);
+}
+
+pub fn draw_close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    draw_sf_symbol(painter, center, SF_CLOSE, size, color, 0.0);
+}
+
+pub fn draw_open_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    draw_sf_symbol(painter, center, SF_OPEN_ARROW, size, color, 0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn category_symbols_are_distinct_apple_pua_glyphs() {
+        let mut seen = HashSet::new();
+        for cat in Category::ALL {
+            let sym = category_symbol(cat);
+            assert!(
+                sym >= '\u{100000}',
+                "Expected Apple SF Symbols PUA glyph for {:?}, got U+{:X}",
+                cat,
+                sym as u32
+            );
+            assert!(
+                seen.insert(sym),
+                "Duplicate SF Symbol U+{:X} for {:?}",
+                sym as u32,
+                cat
+            );
+        }
+        assert_eq!(seen.len(), 9);
+    }
+
+    #[test]
+    fn ui_control_symbols_are_apple_pua_glyphs() {
+        for sym in [SF_RESCAN, SF_SPINNER, SF_CHECK, SF_CLOSE, SF_OPEN_ARROW] {
+            assert!(
+                sym >= '\u{100000}',
+                "Expected Apple SF Symbols PUA glyph, got U+{:X}",
+                sym as u32
+            );
+        }
+    }
+}
