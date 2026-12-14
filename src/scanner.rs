@@ -4,13 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
     FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, RemoveDirectoryW,
@@ -18,9 +20,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHERB_NOSOUND, SHQUERYRBINFO,
+    IsUserAnAdmin, SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteW, SHERB_NOCONFIRMATION,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
@@ -213,6 +218,53 @@ pub fn empty_recycle_bin_api(root: &str) {
             SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
         );
     }
+}
+
+pub fn is_process_elevated() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+pub fn relaunch_as_admin(hwnd: HWND, drive_root: &str, clear_arg: Option<&str>) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy();
+    let trimmed = drive_root.trim();
+    let drive_arg = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{}:\\", &trimmed[0..1].to_ascii_uppercase())
+    } else {
+        "C:\\".to_string()
+    };
+    let mut params = format!("--deep --drive \"{drive_arg}\"");
+    if let Some(arg) = clear_arg {
+        params.push_str(" --clear ");
+        params.push_str(arg);
+    }
+    let op_w = to_wide_null("runas");
+    let exe_w = to_wide_null(&exe_str);
+    let params_w = to_wide_null(&params);
+    let ret = unsafe {
+        ShellExecuteW(
+            hwnd,
+            op_w.as_ptr(),
+            exe_w.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (ret as isize) > 32
+}
+
+pub fn is_path_admin_protected(path: &Path) -> bool {
+    let lower = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    lower.contains("\\windows\\")
+        || lower.contains("\\programdata\\")
+        || lower.contains("\\program files\\")
+        || lower.contains("\\program files (x86)\\")
+        || lower.contains("\\$windows.~bt")
+        || lower.contains("\\$windows.~ws")
+        || lower.ends_with("\\memory.dmp")
 }
 
 #[cfg(test)]
@@ -515,6 +567,150 @@ pub fn discover_safe_cache_roots(
     finalize_non_nested_roots(candidates)
 }
 
+pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
+    let packages = local_appdata.join("Packages");
+    if !packages.is_dir() {
+        return Vec::new();
+    }
+    if fs::symlink_metadata(&packages)
+        .map(|m| is_reparse_or_cloud_only(m.file_attributes()))
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(&packages) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let pkg = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&pkg) else {
+            continue;
+        };
+        if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_dir() {
+            continue;
+        }
+        for sub in [
+            pkg.join("TempState"),
+            pkg.join("AC").join("Temp"),
+            pkg.join("AC").join("INetCache"),
+        ] {
+            if sub.is_dir() && !contains_auth_or_session_path(&sub) {
+                out.push(sub);
+            }
+        }
+    }
+    out
+}
+
+pub fn discover_windows_shell_caches(local_appdata: &Path) -> Vec<(PathBuf, u64)> {
+    let explorer = local_appdata.join("Microsoft").join("Windows").join("Explorer");
+    if !explorer.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(&explorer) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fp = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&fp) else {
+            continue;
+        };
+        if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if (lower.starts_with("thumbcache_") || lower.starts_with("iconcache_"))
+            && lower.ends_with(".db")
+            && !contains_auth_or_session_path(&fp)
+        {
+            out.push((fp, meta.len()));
+        }
+    }
+    out
+}
+
+pub fn discover_deep_cache_roots(
+    local_appdata: &Path,
+    appdata: &Path,
+    drive_root: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from(format!(
+            "{drive_root}Windows\\ServiceProfiles\\LocalService\\AppData\\Local\\FontCache"
+        )),
+        PathBuf::from(format!("{drive_root}ProgramData\\NVIDIA Corporation\\Downloader")),
+        PathBuf::from(format!("{drive_root}ProgramData\\NVIDIA Corporation\\NV_Cache")),
+        local_appdata.join("AMD").join("DxcCache"),
+        local_appdata.join("AMD").join("VkCache"),
+        appdata.join("Adobe").join("Common").join("Media Cache Files"),
+        appdata.join("Adobe").join("Common").join("Media Cache"),
+        appdata.join("Adobe").join("Common").join("Peak Files"),
+        local_appdata.join("Adobe").join("Common").join("Media Cache Files"),
+        local_appdata.join("Adobe").join("Common").join("Media Cache"),
+        local_appdata.join("Adobe").join("Common").join("Peak Files"),
+        local_appdata.join("Riot Games").join("Riot Client").join("Logs"),
+    ];
+
+    let epic_saved = local_appdata.join("EpicGamesLauncher").join("Saved");
+    if epic_saved.is_dir() {
+        candidates.push(epic_saved.join("Logs"));
+        if let Ok(entries) = fs::read_dir(&epic_saved) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("webcache")
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+
+    candidates.extend(discover_uwp_package_caches(local_appdata));
+    finalize_non_nested_roots(candidates)
+}
+
+pub fn discover_deep_dev_cache_roots(user_profile: &Path, local_appdata: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        local_appdata.join("Android").join("Sdk").join(".temp"),
+        user_profile.join(".android").join("cache"),
+        user_profile.join(".android").join("build-cache"),
+        local_appdata.join("Docker").join("log"),
+        user_profile.join(".docker").join("buildx"),
+        local_appdata.join("pip").join("http"),
+        local_appdata.join("pip").join("wheels"),
+    ];
+
+    let jetbrains = local_appdata.join("JetBrains");
+    if let Ok(entries) = fs::read_dir(&jetbrains) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                candidates.push(p.join("caches"));
+                candidates.push(p.join("log"));
+            }
+        }
+    }
+
+    let vs_root = local_appdata.join("Microsoft").join("VisualStudio");
+    if let Ok(entries) = fs::read_dir(&vs_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                candidates.push(p.join("ComponentModelCache"));
+            }
+        }
+    }
+
+    finalize_non_nested_roots(candidates)
+}
+
 pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     let Ok(app_dirs) = fs::read_dir(local_appdata) else {
@@ -630,6 +826,9 @@ pub fn classify_cache_category(path: &Path, is_dev_cache: bool) -> Category {
         || lower.contains("squirreltemp")
         || lower.contains("softwaredistribution")
         || lower.contains("deliveryoptimization")
+        || lower.contains("\\nvidia corporation\\downloader")
+        || lower.contains("\\$windows.~bt")
+        || lower.contains("\\$windows.~ws")
     {
         return Category::Installers;
     }
@@ -740,6 +939,27 @@ fn cache_display_label(path: &Path, local_appdata: &Path, appdata: &Path) -> Str
         || lower_full.ends_with("\\crashdumps")
     {
         return "Crash Dumps".to_string();
+    }
+    if lower_full.contains("\\nvidia corporation\\downloader") {
+        return "NVIDIA Drivers".to_string();
+    }
+    if lower_full.contains("\\$windows.~bt") || lower_full.contains("\\$windows.~ws") {
+        return "Windows Upgrade".to_string();
+    }
+    if lower_full.contains("\\fontcache") {
+        return "Font Cache".to_string();
+    }
+    if lower_full.contains("\\packages\\") {
+        return "Store Apps".to_string();
+    }
+    if lower_full.contains("\\adobe\\common\\") {
+        return "Adobe Media Cache".to_string();
+    }
+    if lower_full.contains("\\epicgameslauncher\\") {
+        return "Epic Games".to_string();
+    }
+    if lower_full.contains("\\riot games\\") {
+        return "Riot Client".to_string();
     }
 
     let name = path
@@ -1002,6 +1222,7 @@ struct CleanBucket {
     category: Category,
     path: PathBuf,
     bytes: AtomicU64,
+    remove_root: bool,
 }
 
 struct DynamicCleanBucket {
@@ -1159,7 +1380,9 @@ fn scan_single_dir(
 
                 let mut skip_claimed = false;
                 if !shared.claimed_files.is_empty()
-                    && ends_with_ignore_ascii_case_u16(name_u16, b".nupkg")
+                    && (ends_with_ignore_ascii_case_u16(name_u16, b".nupkg")
+                        || ends_with_ignore_ascii_case_u16(name_u16, b".db")
+                        || ends_with_ignore_ascii_case_u16(name_u16, b".dmp"))
                 {
                     scratch.child_name.clear();
                     for c in std::char::decode_utf16(name_u16.iter().copied()) {
@@ -1415,6 +1638,7 @@ pub fn find_duplicate_files(candidates: Vec<(u64, String, Category)>) -> Vec<Cle
                         id: format!("dup:{}", normalize_key(&p)),
                         category: cat,
                         bytes: len,
+                        requires_admin: false,
                         target: CleanTarget::SingleFile(p),
                     });
                 }
@@ -1608,6 +1832,7 @@ fn dir_has_app_bundle_markers(dir: &Path) -> bool {
 
 pub fn run_scan_sync(
     drive_root: String,
+    deep_mode: bool,
     cancel: Arc<AtomicBool>,
     on_start: impl FnOnce(&str, u64, u64, u64),
     on_progress: impl Fn(String, [CategoryStats; 9], u64),
@@ -1659,6 +1884,8 @@ pub fn run_scan_sync(
     let mut claimed_files: HashSet<String> = HashSet::new();
     let mut squirrel_items: Vec<CleanItem> = Vec::new();
     let mut squirrel_tops: HashMap<String, u64> = HashMap::new();
+    let mut deep_items: Vec<CleanItem> = Vec::new();
+    let mut deep_cache_tops: Vec<(&'static str, u64)> = Vec::new();
     let mut key_buf = String::with_capacity(256);
     let mut direct_bytes = [0u64; 9];
     let mut direct_counts = [0u64; 9];
@@ -1666,8 +1893,16 @@ pub fn run_scan_sync(
 
     if is_os_drive {
         // Priority 1: Safe rebuildable Caches & Orphaned Updaters routed straight into their owning Category
-        let cache_roots =
+        let mut cache_roots =
             discover_safe_cache_roots(&user_profile, &local_appdata, &appdata, &drive_root);
+        if deep_mode {
+            cache_roots.extend(discover_deep_cache_roots(
+                &local_appdata,
+                &appdata,
+                &drive_root,
+            ));
+            cache_roots = finalize_non_nested_roots(cache_roots);
+        }
         for r in &cache_roots {
             let cat = classify_cache_category(r, false);
             let label = cache_display_label(r, &local_appdata, &appdata);
@@ -1676,6 +1911,7 @@ pub fn run_scan_sync(
                 category: cat,
                 path: r.clone(),
                 bytes: AtomicU64::new(0),
+                remove_root: false,
             });
             add_root_task(
                 r.clone(),
@@ -1694,6 +1930,88 @@ pub fn run_scan_sync(
             );
         }
 
+        if deep_mode {
+            // Windows upgrade leftover directories ($WINDOWS.~BT / $WINDOWS.~WS)
+            for upgrade_dir in ["$WINDOWS.~BT", "$WINDOWS.~WS"] {
+                let p = PathBuf::from(format!("{drive_root}{upgrade_dir}"));
+                let is_valid_dir = p.is_dir()
+                    && fs::symlink_metadata(&p)
+                        .map(|m| !is_reparse_or_cloud_only(m.file_attributes()))
+                        .unwrap_or(false);
+                if is_valid_dir {
+                    let cb_idx = clean_buckets.len();
+                    clean_buckets.push(CleanBucket {
+                        category: Category::Installers,
+                        path: p.clone(),
+                        bytes: AtomicU64::new(0),
+                        remove_root: true,
+                    });
+                    add_root_task(
+                        p,
+                        Some(Category::Installers),
+                        Some(Category::Installers),
+                        false,
+                        false,
+                        false,
+                        Some(Category::Installers),
+                        Some("Windows Upgrade".to_string()),
+                        Some(cb_idx),
+                        &mut exclusions,
+                        &mut top_buckets,
+                        &mut initial_tasks,
+                        &mut key_buf,
+                    );
+                }
+            }
+
+            // Kernel MEMORY.DMP
+            let mem_dmp = PathBuf::from(format!("{drive_root}Windows\\MEMORY.DMP"));
+            if let Ok(meta) = fs::symlink_metadata(&mem_dmp) {
+                if !is_reparse_or_cloud_only(meta.file_attributes())
+                    && meta.is_file()
+                    && meta.len() > 0
+                {
+                    let len = meta.len();
+                    let key = normalize_key(&mem_dmp);
+                    claimed_files.insert(key.clone());
+                    let idx = Category::Caches.index();
+                    direct_bytes[idx] = direct_bytes[idx].saturating_add(len);
+                    direct_counts[idx] = direct_counts[idx].saturating_add(1);
+                    direct_clearable[idx] = direct_clearable[idx].saturating_add(len);
+                    deep_cache_tops.push(("Crash Dumps", len));
+                    deep_items.push(CleanItem {
+                        id: format!("dmp:{key}"),
+                        category: Category::Caches,
+                        bytes: len,
+                        requires_admin: true,
+                        target: CleanTarget::SingleFile(mem_dmp),
+                    });
+                }
+            }
+
+            // Windows Thumbnail & Icon cache DBs
+            let mut shell_total = 0u64;
+            for (fp, len) in discover_windows_shell_caches(&local_appdata) {
+                let key = normalize_key(&fp);
+                claimed_files.insert(key.clone());
+                let idx = Category::Caches.index();
+                direct_bytes[idx] = direct_bytes[idx].saturating_add(len);
+                direct_counts[idx] = direct_counts[idx].saturating_add(1);
+                direct_clearable[idx] = direct_clearable[idx].saturating_add(len);
+                shell_total = shell_total.saturating_add(len);
+                deep_items.push(CleanItem {
+                    id: format!("shellcache:{key}"),
+                    category: Category::Caches,
+                    bytes: len,
+                    requires_admin: false,
+                    target: CleanTarget::SingleFile(fp),
+                });
+            }
+            if shell_total > 0 {
+                deep_cache_tops.push(("Thumbnail Cache", shell_total));
+            }
+        }
+
         // Priority 1b: Squirrel / Electron leftover .nupkg packages in %LOCALAPPDATA%\<App>\packages
         for (app_name, pkg_path, pkg_bytes) in discover_squirrel_nupkg_files(&local_appdata) {
             let key = normalize_key(&pkg_path);
@@ -1707,13 +2025,18 @@ pub fn run_scan_sync(
                 id: format!("nupkg:{key}"),
                 category: Category::Installers,
                 bytes: pkg_bytes,
+                requires_admin: false,
                 target: CleanTarget::SingleFile(pkg_path),
             });
         }
 
         // Priority 2a: Clearable Developer & safe AI caches
-        let dev_cache_roots =
+        let mut dev_cache_roots =
             discover_clearable_dev_cache_roots(&user_profile, &local_appdata, &appdata);
+        if deep_mode {
+            dev_cache_roots.extend(discover_deep_dev_cache_roots(&user_profile, &local_appdata));
+            dev_cache_roots = finalize_non_nested_roots(dev_cache_roots);
+        }
         for r in &dev_cache_roots {
             let label = r
                 .file_name()
@@ -1732,6 +2055,7 @@ pub fn run_scan_sync(
                 category: Category::Developer,
                 path: r.clone(),
                 bytes: AtomicU64::new(0),
+                remove_root: false,
             });
             add_root_task(
                 r.clone(),
@@ -2273,6 +2597,11 @@ pub fn run_scan_sync(
             categories[Category::Installers.index()].record_top_folder(app_name, b);
         }
     }
+    for (label, b) in deep_cache_tops {
+        if b > 0 {
+            categories[Category::Caches.index()].record_top_folder(label, b);
+        }
+    }
 
     // Reconcile against real OS volume stats so sum(9 categories) == used_bytes
     let (final_total, final_used, final_free) =
@@ -2304,20 +2633,29 @@ pub fn run_scan_sync(
     categories[Category::SystemData.index()].clearable_bytes = 0;
 
     let mut clean_items = Vec::new();
+    let mut has_dism_cleanup = false;
     if is_os_drive {
-        let reg_items = crate::registry::scan_abandoned_registry(&list_fixed_drives());
+        let reg_items = crate::registry::scan_abandoned_registry(&list_fixed_drives(), deep_mode);
         categories[Category::Caches.index()].registry_count = reg_items.len() as u64;
         clean_items.extend(reg_items);
     }
     clean_items.extend(squirrel_items);
+    clean_items.extend(deep_items);
     for cb in &shared.clean_buckets {
         let b = cb.bytes.load(Ordering::Relaxed);
         if b > 0 {
+            let requires_admin = is_path_admin_protected(&cb.path);
+            let target = if cb.remove_root {
+                CleanTarget::BuildDir(cb.path.clone())
+            } else {
+                CleanTarget::CacheDir(cb.path.clone())
+            };
             clean_items.push(CleanItem {
                 id: format!("dir:{}", normalize_key(&cb.path)),
                 category: cb.category,
                 bytes: b,
-                target: CleanTarget::CacheDir(cb.path.clone()),
+                requires_admin,
+                target,
             });
         }
     }
@@ -2331,6 +2669,7 @@ pub fn run_scan_sync(
                     id: format!("build:{}", normalize_key(&db.path)),
                     category: db.category,
                     bytes: b,
+                    requires_admin: false,
                     target: CleanTarget::BuildDir(db.path),
                 });
             }
@@ -2353,6 +2692,7 @@ pub fn run_scan_sync(
             id: format!("inst:{}", normalize_key(&p)),
             category: Category::Installers,
             bytes: len,
+            requires_admin: false,
             target: CleanTarget::SingleFile(p),
         });
     }
@@ -2367,7 +2707,8 @@ pub fn run_scan_sync(
         .unwrap_or_default();
     let dup_items = find_duplicate_files(dup_raw);
     let mut dup_bytes = 0u64;
-    for item in dup_items {
+    for mut item in dup_items {
+        item.requires_admin = false;
         dup_bytes = dup_bytes.saturating_add(item.bytes);
         clean_items.push(item);
     }
@@ -2381,7 +2722,19 @@ pub fn run_scan_sync(
             id: "trash:bin".to_string(),
             category: Category::Trash,
             bytes: final_trash,
+            requires_admin: false,
             target: CleanTarget::RecycleBin,
+        });
+    }
+
+    if deep_mode && is_os_drive {
+        has_dism_cleanup = true;
+        clean_items.push(CleanItem {
+            id: "sys:dism_winsxs".to_string(),
+            category: Category::Installers,
+            bytes: 0,
+            requires_admin: true,
+            target: CleanTarget::DismComponentCleanup,
         });
     }
 
@@ -2392,13 +2745,20 @@ pub fn run_scan_sync(
         free_bytes: final_free,
         categories,
         clean_items,
+        has_dism_cleanup,
     })
 }
 
-pub fn spawn_scan(drive_root: String, tx: Sender<WorkerEvent>, cancel: Arc<AtomicBool>) {
+pub fn spawn_scan(
+    drive_root: String,
+    deep_mode: bool,
+    tx: Sender<WorkerEvent>,
+    cancel: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let result = run_scan_sync(
             drive_root,
+            deep_mode,
             cancel,
             |drive_root, total_bytes, used_bytes, free_bytes| {
                 let _ = tx.send(WorkerEvent::ScanStarted {
@@ -2639,6 +2999,7 @@ pub struct ClearSummary {
     pub cleared_item_ids: Vec<String>,
     pub remaining_items: u64,
     pub registry_cleared: u64,
+    pub dism_cleaned: bool,
     pub disk_used: u64,
     pub disk_free: u64,
 }
@@ -2655,6 +3016,7 @@ pub fn run_clear_selected_sync(
     let mut initial_prune: Vec<(u16, Vec<u16>)> = Vec::new();
     let mut recycle_item: Option<(String, u64)> = None;
     let mut reg_items: Vec<(String, CleanTarget)> = Vec::new();
+    let mut dism_item: Option<String> = None;
 
     for item in items {
         if item.category == Category::SystemData {
@@ -2717,6 +3079,9 @@ pub fn run_clear_selected_sync(
             }
             target @ (CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. }) => {
                 reg_items.push((item.id, target));
+            }
+            CleanTarget::DismComponentCleanup => {
+                dism_item = Some(item.id);
             }
         }
     }
@@ -2965,6 +3330,73 @@ pub fn run_clear_selected_sync(
         }
     }
 
+    let mut dism_cleaned = false;
+    if !cancel.load(Ordering::Relaxed) {
+        if let Some(dism_id) = dism_item {
+            if is_process_elevated() {
+                let used_before = query_disk_space(&drive_root).map(|(_, u, _)| u).unwrap_or(0);
+                let mut by_cat = [0u64; 9];
+                for i in 0..9 {
+                    by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
+                }
+                on_progress(
+                    Category::Installers,
+                    "Windows\\WinSxS (DISM component cleanup...)".to_string(),
+                    shared.total_freed.load(Ordering::Relaxed),
+                    by_cat,
+                );
+                if let Ok(mut child) = Command::new("dism.exe")
+                    .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                if status.success() {
+                                    dism_cleaned = true;
+                                    if let Ok(mut g) = shared.cleared_ids.lock() {
+                                        g.push(dism_id);
+                                    }
+                                    if let Some((_, used_after, _)) = query_disk_space(&drive_root) {
+                                        let delta = used_before.saturating_sub(used_after);
+                                        if delta > 0 {
+                                            shared.freed_by_cat[Category::Installers.index()]
+                                                .fetch_add(delta, Ordering::Relaxed);
+                                            shared.total_freed.fetch_add(delta, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(None) => {
+                                for i in 0..9 {
+                                    by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
+                                }
+                                on_progress(
+                                    Category::Installers,
+                                    "Windows\\WinSxS (DISM component cleanup...)".to_string(),
+                                    shared.total_freed.load(Ordering::Relaxed),
+                                    by_cat,
+                                );
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut freed_by_cat = [0u64; 9];
     for i in 0..9 {
         freed_by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
@@ -2984,6 +3416,7 @@ pub fn run_clear_selected_sync(
         cleared_item_ids,
         remaining_items,
         registry_cleared: reg_cleared.load(Ordering::Relaxed),
+        dism_cleaned,
         disk_used,
         disk_free,
     }
@@ -3017,6 +3450,7 @@ pub fn spawn_clear_selected(
             cleared_item_ids: summary.cleared_item_ids,
             remaining_items: summary.remaining_items,
             registry_cleared: summary.registry_cleared,
+            dism_cleaned: summary.dism_cleaned,
             disk_used: summary.disk_used,
             disk_free: summary.disk_free,
         });
@@ -3088,6 +3522,7 @@ mod tests {
             id: "dir:locked".to_string(),
             category: Category::SocialBrowser,
             bytes: 19,
+            requires_admin: false,
             target: CleanTarget::CacheDir(cache_dir.clone()),
         }];
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3255,6 +3690,7 @@ mod tests {
             id: "test:cache".to_string(),
             category: Category::SocialBrowser,
             bytes: 2001 * 16,
+            requires_admin: false,
             target: CleanTarget::CacheDir(base.clone()),
         }];
 
@@ -3369,6 +3805,7 @@ mod tests {
             id: "build:test".to_string(),
             category: Category::Developer,
             bytes: 17,
+            requires_admin: false,
             target: CleanTarget::BuildDir(build.clone()),
         }];
 
@@ -3381,11 +3818,92 @@ mod tests {
     }
 
     #[test]
+    fn admin_protected_path_classification() {
+        assert!(is_path_admin_protected(Path::new(r"C:\Windows\Temp")));
+        assert!(is_path_admin_protected(Path::new(
+            r"C:\ProgramData\NVIDIA Corporation\Downloader"
+        )));
+        assert!(is_path_admin_protected(Path::new(r"C:\$WINDOWS.~BT")));
+        assert!(is_path_admin_protected(Path::new(r"C:\Windows\MEMORY.DMP")));
+        assert!(!is_path_admin_protected(Path::new(
+            r"C:\Users\w00t\AppData\Local\Temp"
+        )));
+        assert!(!is_path_admin_protected(Path::new(r"D:\Code\target")));
+    }
+
+    #[test]
+    fn uwp_and_shell_cache_discovery_respects_safety() {
+        let base = std::env::temp_dir().join(format!("dopamine_uwp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let pkg = base.join("Packages").join("Contoso.App_123");
+        let temp_state = pkg.join("TempState");
+        let ac_inet = pkg.join("AC").join("INetCache");
+        let ac_cookies = pkg.join("AC").join("INetCookies");
+        let local_cache = pkg.join("LocalCache");
+        fs::create_dir_all(&temp_state).unwrap();
+        fs::create_dir_all(&ac_inet).unwrap();
+        fs::create_dir_all(&ac_cookies).unwrap();
+        fs::create_dir_all(&local_cache).unwrap();
+
+        let uwp = discover_uwp_package_caches(&base);
+        assert!(uwp.contains(&temp_state));
+        assert!(uwp.contains(&ac_inet));
+        assert!(!uwp.contains(&ac_cookies));
+        assert!(!uwp.contains(&local_cache));
+
+        let explorer = base.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        let thumb = explorer.join("thumbcache_256.db");
+        let icon = explorer.join("iconcache_32.db");
+        let other = explorer.join("other.dat");
+        fs::write(&thumb, b"thumb_bytes").unwrap();
+        fs::write(&icon, b"icon_bytes").unwrap();
+        fs::write(&other, b"keep_bytes").unwrap();
+
+        let shell = discover_windows_shell_caches(&base);
+        let paths: Vec<PathBuf> = shell.into_iter().map(|(p, _)| p).collect();
+        assert!(paths.contains(&thumb));
+        assert!(paths.contains(&icon));
+        assert!(!paths.contains(&other));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deep_cache_classification_routes_drivers_upgrade_and_adobe() {
+        let local = Path::new(r"C:\Users\w\AppData\Local");
+        let roaming = Path::new(r"C:\Users\w\AppData\Roaming");
+
+        let nv_dl = Path::new(r"C:\ProgramData\NVIDIA Corporation\Downloader");
+        assert_eq!(classify_cache_category(nv_dl, false), Category::Installers);
+        assert_eq!(cache_display_label(nv_dl, local, roaming), "NVIDIA Drivers");
+
+        let win_bt = Path::new(r"C:\$WINDOWS.~BT");
+        assert_eq!(classify_cache_category(win_bt, false), Category::Installers);
+        assert_eq!(cache_display_label(win_bt, local, roaming), "Windows Upgrade");
+
+        let adobe = Path::new(r"C:\Users\w\AppData\Roaming\Adobe\Common\Media Cache Files");
+        assert_eq!(classify_cache_category(adobe, false), Category::Media);
+        assert_eq!(cache_display_label(adobe, local, roaming), "Adobe Media Cache");
+
+        let font_cache = Path::new(
+            r"C:\Windows\ServiceProfiles\LocalService\AppData\Local\FontCache",
+        );
+        assert_eq!(classify_cache_category(font_cache, false), Category::Caches);
+        assert_eq!(cache_display_label(font_cache, local, roaming), "Font Cache");
+
+        let uwp_tmp = Path::new(r"C:\Users\w\AppData\Local\Packages\App_1\TempState");
+        assert_eq!(classify_cache_category(uwp_tmp, false), Category::Caches);
+        assert_eq!(cache_display_label(uwp_tmp, local, roaming), "Store Apps");
+    }
+
+    #[test]
     #[ignore]
     fn bench_real_scan_speed() {
         let t0 = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
-        let snap = run_scan_sync("C:\\".to_string(), cancel, |_, _, _, _| {}, |_, _, _| {})
+        let snap = run_scan_sync("C:\\".to_string(), false, cancel, |_, _, _, _| {}, |_, _, _| {})
             .expect("scan should complete");
         let elapsed = t0.elapsed();
         let total_files: u64 = snap.categories.iter().map(|c| c.file_count).sum();

@@ -49,6 +49,17 @@ fn load_system_fonts(ctx: &egui::Context) {
         false
     };
 
+    let has_bold = if let Some(bold_bytes) =
+        find_font_bytes(&["SF-Pro-Rounded-Bold.otf", "SF-Pro-Rounded-Heavy.otf", "segoeuib.ttf"])
+    {
+        fonts
+            .font_data
+            .insert("sf_bold".to_owned(), Arc::new(FontData::from_owned(bold_bytes)));
+        true
+    } else {
+        false
+    };
+
     let has_semi = if let Some(semi_bytes) =
         find_font_bytes(&["SF-Pro-Rounded-Semibold.otf", "SF-Pro-Rounded-Medium.otf", "segoeui.ttf"])
     {
@@ -93,6 +104,22 @@ fn load_system_fonts(ctx: &egui::Context) {
             .insert(FontFamily::Name("sf_symbols".into()), fallback);
     }
 
+    if has_bold {
+        fonts
+            .families
+            .insert(FontFamily::Name("sub_bold".into()), vec!["sf_bold".to_owned()]);
+    } else {
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Name("bold".into()))
+            .or_else(|| fonts.families.get(&FontFamily::Proportional))
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("sub_bold".into()), fallback);
+    }
+
     ctx.set_fonts(fonts);
 }
 
@@ -116,6 +143,9 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let launch = app::parse_launch_args(&args);
+
     eframe::run_native(
         "Dopamine",
         options,
@@ -131,7 +161,7 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or(std::ptr::null_mut());
             let ppp = cc.egui_ctx.pixels_per_point();
             apply_native_rounded_frame(hwnd, 16.0, ppp);
-            Ok(Box::new(DopamineApp::new(hwnd)))
+            Ok(Box::new(DopamineApp::new(hwnd, launch)))
         }),
     )
 }

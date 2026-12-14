@@ -14,6 +14,14 @@ const SUBKEY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const SUBKEY_APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
 const SUBKEY_UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const SUBKEY_CLASSES_APPS: &str = r"Software\Classes\Applications";
+const SUBKEY_COMPAT_PERSISTED: &str =
+    r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Persisted";
+const SUBKEY_FEATURE_SWITCHED: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched";
+const SUBKEY_FEATURE_BADGE: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppBadgeUpdated";
+const SUBKEY_FEATURE_JUMP: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\ShowJumpView";
 
 struct RegKeyHandle(HKEY);
 
@@ -268,7 +276,40 @@ fn strip_muicache_suffix(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem> {
+pub fn is_deep_abandoned_feature_usage_value(val_name: &str, mounted_fixed_drives: &[String]) -> bool {
+    let trimmed = val_name.trim().trim_matches('"');
+    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return false;
+    }
+    is_safe_abandoned_local_path(trimmed, mounted_fixed_drives)
+}
+
+fn push_abandoned_reg_value(
+    items: &mut Vec<CleanItem>,
+    seen_ids: &mut HashSet<String>,
+    subkey: &str,
+    val_name: String,
+) {
+    let id = format!(
+        "regval:{}::{}",
+        subkey.to_ascii_lowercase(),
+        val_name.to_ascii_lowercase()
+    );
+    if seen_ids.insert(id.clone()) {
+        items.push(CleanItem {
+            id,
+            category: Category::Caches,
+            bytes: 0,
+            requires_admin: false,
+            target: CleanTarget::RegistryValue {
+                subkey: subkey.to_string(),
+                value_name: val_name,
+            },
+        });
+    }
+}
+
+pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool) -> Vec<CleanItem> {
     if mounted_fixed_drives.is_empty() {
         return Vec::new();
     }
@@ -283,18 +324,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
         }
         let exe_path = strip_muicache_suffix(&val_name);
         if is_safe_abandoned_local_path(exe_path, mounted_fixed_drives) {
-            let id = format!("regval:{}::{}", SUBKEY_MUICACHE.to_ascii_lowercase(), val_name.to_ascii_lowercase());
-            if seen_ids.insert(id.clone()) {
-                items.push(CleanItem {
-                    id,
-                    category: Category::Caches,
-                    bytes: 0,
-                    target: CleanTarget::RegistryValue {
-                        subkey: SUBKEY_MUICACHE.to_string(),
-                        value_name: val_name,
-                    },
-                });
-            }
+            push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_MUICACHE, val_name);
         }
     }
 
@@ -302,18 +332,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
     for subkey in [SUBKEY_COMPAT_STORE, SUBKEY_COMPAT_LAYERS] {
         for (val_name, _, _) in enum_reg_values_hkcu(subkey) {
             if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
-                let id = format!("regval:{}::{}", subkey.to_ascii_lowercase(), val_name.to_ascii_lowercase());
-                if seen_ids.insert(id.clone()) {
-                    items.push(CleanItem {
-                        id,
-                        category: Category::Caches,
-                        bytes: 0,
-                        target: CleanTarget::RegistryValue {
-                            subkey: subkey.to_string(),
-                            value_name: val_name,
-                        },
-                    });
-                }
+                push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
             }
         }
     }
@@ -322,18 +341,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
     for (val_name, _, val_data) in enum_reg_values_hkcu(SUBKEY_RUN) {
         if let Some(exe) = extract_executable_path(&val_data) {
             if is_safe_abandoned_local_path(&exe, mounted_fixed_drives) {
-                let id = format!("regval:{}::{}", SUBKEY_RUN.to_ascii_lowercase(), val_name.to_ascii_lowercase());
-                if seen_ids.insert(id.clone()) {
-                    items.push(CleanItem {
-                        id,
-                        category: Category::Caches,
-                        bytes: 0,
-                        target: CleanTarget::RegistryValue {
-                            subkey: SUBKEY_RUN.to_string(),
-                            value_name: val_name,
-                        },
-                    });
-                }
+                push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_RUN, val_name);
             }
         }
     }
@@ -350,6 +358,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
                         id,
                         category: Category::Caches,
                         bytes: 0,
+                        requires_admin: false,
                         target: CleanTarget::RegistrySubkey {
                             parent_subkey: SUBKEY_APP_PATHS.to_string(),
                             subkey_name: sub_name,
@@ -396,6 +405,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
                     id,
                     category: Category::Caches,
                     bytes: 0,
+                    requires_admin: false,
                     target: CleanTarget::RegistrySubkey {
                         parent_subkey: SUBKEY_UNINSTALL.to_string(),
                         subkey_name: sub_name,
@@ -417,12 +427,35 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String]) -> Vec<CleanItem
                             id,
                             category: Category::Caches,
                             bytes: 0,
+                            requires_admin: false,
                             target: CleanTarget::RegistrySubkey {
                                 parent_subkey: SUBKEY_CLASSES_APPS.to_string(),
                                 subkey_name: sub_name,
                             },
                         });
                     }
+                }
+            }
+        }
+    }
+
+    if deep_mode {
+        // 8. Compatibility Assistant Persisted
+        for (val_name, _, _) in enum_reg_values_hkcu(SUBKEY_COMPAT_PERSISTED) {
+            if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
+                push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_COMPAT_PERSISTED, val_name);
+            }
+        }
+
+        // 9. Explorer FeatureUsage entries pointing to deleted local .exe paths
+        for subkey in [
+            SUBKEY_FEATURE_SWITCHED,
+            SUBKEY_FEATURE_BADGE,
+            SUBKEY_FEATURE_JUMP,
+        ] {
+            for (val_name, _, _) in enum_reg_values_hkcu(subkey) {
+                if is_deep_abandoned_feature_usage_value(&val_name, mounted_fixed_drives) {
+                    push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
                 }
             }
         }
@@ -531,6 +564,32 @@ mod tests {
         assert!(delete_registry_subkey_hkcu(
             "Software",
             &format!("DopamineRegTest_{}", std::process::id())
+        ));
+    }
+
+    #[test]
+    fn deep_feature_usage_guard_only_flags_missing_local_exes() {
+        let mounted = vec!["C:\\".to_string()];
+        assert!(!is_deep_abandoned_feature_usage_value(
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe",
+            &mounted
+        ));
+        assert!(!is_deep_abandoned_feature_usage_value(
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            &mounted
+        ));
+        assert!(!is_deep_abandoned_feature_usage_value("*", &mounted));
+        assert!(!is_deep_abandoned_feature_usage_value(
+            r"C:\Windows\System32\missing_test_binary.exe",
+            &mounted
+        ));
+        assert!(!is_deep_abandoned_feature_usage_value(
+            r"C:\DefinitelyMissingDopamineDir_998877\readme.txt",
+            &mounted
+        ));
+        assert!(is_deep_abandoned_feature_usage_value(
+            r"C:\DefinitelyMissingDopamineDir_998877\ghost.exe",
+            &mounted
         ));
     }
 }

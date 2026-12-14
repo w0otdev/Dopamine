@@ -235,6 +235,7 @@ pub enum CleanTarget {
         parent_subkey: String,
         subkey_name: String,
     },
+    DismComponentCleanup,
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +243,7 @@ pub struct CleanItem {
     pub id: String,
     pub category: Category,
     pub bytes: u64,
+    pub requires_admin: bool,
     pub target: CleanTarget,
 }
 
@@ -253,6 +255,7 @@ pub struct DiskSnapshot {
     pub free_bytes: u64,
     pub categories: [CategoryStats; 9],
     pub clean_items: Vec<CleanItem>,
+    pub has_dism_cleanup: bool,
 }
 
 impl Default for DiskSnapshot {
@@ -264,6 +267,7 @@ impl Default for DiskSnapshot {
             free_bytes: 0,
             categories: std::array::from_fn(|_| CategoryStats::default()),
             clean_items: Vec::new(),
+            has_dism_cleanup: false,
         }
     }
 }
@@ -297,6 +301,7 @@ pub enum WorkerEvent {
         cleared_item_ids: Vec<String>,
         remaining_items: u64,
         registry_cleared: u64,
+        dism_cleaned: bool,
         disk_used: u64,
         disk_free: u64,
     },

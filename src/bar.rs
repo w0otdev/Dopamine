@@ -1,8 +1,8 @@
 use crate::model::Category;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
-pub const BAR_COLS: usize = 104;
-pub const BAR_ROWS: usize = 16;
+pub const BAR_COLS: usize = 82;
+pub const BAR_ROWS: usize = 11;
 const MIN_SEG_COLS: usize = 2;
 const MIN_VISIBLE_BYTES: f64 = 1024.0;
 
@@ -190,19 +190,41 @@ impl StorageBarState {
             egui::StrokeKind::Inside,
         );
 
-        let inner = rect.shrink(3.5);
-        let cell_w = inner.width() / BAR_COLS as f32;
-        let grid_top = inner.top() + 1.5;
-        let grid_h = inner.height() - 3.0;
-        let cell_h = grid_h / BAR_ROWS as f32;
-        let dot_size = vec2((cell_w * 0.46).max(2.0), (cell_h * 0.46).max(2.0));
+        let ppp = ui.ctx().pixels_per_point();
+        let pad_x_px = (5.0_f32 * ppp).round().max(4.0);
+        let pad_y_px = (4.0_f32 * ppp).round().max(3.0);
+        let avail_w_px = (rect.width() * ppp - pad_x_px * 2.0).floor();
+        let avail_h_px = (rect.height() * ppp - pad_y_px * 2.0).floor();
+        let step_x_px = (avail_w_px / BAR_COLS as f32).floor().max(4.0);
+        let step_y_px = (avail_h_px / BAR_ROWS as f32).floor().max(4.0);
+        let grid_w_px = step_x_px * BAR_COLS as f32;
+        let grid_h_px = step_y_px * BAR_ROWS as f32;
+        let grid_left_px = (rect.center().x * ppp - grid_w_px * 0.5).round();
+        let grid_top_px = (rect.center().y * ppp - grid_h_px * 0.5).round();
+
+        let border_px = (1.0_f32 * ppp).round().max(1.0);
+        let inset_px = border_px;
+        let inner_gap_px = 1.0_f32;
+        let clearance_px = inset_px + border_px + inner_gap_px;
+        let dot_w_px = aligned_dot_px(step_x_px, clearance_px);
+        let dot_h_px = aligned_dot_px(step_y_px, clearance_px);
+        let dot_size = vec2(dot_w_px / ppp, dot_h_px / ppp);
+
+        let cell_w = step_x_px / ppp;
+        let grid_left = grid_left_px / ppp;
+        let grid_top = grid_top_px / ppp;
+        let grid_bottom = (grid_top_px + grid_h_px) / ppp;
+        let grid_rect = Rect::from_min_max(
+            pos2(grid_left, grid_top),
+            pos2((grid_left_px + grid_w_px) / ppp, grid_bottom),
+        );
 
         // Base dim unlit dot matrix
         let empty_dot = Color32::from_rgb(0x28, 0x2B, 0x2F);
         for row in 0..BAR_ROWS {
-            let cy = grid_top + (row as f32 + 0.5) * cell_h;
+            let cy = (grid_top_px + (row as f32 + 0.5) * step_y_px) / ppp;
             for col in 0..BAR_COLS {
-                let cx = inner.left() + (col as f32 + 0.5) * cell_w;
+                let cx = (grid_left_px + (col as f32 + 0.5) * step_x_px) / ppp;
                 let dot_r = Rect::from_center_size(pos2(cx, cy), dot_size);
                 painter.rect_filled(dot_r, CornerRadius::same(1), empty_dot);
             }
@@ -217,12 +239,12 @@ impl StorageBarState {
         let total_filled_cols = spans.iter().map(|s| s.1).fold(0.0_f32, f32::max);
 
         // Pointer hit-testing + click interaction
-        let hit_resp = ui.interact(inner, ui.id().with("storage_bar_hit"), Sense::click());
+        let hit_resp = ui.interact(grid_rect, ui.id().with("storage_bar_hit"), Sense::click());
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let mut hovered_cat = None;
         if let Some(pointer) = pointer_pos {
-            if inner.contains(pointer) {
-                let pointer_col = (pointer.x - inner.left()) / cell_w;
+            if grid_rect.contains(pointer) {
+                let pointer_col = (pointer.x - grid_left) / cell_w;
                 for &i in &active_indices {
                     let (c0, c1) = spans[i];
                     let in_seg = if Some(i) == last_active {
@@ -245,19 +267,23 @@ impl StorageBarState {
         let active_clear_cat = clearing_cat.or(self.clear_tail_cat);
         let scan_tail_amt = (self.scan_tail / 0.35).clamp(0.0, 1.0);
         let curtain_active = is_scanning || scan_tail_amt > 0.0;
-        let leading_x = inner.left() + total_filled_cols * cell_w;
+        let leading_x = (grid_left_px + total_filled_cols * step_x_px).round() / ppp;
 
         // Render each active LED segment
         for &i in &active_indices {
             let cat = Category::ALL[i];
+            let is_first = Some(i) == first_active;
+            let is_last = Some(i) == last_active;
             let (c0, c1) = spans[i];
             let col_start = (c0.round() as usize).min(BAR_COLS);
             let col_end = (c1.round() as usize).min(BAR_COLS);
-            let raw_x0 = inner.left() + col_start as f32 * cell_w;
-            let raw_x1 = inner.left() + col_end as f32 * cell_w;
-            let x0 = if Some(i) == first_active { raw_x0 } else { raw_x0 + 0.5 };
-            let x1 = if Some(i) == last_active { raw_x1 } else { raw_x1 - 0.5 };
-            let seg_rect = Rect::from_min_max(pos2(x0, inner.top()), pos2(x1, inner.bottom()));
+            let raw_x0_px = grid_left_px + col_start as f32 * step_x_px;
+            let raw_x1_px = grid_left_px + col_end as f32 * step_x_px;
+            let x0 = (if is_first { raw_x0_px + inset_px } else { raw_x0_px }) / ppp;
+            let x1 = (if is_last { raw_x1_px - inset_px } else { raw_x1_px }) / ppp;
+            let seg_top = (grid_top_px + inset_px) / ppp;
+            let seg_bottom = (grid_top_px + grid_h_px - inset_px) / ppp;
+            let seg_rect = Rect::from_min_max(pos2(x0, seg_top), pos2(x1, seg_bottom));
             let focus = self.seg_focus[i];
             let base_col = cat.color();
             let is_pinned = pinned == Some(cat);
@@ -265,15 +291,15 @@ impl StorageBarState {
             // Erode edge sparks during real deletion or visual clear tail
             if active_clear_cat == Some(cat) && self.prev_seg_right[i] > x1 + 0.3 {
                 let burst = (((self.prev_seg_right[i] - x1) * 5.0) as usize).clamp(5, 22);
-                self.spawn_edge_sparks(x1, inner.top() + 2.0, inner.bottom() - 2.0, base_col, burst);
+                self.spawn_edge_sparks(x1, seg_top + 2.0, seg_bottom - 2.0, base_col, burst);
             }
             self.prev_seg_right[i] = x1;
 
             let rounding = CornerRadius {
-                nw: if Some(i) == first_active { 5 } else { 0 },
-                sw: if Some(i) == first_active { 5 } else { 0 },
-                ne: if Some(i) == last_active { 5 } else { 0 },
-                se: if Some(i) == last_active { 5 } else { 0 },
+                nw: if is_first { 4 } else { 0 },
+                sw: if is_first { 4 } else { 0 },
+                ne: if is_last { 4 } else { 0 },
+                se: if is_last { 4 } else { 0 },
             };
 
             let fill_alpha = if is_pinned { 0.13 } else { 0.09 };
@@ -283,10 +309,10 @@ impl StorageBarState {
             let is_hovered_this = hovered_cat == Some(cat) && !is_scanning && clearing_cat.is_none();
 
             for row in 0..BAR_ROWS {
-                let cy = grid_top + (row as f32 + 0.5) * cell_h;
+                let cy = (grid_top_px + (row as f32 + 0.5) * step_y_px) / ppp;
                 let rim = row == 0 || row == BAR_ROWS - 1;
                 for col in col_start..col_end {
-                    let cx = inner.left() + (col as f32 + 0.5) * cell_w;
+                    let cx = (grid_left_px + (col as f32 + 0.5) * step_x_px) / ppp;
                     let density = oled_pattern(row, col, i, time);
                     let mut intensity = if rim {
                         0.74 + density * 0.26
@@ -331,11 +357,11 @@ impl StorageBarState {
                     let dot_col = blend_white(base_col, white_mix).gamma_multiply(intensity * focus);
                     let dot_r = Rect::from_center_size(pos2(cx, cy), dot_size);
 
-                    // Soft OLED bloom halo behind bright dots
+                    // Soft OLED bloom halo behind bright dots (kept inside cell clearance)
                     if intensity * focus > 0.58 {
                         let halo_alpha = (intensity * focus - 0.50) * 0.44;
                         painter.rect_filled(
-                            dot_r.expand(1.35),
+                            dot_r.expand(1.0_f32 / ppp),
                             CornerRadius::same(2),
                             dot_col.gamma_multiply(halo_alpha),
                         );
@@ -350,9 +376,21 @@ impl StorageBarState {
             } else {
                 0.88
             };
-            let border_w = if is_pinned { 1.35_f32 } else { 1.0_f32 };
-            painter.rect_stroke(
-                seg_rect,
+            let border_w = if is_pinned {
+                (border_px + 0.5_f32).min(2.0_f32) / ppp
+            } else {
+                border_px / ppp
+            };
+            let stroke_rect = Rect::from_min_max(
+                pos2(if is_first { x0 } else { x0 - 8.0 }, seg_top),
+                pos2(if is_last { x1 } else { x1 + 8.0 }, seg_bottom),
+            );
+            let seg_clip = painter.clip_rect().intersect(Rect::from_min_max(
+                pos2(if is_first { x0 - 1.0 } else { x0 }, seg_top - 1.0),
+                pos2(if is_last { x1 + 1.0 } else { x1 }, seg_bottom + 1.0),
+            ));
+            painter.with_clip_rect(seg_clip).rect_stroke(
+                stroke_rect,
                 rounding,
                 Stroke::new(border_w, base_col.gamma_multiply(border_alpha * focus)),
                 egui::StrokeKind::Inside,
@@ -363,7 +401,7 @@ impl StorageBarState {
         if curtain_active && total_filled_cols > 0.6 && total_filled_cols < BAR_COLS as f32 - 0.5 {
             let line_alpha = if is_scanning { 0.65 } else { 0.65 * scan_tail_amt };
             painter.line_segment(
-                [pos2(leading_x, inner.top() + 1.0), pos2(leading_x, inner.bottom() - 1.0)],
+                [pos2(leading_x, grid_top + 1.0), pos2(leading_x, grid_bottom - 1.0)],
                 Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(line_alpha)),
             );
         }
@@ -371,12 +409,12 @@ impl StorageBarState {
         // Ambient sparks while clearing or during visual clear tail
         if let Some(cat) = active_clear_cat {
             let idx = cat.index();
-            let x1 = inner.left() + spans[idx].1 * cell_w;
+            let x1 = (grid_left_px + spans[idx].1 * step_x_px) / ppp;
             if spans[idx].1 > 0.2 || self.clear_tail > 0.15 {
                 self.spawn_edge_sparks(
-                    x1.max(inner.left() + 4.0),
-                    inner.top() + 2.0,
-                    inner.bottom() - 2.0,
+                    x1.max(grid_left + 4.0),
+                    grid_top + 2.0,
+                    grid_bottom - 2.0,
                     cat.color(),
                     3,
                 );
@@ -532,6 +570,21 @@ fn oled_pattern(row: usize, col: usize, seed: usize, time: f64) -> f32 {
     (smooth * 0.68 + bayer * 0.32 + breathe).clamp(0.0, 1.0)
 }
 
+/// Compute an even/odd parity-matched physical dot size centered cleanly inside each cell.
+fn aligned_dot_px(step_px: f32, clearance_px: f32) -> f32 {
+    let step_i = step_px as i32;
+    let max_dot = (step_i - 2 * clearance_px as i32).max(2);
+    let mut dot = ((step_px * 0.42).round() as i32).clamp(2, max_dot);
+    if dot % 2 != step_i % 2 {
+        if dot + 1 <= max_dot {
+            dot += 1;
+        } else if dot - 1 >= 2 {
+            dot -= 1;
+        }
+    }
+    dot as f32
+}
+
 fn blend_white(c: Color32, amt: f32) -> Color32 {
     let a = amt.clamp(0.0, 1.0);
     let r = c.r() as f32 + (255.0 - c.r() as f32) * a;
@@ -560,7 +613,8 @@ mod tests {
             assert!(e <= BAR_COLS as f32);
             prev_end = e;
         }
-        assert!(prev_end > 60.0 && prev_end < 80.0);
+        let expected = (352.0 / 512.0) * BAR_COLS as f32;
+        assert!((prev_end - expected).abs() <= 2.0);
     }
 
     #[test]

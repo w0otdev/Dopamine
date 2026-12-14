@@ -7,7 +7,9 @@ use crate::model::{
     format_capacity, format_count, format_gb, Category, CategoryStats, CleanItem, CleanTarget,
     DiskSnapshot, WorkerEvent, CLEAR_CACHE_THRESHOLD,
 };
-use crate::scanner::{list_fixed_drives, spawn_clear_selected, spawn_scan};
+use crate::scanner::{
+    is_process_elevated, list_fixed_drives, relaunch_as_admin, spawn_clear_selected, spawn_scan,
+};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, pos2,
     vec2,
@@ -40,6 +42,10 @@ pub fn bold_font(size: f32) -> FontId {
 
 pub fn reg_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn sub_bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("sub_bold".into()))
 }
 
 pub fn apply_native_rounded_frame(hwnd: HWND, radius_logical: f32, ppp: f32) -> (i32, i32) {
@@ -89,10 +95,86 @@ pub fn apply_native_rounded_frame(hwnd: HWND, radius_logical: f32, ppp: f32) -> 
     (0, 0)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub deep_mode: bool,
+    pub drive: Option<String>,
+    pub auto_clear: Option<String>,
+}
+
+pub fn parse_launch_args(args: &[String]) -> LaunchOptions {
+    let mut opts = LaunchOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--deep" => opts.deep_mode = true,
+            "--drive" => {
+                if let Some(val) = args.get(i + 1) {
+                    let trimmed = val.trim();
+                    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+                        opts.drive = Some(format!("{}:\\", &trimmed[0..1].to_ascii_uppercase()));
+                    }
+                    i += 1;
+                }
+            }
+            "--clear" => {
+                if let Some(val) = args.get(i + 1) {
+                    let lower = val.trim().to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "all"
+                            | "caches"
+                            | "installers"
+                            | "developer"
+                            | "social"
+                            | "media"
+                            | "documents"
+                            | "trash"
+                    ) {
+                        opts.auto_clear = Some(lower);
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opts
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ClearScope {
     Single(Category),
     All,
+}
+
+fn parse_clear_scope(arg: &str) -> Option<ClearScope> {
+    match arg {
+        "all" => Some(ClearScope::All),
+        "caches" => Some(ClearScope::Single(Category::Caches)),
+        "installers" => Some(ClearScope::Single(Category::Installers)),
+        "developer" => Some(ClearScope::Single(Category::Developer)),
+        "social" => Some(ClearScope::Single(Category::SocialBrowser)),
+        "media" => Some(ClearScope::Single(Category::Media)),
+        "documents" => Some(ClearScope::Single(Category::Documents)),
+        "trash" => Some(ClearScope::Single(Category::Trash)),
+        _ => None,
+    }
+}
+
+fn clear_scope_arg(scope: ClearScope) -> &'static str {
+    match scope {
+        ClearScope::All => "all",
+        ClearScope::Single(Category::Caches) => "caches",
+        ClearScope::Single(Category::Installers) => "installers",
+        ClearScope::Single(Category::Developer) => "developer",
+        ClearScope::Single(Category::SocialBrowser) => "social",
+        ClearScope::Single(Category::Media) => "media",
+        ClearScope::Single(Category::Documents) => "documents",
+        ClearScope::Single(Category::Trash) => "trash",
+        ClearScope::Single(_) => "all",
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -109,6 +191,10 @@ pub struct DopamineApp {
     last_client_px: (i32, i32),
     drives: Vec<String>,
     selected_drive: String,
+    deep_mode: bool,
+    is_elevated: bool,
+    pending_auto_clear: Option<ClearScope>,
+    close_requested: bool,
     snapshot: DiskSnapshot,
     live_categories: [CategoryStats; 9],
     scanned_total: u64,
@@ -122,12 +208,14 @@ pub struct DopamineApp {
     cleared_cats_this_scan: [bool; 9],
     last_freed_bytes: Option<u64>,
     last_cleared_registry: u64,
+    last_dism_cleaned: bool,
     status_path: String,
     hovered_bar: Option<Category>,
     hovered_legend: Option<Category>,
     pinned_cat: Option<Category>,
     row_hover_t: [f32; 9],
     rescan_hover_t: f32,
+    deep_hover_t: f32,
     rescan_spin_vel: f32,
     sub_key: SubtitleKey,
     sub_anim: f32,
@@ -140,21 +228,30 @@ pub struct DopamineApp {
 }
 
 impl DopamineApp {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, launch: LaunchOptions) -> Self {
         let drives = list_fixed_drives();
-        let selected_drive = drives
-            .first()
-            .cloned()
+        let selected_drive = launch
+            .drive
+            .as_deref()
+            .and_then(|d| drives.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned())
+            .or_else(|| drives.first().cloned())
             .unwrap_or_else(|| "C:\\".to_string());
+        let deep_mode = launch.deep_mode;
+        let is_elevated = is_process_elevated();
+        let pending_auto_clear = launch.auto_clear.as_deref().and_then(parse_clear_scope);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        spawn_scan(selected_drive.clone(), tx.clone(), cancel.clone());
+        spawn_scan(selected_drive.clone(), deep_mode, tx.clone(), cancel.clone());
 
         Self {
             hwnd,
             last_client_px: (0, 0),
             drives,
             selected_drive,
+            deep_mode,
+            is_elevated,
+            pending_auto_clear,
+            close_requested: false,
             snapshot: DiskSnapshot::default(),
             live_categories: std::array::from_fn(|_| CategoryStats::default()),
             scanned_total: 0,
@@ -168,12 +265,14 @@ impl DopamineApp {
             cleared_cats_this_scan: [false; 9],
             last_freed_bytes: None,
             last_cleared_registry: 0,
+            last_dism_cleaned: false,
             status_path: String::new(),
             hovered_bar: None,
             hovered_legend: None,
             pinned_cat: None,
             row_hover_t: [0.0; 9],
             rescan_hover_t: 0.0,
+            deep_hover_t: 0.0,
             rescan_spin_vel: 5.8,
             sub_key: SubtitleKey::Scanning,
             sub_anim: 1.0,
@@ -195,14 +294,21 @@ impl DopamineApp {
         self.worker_cancel = cancel.clone();
         self.is_scanning = true;
         self.pinned_cat = None;
+        self.pending_auto_clear = None;
         self.last_freed_bytes = None;
         self.last_cleared_registry = 0;
+        self.last_dism_cleaned = false;
         self.cleared_cats_this_scan = [false; 9];
         self.status_path.clear();
         self.scanned_total = 0;
         self.rescan_spin_vel = 6.2;
         self.live_categories = std::array::from_fn(|_| CategoryStats::default());
-        spawn_scan(self.selected_drive.clone(), self.tx.clone(), cancel);
+        spawn_scan(
+            self.selected_drive.clone(),
+            self.deep_mode,
+            self.tx.clone(),
+            cancel,
+        );
     }
 
     fn switch_drive(&mut self, drive: String) {
@@ -226,6 +332,7 @@ impl DopamineApp {
         }
         self.last_freed_bytes = None;
         self.last_cleared_registry = 0;
+        self.last_dism_cleaned = false;
         self.status_path.clear();
 
         self.bar.trigger_clear_tail(active_cat);
@@ -257,13 +364,25 @@ impl DopamineApp {
                 id: "trash:bin".to_string(),
                 category: Category::Trash,
                 bytes: self.snapshot.categories[Category::Trash.index()].bytes,
+                requires_admin: false,
                 target: CleanTarget::RecycleBin,
             });
         }
         if items.is_empty() {
             return;
         }
-        self.begin_clear(ClearScope::Single(category), category, items);
+        let scope = ClearScope::Single(category);
+        if self.deep_mode && !self.is_elevated && items.iter().any(|it| it.requires_admin) {
+            if relaunch_as_admin(
+                self.hwnd,
+                &self.selected_drive,
+                Some(clear_scope_arg(scope)),
+            ) {
+                self.close_requested = true;
+            }
+            return;
+        }
+        self.begin_clear(scope, category, items);
     }
 
     fn start_clear_all(&mut self) {
@@ -286,12 +405,23 @@ impl DopamineApp {
                 id: "trash:bin".to_string(),
                 category: Category::Trash,
                 bytes: self.snapshot.categories[Category::Trash.index()].bytes,
+                requires_admin: false,
                 target: CleanTarget::RecycleBin,
             });
         }
         let Some(first_cat) = items.first().map(|it| it.category) else {
             return;
         };
+        if self.deep_mode && !self.is_elevated && items.iter().any(|it| it.requires_admin) {
+            if relaunch_as_admin(
+                self.hwnd,
+                &self.selected_drive,
+                Some(clear_scope_arg(ClearScope::All)),
+            ) {
+                self.close_requested = true;
+            }
+            return;
+        }
         self.begin_clear(ClearScope::All, first_cat, items);
     }
 
@@ -324,6 +454,14 @@ impl DopamineApp {
                     self.snapshot = snapshot;
                     self.is_scanning = false;
                     self.status_path.clear();
+                    if let Some(scope) = self.pending_auto_clear.take() {
+                        if self.is_elevated || !self.scope_needs_admin(scope) {
+                            match scope {
+                                ClearScope::All => self.start_clear_all(),
+                                ClearScope::Single(cat) => self.start_clear(cat),
+                            }
+                        }
+                    }
                 }
                 WorkerEvent::ClearProgress {
                     active_cat,
@@ -349,6 +487,7 @@ impl DopamineApp {
                     cleared_item_ids,
                     remaining_items,
                     registry_cleared,
+                    dism_cleaned,
                     disk_used,
                     disk_free,
                 } => {
@@ -357,6 +496,7 @@ impl DopamineApp {
                     self.status_path.clear();
                     self.last_freed_bytes = Some(bytes_freed);
                     self.last_cleared_registry = registry_cleared;
+                    self.last_dism_cleaned = dism_cleaned;
                     if let Some(cat) = category {
                         self.cleared_cats_this_scan[cat.index()] = true;
                     } else {
@@ -415,6 +555,11 @@ impl DopamineApp {
                             )
                         })
                         .count() as u64;
+                    self.snapshot.has_dism_cleanup = self
+                        .snapshot
+                        .clean_items
+                        .iter()
+                        .any(|it| matches!(it.target, CleanTarget::DismComponentCleanup));
                     self.live_categories = self.snapshot.categories.clone();
                 }
             }
@@ -446,8 +591,28 @@ impl DopamineApp {
             self.snapshot.categories[cat.index()].bytes > 0
         } else if cat == Category::Caches {
             cb >= CLEAR_CACHE_THRESHOLD || self.snapshot.categories[cat.index()].registry_count > 0
+        } else if cat == Category::Installers {
+            cb >= CLEAR_CACHE_THRESHOLD || (self.deep_mode && self.snapshot.has_dism_cleanup)
         } else {
             cb >= CLEAR_CACHE_THRESHOLD
+        }
+    }
+
+    fn scope_needs_admin(&self, scope: ClearScope) -> bool {
+        if !self.deep_mode || self.is_elevated {
+            return false;
+        }
+        match scope {
+            ClearScope::All => self
+                .snapshot
+                .clean_items
+                .iter()
+                .any(|it| it.requires_admin && self.is_cat_clearable(it.category)),
+            ClearScope::Single(cat) => self
+                .snapshot
+                .clean_items
+                .iter()
+                .any(|it| it.category == cat && it.requires_admin),
         }
     }
 
@@ -686,17 +851,21 @@ impl eframe::App for DopamineApp {
                     Color32::WHITE,
                 );
 
-                // Clean Rescan button (top-right)
+                // Clean Rescan & Deep toggle pills (top-right)
                 let rescan_rect = Rect::from_min_max(
                     pos2(right_x - 94.0, card.top() + 22.0),
                     pos2(right_x - 14.0, card.top() + 48.0),
+                );
+                let deep_rect = Rect::from_min_max(
+                    pos2(rescan_rect.left() - 78.0, card.top() + 22.0),
+                    pos2(rescan_rect.left() - 8.0, card.top() + 48.0),
                 );
 
                 // Compact inline fixed-drive switcher pills (only when >1 fixed drive exists)
                 if self.drives.len() > 1 {
                     let mut pill_x = left_x + used_w + 3.0 + cap_w + 14.0;
                     let pill_y = card.top() + 25.0;
-                    let max_x = rescan_rect.left() - 12.0;
+                    let max_x = deep_rect.left() - 12.0;
                     let can_switch = self.clearing.is_none();
                     let drives = self.drives.clone();
                     for drv in drives {
@@ -747,6 +916,75 @@ impl eframe::App for DopamineApp {
                         pill_x += 32.0;
                     }
                 }
+                let deep_enabled = self.clearing.is_none();
+                let deep_resp = ui.interact(
+                    deep_rect,
+                    ui.id().with("deep_mode_btn"),
+                    if deep_enabled { Sense::click() } else { Sense::hover() },
+                );
+                let target_dh = if deep_enabled && deep_resp.hovered() { 1.0 } else { 0.0 };
+                let d_diff = target_dh - self.deep_hover_t;
+                if d_diff.abs() > 0.01 {
+                    self.deep_hover_t += d_diff * (1.0 - (-16.0 * dt).exp());
+                    ui_animating = true;
+                } else {
+                    self.deep_hover_t = target_dh;
+                }
+                if deep_resp.hovered() && deep_enabled {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if self.deep_mode {
+                    painter.rect_filled(
+                        deep_rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, (34.0 + 10.0 * self.deep_hover_t) as u8),
+                    );
+                    painter.rect_stroke(
+                        deep_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 140)),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if self.deep_hover_t > 0.01 {
+                    painter.rect_filled(
+                        deep_rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * self.deep_hover_t) as u8),
+                    );
+                }
+                let dot_col = if self.deep_mode {
+                    if self.is_elevated {
+                        Color32::from_rgb(0x4A, 0xDE, 0x80)
+                    } else {
+                        Color32::from_rgb(0xF5, 0x9E, 0x0B)
+                    }
+                } else if deep_resp.hovered() && deep_enabled {
+                    Color32::from_rgb(0xB8, 0xBC, 0xC2)
+                } else {
+                    Color32::from_rgb(0x7C, 0x80, 0x87)
+                };
+                painter.circle_filled(pos2(deep_rect.left() + 13.0, deep_rect.center().y), 3.2, dot_col);
+                let deep_text_col = if !deep_enabled {
+                    Color32::from_rgb(0x52, 0x55, 0x5A)
+                } else if self.deep_mode {
+                    Color32::from_rgb(0xFE, 0xF3, 0xC7)
+                } else if deep_resp.hovered() {
+                    Color32::from_rgb(0xF3, 0xF4, 0xF6)
+                } else {
+                    Color32::from_rgb(0x9A, 0x9D, 0xA2)
+                };
+                painter.text(
+                    pos2(deep_rect.right() - 10.0, deep_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "Deep",
+                    bold_font(12.2),
+                    deep_text_col,
+                );
+                if deep_resp.clicked() && deep_enabled {
+                    self.deep_mode = !self.deep_mode;
+                    self.start_rescan();
+                }
+
                 let rescan_enabled = self.clearing.is_none();
                 let rescan_resp = ui.interact(
                     rescan_rect,
@@ -804,12 +1042,13 @@ impl eframe::App for DopamineApp {
                         ui,
                         pos2(left_x, sub_y),
                         max_sub_x,
-                        "Calculating",
+                        if self.deep_mode { "Deep scanning" } else { "Calculating" },
                         &self.status_path,
                         sub_ease,
                     );
                 } else if let Some(scope) = self.clearing {
                     let lead = match scope {
+                        ClearScope::All if self.deep_mode => "Deep cleaning",
                         ClearScope::All => "Clearing all junk",
                         ClearScope::Single(Category::Caches) => "Clearing caches",
                         ClearScope::Single(Category::SocialBrowser) => "Clearing browser caches",
@@ -927,19 +1166,28 @@ impl eframe::App for DopamineApp {
                         13.0,
                         Color32::from_rgb(0x4A, 0xDE, 0x80).gamma_multiply(sub_ease),
                     );
-                    let freed_text = if freed > 0 && self.last_cleared_registry > 0 {
-                        format!(
+                    let freed_text = match (freed > 0, self.last_cleared_registry > 0, self.last_dism_cleaned) {
+                        (true, true, true) => format!(
+                            "Freed {}, {} registry & WinSxS.",
+                            format_gb(freed),
+                            format_count(self.last_cleared_registry)
+                        ),
+                        (true, true, false) => format!(
                             "Freed {} & {} registry entries.",
                             format_gb(freed),
                             format_count(self.last_cleared_registry)
-                        )
-                    } else if freed == 0 && self.last_cleared_registry > 0 {
-                        format!(
+                        ),
+                        (true, false, true) => format!("Freed {} & WinSxS.", format_gb(freed)),
+                        (false, true, true) => format!(
+                            "Cleaned {} registry & WinSxS.",
+                            format_count(self.last_cleared_registry)
+                        ),
+                        (false, true, false) => format!(
                             "Cleaned {} registry entries.",
                             format_count(self.last_cleared_registry)
-                        )
-                    } else {
-                        format!("Freed {}.", format_gb(freed))
+                        ),
+                        (false, false, true) => "Cleaned WinSxS component store.".to_string(),
+                        _ => format!("Freed {}.", format_gb(freed)),
                     };
                     let freed_g = ui.fonts(|f| {
                         f.layout_no_wrap(
@@ -1123,22 +1371,26 @@ impl eframe::App for DopamineApp {
                         pos2(left_x + 24.0, fy),
                         Align2::LEFT_CENTER,
                         "Looking for things you can clear",
-                        reg_font(12.4),
+                        sub_bold_font(12.4),
                         Color32::from_rgb(0x8E, 0x91, 0x97),
                     );
                 } else if let Some(scope) = self.clearing {
                     match scope {
                         ClearScope::All => {
-                            let msg = "Clearing all safe caches, installers & junk...";
-                            let btn_label = "Clear all";
+                            let msg = if self.deep_mode {
+                                "Deep cleaning caches, system & junk..."
+                            } else {
+                                "Clearing all safe caches, installers & junk..."
+                            };
+                            let btn_label = if self.deep_mode { "Deep clean" } else { "Clear all" };
                             let btn_w = self.measure_button_w(ui, btn_label);
                             let max_msg_w = (right_x - btn_w - 16.0 - left_x).max(60.0);
-                            let clipped = fit_text_with_ellipsis(ui, msg, reg_font(12.4), max_msg_w);
+                            let clipped = fit_text_with_ellipsis(ui, msg, sub_bold_font(12.4), max_msg_w);
                             painter.text(
                                 pos2(left_x, fy),
                                 Align2::LEFT_CENTER,
                                 clipped,
-                                reg_font(12.4),
+                                sub_bold_font(12.4),
                                 Color32::from_rgb(0xC8, 0xCA, 0xCF),
                             );
                             self.paint_action_button(ui, ctx, right_x, fy, btn_label, false);
@@ -1151,12 +1403,12 @@ impl eframe::App for DopamineApp {
                             let btn_w = self.measure_button_w(ui, btn_label);
                             let max_msg_w = (right_x - btn_w - 16.0 - (left_x + 24.0)).max(60.0);
                             let clipped =
-                                fit_text_with_ellipsis(ui, &msg, reg_font(12.4), max_msg_w);
+                                fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
                             painter.text(
                                 pos2(left_x + 24.0, fy),
                                 Align2::LEFT_CENTER,
                                 clipped,
-                                reg_font(12.4),
+                                sub_bold_font(12.4),
                                 Color32::from_rgb(0xC8, 0xCA, 0xCF),
                             );
                             self.paint_action_button(ui, ctx, right_x, fy, btn_label, false);
@@ -1171,25 +1423,30 @@ impl eframe::App for DopamineApp {
                             pos2(left_x + 24.0, fy),
                             Align2::LEFT_CENTER,
                             "System data is immutable and protected by Windows.",
-                            reg_font(12.4),
+                            sub_bold_font(12.4),
                             Color32::from_rgb(0xFC, 0xA5, 0xA5),
                         );
                     } else if self.is_cat_clearable(cat) {
-                        let (msg, btn_label) = self.category_clear_copy(cat);
+                        let (msg, base_label) = self.category_clear_copy(cat);
+                        let btn_label = if self.scope_needs_admin(ClearScope::Single(cat)) {
+                            format!("{base_label} (Admin)")
+                        } else {
+                            base_label.to_string()
+                        };
                         let icon_r =
                             Rect::from_center_size(pos2(left_x + 8.0, fy), vec2(15.0, 15.0));
                         draw_category_icon(painter, icon_r, cat, 1.0);
-                        let btn_w = self.measure_button_w(ui, btn_label);
+                        let btn_w = self.measure_button_w(ui, &btn_label);
                         let max_msg_w = (right_x - btn_w - 16.0 - (left_x + 24.0)).max(60.0);
-                        let clipped = fit_text_with_ellipsis(ui, &msg, reg_font(12.4), max_msg_w);
+                        let clipped = fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
                         painter.text(
                             pos2(left_x + 24.0, fy),
                             Align2::LEFT_CENTER,
                             clipped,
-                            reg_font(12.4),
+                            sub_bold_font(12.4),
                             Color32::from_rgb(0xC8, 0xCA, 0xCF),
                         );
-                        if self.paint_action_button(ui, ctx, right_x, fy, btn_label, true) {
+                        if self.paint_action_button(ui, ctx, right_x, fy, &btn_label, true) {
                             self.start_clear(cat);
                         }
                     } else {
@@ -1207,14 +1464,52 @@ impl eframe::App for DopamineApp {
                             pos2(left_x + 24.0, fy),
                             Align2::LEFT_CENTER,
                             empty_msg,
-                            reg_font(12.4),
+                            sub_bold_font(12.4),
                             Color32::from_rgb(0x8E, 0x91, 0x97),
                         );
                     }
                 } else {
                     let (total_clearable, cat_count, reg_count) = self.clearable_all_summary();
-                    if (total_clearable > 0 && cat_count > 0) || reg_count > 0 {
-                        let (msg, btn_label) = if total_clearable > 0 && reg_count > 0 {
+                    let has_dism = self.deep_mode
+                        && self.snapshot.has_dism_cleanup
+                        && !self.cleared_cats_this_scan[Category::Installers.index()];
+                    if (total_clearable > 0 && cat_count > 0) || reg_count > 0 || has_dism {
+                        let (msg, btn_label) = if self.deep_mode {
+                            let label = if self.scope_needs_admin(ClearScope::All) {
+                                "Deep clean (Admin)"
+                            } else {
+                                "Deep clean"
+                            };
+                            let text = match (total_clearable > 0, reg_count > 0, has_dism) {
+                                (true, true, true) => format!(
+                                    "Deep: {}, {} registry & WinSxS ready. Logins safe.",
+                                    format_gb(total_clearable),
+                                    format_count(reg_count)
+                                ),
+                                (true, true, false) => format!(
+                                    "Deep: {} & {} registry entries ready. Logins safe.",
+                                    format_gb(total_clearable),
+                                    format_count(reg_count)
+                                ),
+                                (true, false, true) => format!(
+                                    "Deep: {} & WinSxS component store ready. Logins safe.",
+                                    format_gb(total_clearable)
+                                ),
+                                (false, true, true) => format!(
+                                    "Deep: {} registry & WinSxS component store ready.",
+                                    format_count(reg_count)
+                                ),
+                                (false, false, true) => {
+                                    "Deep: WinSxS component store can be cleaned safely.".to_string()
+                                }
+                                _ => format!(
+                                    "Deep: {} across {} categories ready. Logins safe.",
+                                    format_gb(total_clearable),
+                                    cat_count
+                                ),
+                            };
+                            (text, label)
+                        } else if total_clearable > 0 && reg_count > 0 {
                             (
                                 format!(
                                     "{} & {} registry entries can be cleared. Logins stay safe.",
@@ -1251,12 +1546,12 @@ impl eframe::App for DopamineApp {
                         };
                         let btn_w = self.measure_button_w(ui, btn_label);
                         let max_msg_w = (right_x - btn_w - 16.0 - left_x).max(60.0);
-                        let clipped = fit_text_with_ellipsis(ui, &msg, reg_font(12.4), max_msg_w);
+                        let clipped = fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
                         painter.text(
                             pos2(left_x, fy),
                             Align2::LEFT_CENTER,
                             clipped,
-                            reg_font(12.4),
+                            sub_bold_font(12.4),
                             Color32::from_rgb(0xC8, 0xCA, 0xCF),
                         );
                         if self.paint_action_button(ui, ctx, right_x, fy, btn_label, true) {
@@ -1267,12 +1562,17 @@ impl eframe::App for DopamineApp {
                             pos2(left_x, fy),
                             Align2::LEFT_CENTER,
                             "Nothing else is worth clearing right now.",
-                            reg_font(12.4),
+                            sub_bold_font(12.4),
                             Color32::from_rgb(0x8E, 0x91, 0x97),
                         );
                     }
                 }
             });
+
+        if self.close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         if self.is_scanning
             || self.clearing.is_some()
@@ -1324,10 +1624,29 @@ impl DopamineApp {
                 format!("Browser & social caches use {}. Logins stay untouched.", format_gb(cb)),
                 "Clear browser caches",
             ),
-            Category::Installers => (
-                format!("Installers & app updaters use {}. Safe to remove.", format_gb(cb)),
-                "Clear installers",
-            ),
+            Category::Installers => {
+                if self.deep_mode && self.snapshot.has_dism_cleanup {
+                    if cb >= CLEAR_CACHE_THRESHOLD {
+                        (
+                            format!(
+                                "Installers ({}) & WinSxS component store can be cleaned.",
+                                format_gb(cb)
+                            ),
+                            "Clear installers",
+                        )
+                    } else {
+                        (
+                            "WinSxS component store can be cleaned safely.".to_string(),
+                            "Clean WinSxS",
+                        )
+                    }
+                } else {
+                    (
+                        format!("Installers & app updaters use {}. Safe to remove.", format_gb(cb)),
+                        "Clear installers",
+                    )
+                }
+            }
             Category::Developer => (
                 format!("Dev caches & build artifacts use {}.", format_gb(cb)),
                 "Clear dev caches",
@@ -1504,5 +1823,37 @@ fn fit_text_with_ellipsis(ui: &egui::Ui, text: &str, font: FontId, max_width: f3
         "...".to_string()
     } else {
         chars[..lo].iter().collect::<String>() + "..."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launch_args_handles_deep_drive_and_clear() {
+        let args: Vec<String> = vec![
+            "--deep",
+            "--drive",
+            "d:",
+            "--clear",
+            "Installers",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_launch_args(&args);
+        assert!(parsed.deep_mode);
+        assert_eq!(parsed.drive.as_deref(), Some("D:\\"));
+        assert_eq!(parsed.auto_clear.as_deref(), Some("installers"));
+
+        let bad: Vec<String> = vec!["--clear", "unknown", "--drive", "nope"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_bad = parse_launch_args(&bad);
+        assert!(!parsed_bad.deep_mode);
+        assert_eq!(parsed_bad.drive, None);
+        assert_eq!(parsed_bad.auto_clear, None);
     }
 }
