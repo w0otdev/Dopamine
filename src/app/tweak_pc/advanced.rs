@@ -1,9 +1,10 @@
 use super::{
     apply_glass_widget_visuals, back_button, bold_font, button, fit_text_with_ellipsis,
     grouped_platter_shape, last_toolbar_action, motion, muted_ink, paint_glass_capsule,
-    primary_button, refresh_button, reg_font, separator_color, sub_bold_font, tertiary_fill,
-    tertiary_label, AMBER, BLUE, GREEN, PAD_X, SYSTEM_GRAY4, WHITE,
+    primary_button, refresh_button, reg_font, separator_color, sub_bold_font,
+    tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
 };
+use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::tweaks::advanced::{plans, Plan, Profile, Row, Source, Values};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
 use std::borrow::Cow;
@@ -326,15 +327,19 @@ fn segmented_control(
     let pad = 3.0;
     let total_w: f32 = segments.iter().map(|s| s.width).sum();
     let track = Rect::from_min_size(left_top, vec2(total_w + pad * 2.0, height));
-    let track_r = height * 0.5;
-    let p = ui.painter();
-    p.rect_filled(track, track_r, tertiary_fill());
-    p.rect_stroke(
+    paint_glass_capsule(
+        ui,
         track,
-        track_r,
-        Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
-        egui::StrokeKind::Inside,
+        GlassMode::CapsulePill,
+        Color32::from_rgb(0x20, 0x20, 0x23),
+        0.45,
+        Color32::from_white_alpha(180),
+        0.0,
+        0.0,
+        Color32::TRANSPARENT,
+        1.0,
     );
+    let p = ui.painter();
 
     let inner_top = track.top() + pad;
     let inner_h = height - pad * 2.0;
@@ -396,17 +401,25 @@ fn segmented_control(
             inner_top + inner_h,
         ),
     );
-    p.rect_filled(
-        thumb.translate(vec2(0.0, 1.0)),
-        inner_r,
-        Color32::from_black_alpha(64),
-    );
-    paint_glass_capsule(
-        p,
+    paint_glass(
+        ui,
         thumb,
-        SYSTEM_GRAY4,
-        Color32::from_white_alpha(56),
-        76,
+        GlassSpec {
+            mode: GlassMode::SegmentedThumb,
+            corner_radius: inner_r,
+            bevel: 4.5,
+            dispersion: 1.0,
+            press: 0.0,
+            hover: 0.35,
+            tint: Color32::from_rgb(0x48, 0x48, 0x4C),
+            tint_opacity: 0.45,
+            rim: Color32::WHITE,
+            backdrop_a: Color32::from_rgb(0x24, 0x24, 0x28),
+            backdrop_b: Color32::from_rgb(0x64, 0x64, 0x6C),
+            backdrop_split: 0.5,
+            focus: Color32::TRANSPARENT,
+            alpha: 1.0,
+        },
     );
 
     for (index, seg) in segments.iter().enumerate() {

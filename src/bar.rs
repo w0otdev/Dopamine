@@ -4,7 +4,7 @@ mod matrix;
 
 use crate::model::Category;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Vec2};
-use std::sync::Arc;
+use eframe::egui_wgpu::CallbackResources;
 
 pub const BAR_COLS: usize = 103;
 pub const BAR_ROWS: usize = 22;
@@ -12,6 +12,14 @@ const MIN_HIT_WIDTH: f32 = 4.0;
 const HOVER_WIDTH: f32 = 36.0;
 const END_RADIUS: f32 = 14.0;
 const LIGHT_UP_TIME: f32 = 0.42;
+
+pub fn init_glass_resources(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    resources: &mut CallbackResources,
+) {
+    glass::init_resources(device, target_format, resources);
+}
 
 #[derive(Clone, Debug)]
 struct SparkParticle {
@@ -25,7 +33,7 @@ struct SparkParticle {
 }
 
 #[derive(Clone, PartialEq)]
-struct BarMeshKey {
+struct BarGridKey {
     rect_bits: [u32; 4],
     ppp_bits: u32,
     total_bytes: u64,
@@ -38,6 +46,13 @@ struct BarMeshKey {
     pointer_bits: Option<[u32; 2]>,
 }
 
+struct CachedBarOutput {
+    key: BarGridKey,
+    bands: [[f32; 4]; 9],
+    backings: [Color32; 9],
+    grid_hash: u64,
+}
+
 pub struct StorageBarState {
     glass: glass::GlassRim,
     pub display_bytes: [f64; 9],
@@ -46,8 +61,8 @@ pub struct StorageBarState {
     light_up: [f32; 9],
     waves: [Option<dust::Dissolve>; 9],
     particles: Vec<SparkParticle>,
-    mesh_buf: Arc<egui::Mesh>,
-    cached_state: Option<(BarMeshKey, [[f32; 4]; 9])>,
+    dot_pixels: Vec<u8>,
+    cached_state: Option<CachedBarOutput>,
     rng_state: u64,
     scan_tail: f32,
     was_scanning: bool,
@@ -63,7 +78,7 @@ impl Default for StorageBarState {
             light_up: [0.0; 9],
             waves: [None; 9],
             particles: Vec::new(),
-            mesh_buf: Arc::new(egui::Mesh::default()),
+            dot_pixels: Vec::new(),
             cached_state: None,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             scan_tail: 0.0,
@@ -73,10 +88,6 @@ impl Default for StorageBarState {
 }
 
 impl StorageBarState {
-    pub fn destroy_gl(&self, gl: &eframe::glow::Context) {
-        self.glass.destroy(gl);
-    }
-
     pub fn has_active_effects(&self) -> bool {
         !self.particles.is_empty() || self.scan_tail > 0.0 || self.dissolving_category().is_some()
     }
@@ -229,7 +240,7 @@ impl StorageBarState {
         } else {
             None
         };
-        let key = BarMeshKey {
+        let key = BarGridKey {
             rect_bits: [
                 frame.min.x.to_bits(),
                 frame.min.y.to_bits(),
@@ -247,51 +258,48 @@ impl StorageBarState {
             pointer_bits: active_hover_pos.map(|p| [p.x.to_bits(), p.y.to_bits()]),
         };
 
-        if !dynamic_anim {
-            if let Some((cached_key, cached_bands)) = &self.cached_state {
-                if *cached_key == key {
-                    ui.painter().add(egui::Shape::Mesh(Arc::clone(&self.mesh_buf)));
+        let empty_backing = Color32::from_rgb(0x12, 0x13, 0x16);
+        let empty_dot = Color32::from_rgb(0x25, 0x27, 0x2B);
+
+        if !dynamic_anim && self.dot_pixels.len() == BAR_COLS * BAR_ROWS * 4 {
+            if let Some(cached) = &self.cached_state {
+                if cached.key == key {
+                    let scene_hash = compute_scene_hash(cached.grid_hash, pointer);
                     self.glass.paint(
                         ui,
-                        frame,
-                        pointer,
-                        *cached_bands,
-                        radius,
-                        self.dust_emitters(frame),
+                        glass::BarPaintInput {
+                            frame,
+                            pointer,
+                            bands: cached.bands,
+                            backings: cached.backings,
+                            empty_backing,
+                            radius,
+                            step_px: [step_x, step_y],
+                            frame_px: [width, height],
+                            dot_pixels: &self.dot_pixels,
+                            grid_dirty: false,
+                            scene_hash,
+                            dust: self.dust_emitters(frame),
+                        },
                     );
                     return (hovered_cat, clicked_cat);
                 }
             }
         }
 
-        let mut mesh_buf = std::mem::take(&mut self.mesh_buf);
-        let grid = Arc::make_mut(&mut mesh_buf);
-        grid.vertices.clear();
-        grid.indices.clear();
-        let expected_rects = BAR_ROWS * BAR_COLS + 10;
-        if grid.vertices.capacity() < expected_rects * 4 {
-            grid.vertices.reserve(expected_rects * 4 - grid.vertices.len());
+        let pixel_bytes = BAR_COLS * BAR_ROWS * 4;
+        if self.dot_pixels.len() != pixel_bytes {
+            self.dot_pixels.resize(pixel_bytes, 0);
         }
-        if grid.indices.capacity() < expected_rects * 6 {
-            grid.indices.reserve(expected_rects * 6 - grid.indices.len());
+        for chunk in self.dot_pixels.chunks_exact_mut(4) {
+            chunk[0] = empty_dot.r();
+            chunk[1] = empty_dot.g();
+            chunk[2] = empty_dot.b();
+            chunk[3] = 255;
         }
 
         let mut bands = [[0.0; 4]; 9];
-        let empty_backing = Color32::from_rgb(0x12, 0x13, 0x16);
-        let empty_dot = Color32::from_rgb(0x25, 0x27, 0x2B);
-        if used_cols < BAR_COLS as f32 {
-            let free = frame.with_min_x(filled.right());
-            grid.add_colored_rect(free, empty_backing);
-            for row in 0..BAR_ROWS {
-                for col in used_cols.floor() as usize..BAR_COLS {
-                    let dot = dot_rect(row, col).intersect(free);
-                    if dot.is_positive() {
-                        grid.add_colored_rect(dot, empty_dot);
-                    }
-                }
-            }
-        }
-
+        let mut backings = [empty_backing; 9];
         let time = time as f32;
         let scan = if is_scanning {
             1.0
@@ -299,7 +307,7 @@ impl StorageBarState {
             self.scan_tail / 0.35
         };
         let sweep = (time * 48.0) % (used_cols + 12.0);
-        for (band, cat) in bands.iter_mut().zip(matrix::ORDER) {
+        for ((band, backing_slot), cat) in bands.iter_mut().zip(backings.iter_mut()).zip(matrix::ORDER) {
             let i = cat.index();
             let (start, end) = spans[i];
             if end <= start {
@@ -316,6 +324,7 @@ impl StorageBarState {
             let backing = empty_backing
                 .blend(style.backing.gamma_multiply(focus))
                 .blend(emitter.gamma_multiply(0.14 * highlight));
+            *backing_slot = backing;
             let edge = self.waves[i].map_or(1.0, dust::Dissolve::edge_strength);
             let emission = strength * edge / 255.0;
             *band = [
@@ -324,7 +333,6 @@ impl StorageBarState {
                 emitter.b() as f32 * emission,
                 column_px(end),
             ];
-            grid.add_colored_rect(block, backing);
 
             let hover = active_hover_pos.filter(|_| hovered_cat == Some(cat));
             let clearing = clearing_cat == Some(cat) && self.waves[i].is_none();
@@ -336,6 +344,9 @@ impl StorageBarState {
             let columns = matrix::dot_columns((start, end));
             for row in 0..BAR_ROWS {
                 for (local, col) in columns.clone().enumerate() {
+                    if col >= BAR_COLS {
+                        continue;
+                    }
                     let dot = dot_rect(row, col).intersect(block);
                     if !dot.is_positive() {
                         continue;
@@ -372,18 +383,69 @@ impl StorageBarState {
                         blend_white(emitter, white).gamma_multiply((intensity * strength).min(1.0));
                     let lit = backing.blend(light);
                     let color = self.dissolve_dot(cat, row, local, dot, lit, empty_dot);
-                    grid.add_colored_rect(dot, color);
+                    let off = (row * BAR_COLS + col) * 4;
+                    self.dot_pixels[off] = color.r();
+                    self.dot_pixels[off + 1] = color.g();
+                    self.dot_pixels[off + 2] = color.b();
+                    self.dot_pixels[off + 3] = 255;
                 }
             }
         }
 
-        self.mesh_buf = mesh_buf;
-        self.cached_state = if dynamic_anim { None } else { Some((key, bands)) };
-        ui.painter().add(egui::Shape::Mesh(Arc::clone(&self.mesh_buf)));
-        self.glass
-            .paint(ui, frame, pointer, bands, radius, self.dust_emitters(frame));
+        let grid_hash = hash_bar_state(&key, &self.dot_pixels);
+        let scene_hash = compute_scene_hash(grid_hash, pointer);
+        self.cached_state = if dynamic_anim {
+            None
+        } else {
+            Some(CachedBarOutput {
+                key,
+                bands,
+                backings,
+                grid_hash,
+            })
+        };
+        self.glass.paint(
+            ui,
+            glass::BarPaintInput {
+                frame,
+                pointer,
+                bands,
+                backings,
+                empty_backing,
+                radius,
+                step_px: [step_x, step_y],
+                frame_px: [width, height],
+                dot_pixels: &self.dot_pixels,
+                grid_dirty: true,
+                scene_hash,
+                dust: self.dust_emitters(frame),
+            },
+        );
         (hovered_cat, clicked_cat)
     }
+}
+
+fn hash_bar_state(key: &BarGridKey, pixels: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.rect_bits.hash(&mut h);
+    key.ppp_bits.hash(&mut h);
+    key.total_bytes.hash(&mut h);
+    key.used_bytes_bits.hash(&mut h);
+    key.display_bytes_bits.hash(&mut h);
+    key.highlights_bits.hash(&mut h);
+    key.magnification_bits.hash(&mut h);
+    key.light_up_bits.hash(&mut h);
+    pixels.hash(&mut h);
+    h.finish().max(1)
+}
+
+fn compute_scene_hash(grid_hash: u64, pointer: Option<Pos2>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    grid_hash.hash(&mut h);
+    pointer.map(|p| [p.x.to_bits(), p.y.to_bits()]).hash(&mut h);
+    h.finish().max(1)
 }
 
 pub fn compute_segment_spans(

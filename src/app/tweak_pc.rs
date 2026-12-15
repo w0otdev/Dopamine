@@ -8,6 +8,7 @@ use super::{
     bold_font, clean_button, fit_text_with_ellipsis, last_toolbar_action, motion, reg_font,
     sub_bold_font, PAD_X,
 };
+use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::icons::{draw_close_icon, draw_rescan_icon};
 use crate::tweaks::{self, Batch, Group, Pick, Row};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke};
@@ -23,7 +24,6 @@ const SURFACE_GROUPED: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
 const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2E);
 const SYSTEM_GRAY2: Color32 = Color32::from_rgb(0x63, 0x63, 0x66);
 const SYSTEM_GRAY3: Color32 = Color32::from_rgb(0x48, 0x48, 0x4A);
-const SYSTEM_GRAY4: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3C);
 
 #[inline]
 fn muted_ink() -> Color32 {
@@ -106,6 +106,7 @@ pub(super) struct Page {
     advanced: Option<advanced::Editor>,
     view: View,
     search: String,
+    search_focused: bool,
     pending: String,
     notice: Option<(String, Color32)>,
     reveal: motion::Transition,
@@ -120,6 +121,7 @@ impl Page {
             advanced: None,
             view: View::Home,
             search: String::new(),
+            search_focused: false,
             pending,
             notice: None,
             reveal: motion::Transition::default(),
@@ -375,8 +377,28 @@ impl Page {
     }
 
     fn search_box(&mut self, ui: &mut egui::Ui, search: Rect) {
-        let radius = search.height() * 0.5;
         let has_query = !self.search.is_empty();
+        let focused = self.search_focused;
+        paint_glass(
+            ui,
+            search,
+            GlassSpec {
+                mode: GlassMode::CapsulePill,
+                corner_radius: search.height() * 0.5,
+                bevel: 4.5,
+                dispersion: 0.95,
+                press: 0.0,
+                hover: f32::from(focused) * 0.4,
+                tint: Color32::from_rgb(0x24, 0x24, 0x28),
+                tint_opacity: if focused { 0.56 } else { 0.44 },
+                rim: if focused { BLUE } else { Color32::WHITE },
+                backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
+                backdrop_b: if focused { BLUE } else { Color32::TRANSPARENT },
+                backdrop_split: 0.0,
+                focus: if focused { BLUE } else { Color32::TRANSPARENT },
+                alpha: 1.0,
+            },
+        );
         let field = Rect::from_min_max(
             search.min + vec2(29., 3.),
             search.max - vec2(if has_query { 26. } else { 12. }, 3.),
@@ -387,7 +409,6 @@ impl Page {
         } else {
             "Search all settings"
         };
-        let bg_idx = ui.painter().add(egui::Shape::Noop);
         let response = input.put(
             field,
             egui::TextEdit::singleline(&mut self.search)
@@ -399,43 +420,12 @@ impl Page {
                         .color(tertiary_label()),
                 ),
         );
-        let focused = response.has_focus();
-        let fill = if focused {
-            tertiary_fill().blend(Color32::from_white_alpha(15))
-        } else {
-            tertiary_fill()
-        };
-        let rim = if focused {
-            BLUE.gamma_multiply(0.65)
-        } else {
-            Color32::from_white_alpha(30)
-        };
-        let mut shapes = vec![
-            egui::Shape::rect_filled(search, radius, fill),
-            egui::Shape::rect_stroke(
-                search,
-                radius,
-                Stroke::new(if focused { 1.5_f32 } else { 1.0_f32 }, rim),
-                egui::StrokeKind::Inside,
-            ),
-        ];
-        if focused {
-            shapes.push(egui::Shape::rect_stroke(
-                search,
-                radius,
-                Stroke::new(2.0_f32, BLUE.gamma_multiply(0.14)),
-                egui::StrokeKind::Outside,
-            ));
-        } else if search.width() > radius * 2.0 + 2.0 {
-            shapes.push(egui::Shape::line_segment(
-                [
-                    pos2(search.left() + radius, search.top() + 1.0),
-                    pos2(search.right() - radius, search.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
-            ));
+        let focused_now = response.has_focus();
+        if focused_now != self.search_focused {
+            self.search_focused = focused_now;
+            ui.ctx().request_repaint();
         }
-        ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+        let focused = focused_now;
 
         let icon_color = if focused { WHITE } else { muted_ink() };
         let center = search.left_center() + vec2(15., -0.5);
@@ -732,22 +722,38 @@ fn paint_top_specular(painter: &egui::Painter, rect: Rect, radius: f32, alpha: u
     }
 }
 
-fn paint_glass_capsule(
-    painter: &egui::Painter,
+pub(super) fn paint_glass_capsule(
+    ui: &egui::Ui,
     rect: Rect,
-    fill: Color32,
+    mode: GlassMode,
+    tint: Color32,
+    tint_opacity: f32,
     rim: Color32,
-    top_alpha: u8,
+    hover: f32,
+    press: f32,
+    focus: Color32,
+    alpha: f32,
 ) {
-    let radius = rect.height() * 0.5;
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(
+    paint_glass(
+        ui,
         rect,
-        radius,
-        Stroke::new(1.0_f32, rim),
-        egui::StrokeKind::Inside,
+        GlassSpec {
+            mode,
+            corner_radius: rect.height() * 0.5,
+            bevel: 4.5,
+            dispersion: 1.0,
+            press,
+            hover,
+            tint,
+            tint_opacity,
+            rim,
+            backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
+            backdrop_b: Color32::TRANSPARENT,
+            backdrop_split: 0.0,
+            focus,
+            alpha,
+        },
     );
-    paint_top_specular(painter, rect, radius, top_alpha);
 }
 
 fn grouped_platter_shape(rect: Rect) -> egui::Shape {
@@ -840,18 +846,10 @@ fn button(
     let press = button_press(ui, &response, enabled);
     let alpha = if enabled { 1.0 } else { 0.4 };
     let draw_rect = press_rect(rect, press);
-    let fill = if active {
+    let tint = if active {
         SURFACE_ELEVATED
     } else {
-        Color32::from_white_alpha((22.0 + 16.0 * hover) as u8)
-    }
-    .gamma_multiply(alpha);
-    let rim = if enabled && response.has_focus() {
-        BLUE.gamma_multiply(0.85)
-    } else if active {
-        Color32::from_white_alpha(52).gamma_multiply(alpha)
-    } else {
-        Color32::from_white_alpha((34.0 + 18.0 * hover) as u8).gamma_multiply(alpha)
+        Color32::from_rgb(0x28, 0x28, 0x2B)
     };
     let ink = if !enabled {
         tertiary_label()
@@ -860,8 +858,23 @@ fn button(
     } else {
         muted_ink().lerp_to_gamma(WHITE, hover)
     };
-    let top_alpha = ((56.0 + 20.0 * hover) * (1.0 - 0.5 * press) * alpha) as u8;
-    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
+    let focus = if enabled && response.has_focus() {
+        BLUE
+    } else {
+        Color32::TRANSPARENT
+    };
+    paint_glass_capsule(
+        ui,
+        draw_rect,
+        GlassMode::CapsulePill,
+        tint,
+        if active { 0.62 } else { 0.36 + 0.14 * hover },
+        Color32::WHITE,
+        hover,
+        press,
+        focus,
+        alpha,
+    );
     ui.painter().text(
         draw_rect.center(),
         Align2::CENTER_CENTER,
@@ -877,15 +890,24 @@ fn refresh_button(ui: &egui::Ui, rect: Rect) -> bool {
     let hover = button_hover(ui, &response, true);
     let press = button_press(ui, &response, true);
     let draw_rect = press_rect(rect, press);
-    let fill = Color32::from_white_alpha((22.0 + 16.0 * hover) as u8);
-    let rim = if response.has_focus() {
-        BLUE.gamma_multiply(0.85)
-    } else {
-        Color32::from_white_alpha((34.0 + 18.0 * hover) as u8)
-    };
     let ink = muted_ink().lerp_to_gamma(WHITE, hover);
-    let top_alpha = ((56.0 + 20.0 * hover) * (1.0 - 0.5 * press)) as u8;
-    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
+    let focus = if response.has_focus() {
+        BLUE
+    } else {
+        Color32::TRANSPARENT
+    };
+    paint_glass_capsule(
+        ui,
+        draw_rect,
+        GlassMode::CapsulePill,
+        Color32::from_rgb(0x28, 0x28, 0x2B),
+        0.36 + 0.14 * hover,
+        Color32::WHITE,
+        hover,
+        press,
+        focus,
+        1.0,
+    );
     let scale = 1.0 - 0.04 * press;
     draw_rescan_icon(
         ui.painter(),
@@ -912,14 +934,23 @@ fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
     let ink = BLUE.gamma_multiply(alpha);
-    let fill = BLUE.gamma_multiply((0.16 + 0.08 * hover) * alpha);
-    let rim = if enabled && response.has_focus() {
-        BLUE.gamma_multiply(0.85)
+    let focus = if enabled && response.has_focus() {
+        BLUE
     } else {
-        BLUE.gamma_multiply((0.35 + 0.15 * hover) * alpha)
+        Color32::TRANSPARENT
     };
-    let top_alpha = (50.0 * (1.0 - 0.5 * press) * alpha) as u8;
-    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
+    paint_glass_capsule(
+        ui,
+        draw_rect,
+        GlassMode::CapsulePill,
+        BLUE,
+        0.24 + 0.10 * hover,
+        BLUE.lerp_to_gamma(Color32::WHITE, 0.45),
+        hover,
+        press,
+        focus,
+        alpha,
+    );
     let center = draw_rect.center() - vec2((29. + hover * 1.5) * scale, 0.);
     ui.painter().add(egui::Shape::line(
         vec![
@@ -947,15 +978,24 @@ pub(super) fn open_button(ui: &egui::Ui, rect: Rect, enabled: bool) -> bool {
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
     let color = BLUE.gamma_multiply(alpha);
-    let fill = BLUE.gamma_multiply((0.16 + 0.08 * hover) * alpha);
-    let rim = if enabled && response.has_focus() {
-        BLUE.gamma_multiply(0.85)
+    let focus = if enabled && response.has_focus() {
+        BLUE
     } else {
-        BLUE.gamma_multiply((0.35 + 0.15 * hover) * alpha)
+        Color32::TRANSPARENT
     };
-    let top_alpha = (50.0 * (1.0 - 0.5 * press) * alpha) as u8;
+    paint_glass_capsule(
+        ui,
+        draw_rect,
+        GlassMode::CapsulePill,
+        BLUE,
+        0.24 + 0.10 * hover,
+        BLUE.lerp_to_gamma(Color32::WHITE, 0.45),
+        hover,
+        press,
+        focus,
+        alpha,
+    );
     let painter = ui.painter();
-    paint_glass_capsule(painter, draw_rect, fill, rim, top_alpha);
     let center = draw_rect.center();
     for (y, x) in [(-4.5, -2.0), (0.0, 2.5), (4.5, -1.0)] {
         let mid = center + vec2(-29.0 * scale, y * scale);

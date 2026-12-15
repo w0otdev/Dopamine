@@ -4,6 +4,7 @@ mod motion;
 mod tweak_pc;
 
 use crate::bar::StorageBarState;
+use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::icons::{
     category_color, draw_category_icon, draw_category_icon_tinted, draw_check_icon,
     draw_close_icon, draw_open_arrow_icon, draw_rescan_icon,
@@ -43,10 +44,10 @@ const PAD_X: f32 = 28.0;
 const SELECTED_INK: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x11);
 const CARD_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 const FOOTER_BG: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
-const TERTIARY_FILL: Color32 = Color32::from_rgba_premultiplied(28, 28, 31, 61);
 const SEPARATOR: Color32 = Color32::from_rgba_premultiplied(50, 50, 53, 153);
 const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
 const TERTIARY_LABEL: Color32 = Color32::from_rgba_premultiplied(71, 71, 74, 77);
+const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
 const SYSTEM_GREEN: Color32 = Color32::from_rgb(0x30, 0xD1, 0x58);
 const SYSTEM_RED: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
 
@@ -126,15 +127,29 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
         enabled && (response.hovered() || response.has_focus()),
     );
     let alpha = if enabled { 1.0 } else { 0.45 };
-    let base = TERTIARY_FILL.blend(Color32::from_white_alpha((22.0 * hover) as u8));
-    let rim = Color32::from_white_alpha((30.0 + 22.0 * hover) as u8);
     let color = if enabled {
         SECONDARY_LABEL.lerp_to_gamma(Color32::WHITE, hover)
     } else {
         TERTIARY_LABEL
     };
+    let focus = if enabled && response.has_focus() {
+        SYSTEM_BLUE
+    } else {
+        Color32::TRANSPARENT
+    };
+    clean_button::paint_glass_pill(
+        ui,
+        rect,
+        Color32::from_rgb(0x28, 0x28, 0x2B),
+        0.36 + 0.14 * hover,
+        Color32::WHITE,
+        hover,
+        if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
+        focus,
+        CARD_BG,
+        alpha,
+    );
     let painter = ui.painter();
-    clean_button::paint_glass_pill(painter, rect, base, rim, 0.20 + 0.08 * hover, alpha);
     draw_rescan_icon(painter, rect.left_center() + vec2(14.0, 0.0), 12.5, color, angle);
     painter.text(
         rect.right_center() - vec2(10.0, 0.0),
@@ -808,11 +823,7 @@ impl DopamineApp {
 }
 
 impl eframe::App for DopamineApp {
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let Some(gl) = gl {
-            self.bar.destroy_gl(gl);
-        }
-    }
+    fn on_exit(&mut self) {}
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [
@@ -1074,11 +1085,15 @@ impl eframe::App for DopamineApp {
                         vec2(track_w, 28.0),
                     );
                     clean_button::paint_glass_pill(
-                        painter,
+                        ui,
                         track_rect,
-                        TERTIARY_FILL,
-                        Color32::from_white_alpha(20),
+                        Color32::from_rgb(0x20, 0x20, 0x23),
+                        0.45,
+                        Color32::from_white_alpha(180),
                         0.0,
+                        0.0,
+                        Color32::TRANSPARENT,
+                        CARD_BG,
                         1.0,
                     );
                     let origin = track_rect.min + vec2(track_pad, track_pad);
@@ -1120,20 +1135,25 @@ impl eframe::App for DopamineApp {
                     }
                     if position < count as f32 {
                         let thumb_rect = tab_rect(position);
-                        painter.rect_filled(
-                            thumb_rect.translate(vec2(0.0, 1.0)),
-                            CornerRadius::same(11),
-                            Color32::from_black_alpha(64),
-                        );
-                        let thumb_fill = Color32::from_rgb(0x3A, 0x3A, 0x3C)
-                            .blend(Color32::from_white_alpha(28));
-                        clean_button::paint_glass_pill(
-                            painter,
+                        paint_glass(
+                            ui,
                             thumb_rect,
-                            thumb_fill,
-                            Color32::from_white_alpha(56),
-                            0.30,
-                            1.0,
+                            GlassSpec {
+                                mode: GlassMode::SegmentedThumb,
+                                corner_radius: thumb_rect.height() * 0.5,
+                                bevel: 4.5,
+                                dispersion: 1.0,
+                                press: 0.0,
+                                hover: 0.35,
+                                tint: Color32::from_rgb(0x48, 0x48, 0x4C),
+                                tint_opacity: 0.45,
+                                rim: Color32::WHITE,
+                                backdrop_a: Color32::from_rgb(0x24, 0x24, 0x28),
+                                backdrop_b: Color32::from_rgb(0x64, 0x64, 0x6C),
+                                backdrop_split: 0.5,
+                                focus: Color32::TRANSPARENT,
+                                alpha: 1.0,
+                            },
                         );
                     }
                     for (index, drive) in self.drives.iter().enumerate() {
@@ -1329,14 +1349,16 @@ impl eframe::App for DopamineApp {
                         if open_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let open_base = TERTIARY_FILL.blend(Color32::from_white_alpha(if hot { 24 } else { 0 }));
-                        let open_rim = Color32::from_white_alpha(if hot { 52 } else { 32 });
                         clean_button::paint_glass_pill(
-                            painter,
+                            ui,
                             open_rect,
-                            open_base,
-                            open_rim,
-                            if hot { 0.26 } else { 0.18 },
+                            Color32::from_rgb(0x2A, 0x2A, 0x2D),
+                            0.42 + 0.14 * f32::from(hot),
+                            Color32::WHITE,
+                            f32::from(hot),
+                            if open_resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
+                            if open_resp.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
+                            CARD_BG,
                             open_alpha,
                         );
                         let open_col = if hot {
@@ -1676,14 +1698,16 @@ fn drive_menu(
     }
     let painter = ui.painter();
     let ink = if enabled { Color32::WHITE } else { TERTIARY_LABEL };
-    let base = TERTIARY_FILL.blend(Color32::from_white_alpha(if hot { 24 } else { 0 }));
-    let rim = Color32::from_white_alpha(if hot { 52 } else { 30 });
     clean_button::paint_glass_pill(
-        painter,
+        ui,
         rect,
-        base,
-        rim,
-        if hot { 0.24 } else { 0.16 },
+        Color32::from_rgb(0x28, 0x28, 0x2B),
+        0.38 + 0.16 * f32::from(hot),
+        Color32::WHITE,
+        f32::from(hot),
+        if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
+        if enabled && response.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
+        CARD_BG,
         if enabled { 1.0 } else { 0.45 },
     );
     painter.text(rect.center() - vec2(7.0, 0.0), Align2::CENTER_CENTER,
@@ -1736,22 +1760,16 @@ fn close_button(ui: &egui::Ui, window: Rect) {
         } else {
             rect
         };
-        let base = if hovered {
-            Color32::from_white_alpha(38)
-        } else {
-            Color32::from_white_alpha(16)
-        };
-        let rim = if hovered {
-            Color32::from_white_alpha(56)
-        } else {
-            Color32::from_white_alpha(26)
-        };
         clean_button::paint_glass_pill(
-            painter,
+            ui,
             draw_rect,
-            base,
-            rim,
-            if hovered && !down { 0.28 } else { 0.14 },
+            Color32::from_rgb(0x2A, 0x2A, 0x2E),
+            if hovered { 0.50 } else { 0.30 },
+            Color32::WHITE,
+            f32::from(hovered),
+            f32::from(down),
+            if focused { SYSTEM_BLUE } else { Color32::TRANSPARENT },
+            CARD_BG,
             1.0,
         );
         let color = if hovered {

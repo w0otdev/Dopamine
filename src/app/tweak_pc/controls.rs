@@ -59,19 +59,26 @@ fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool, hovered:
         t,
     );
     let thumb = Rect::from_center_size(pos2(thumb_x, center.y), vec2(thumb_w, thumb_h));
-    p.rect_filled(
-        thumb.translate(vec2(0.0, 1.0)),
-        thumb_r,
-        Color32::from_black_alpha(56),
-    );
-    p.rect_filled(thumb, thumb_r, WHITE.gamma_multiply(0.95 - 0.36 * press));
-    p.rect_stroke(
+    crate::glass_ui::paint_glass(
+        ui,
         thumb,
-        thumb_r,
-        Stroke::new(1.0_f32, Color32::from_white_alpha((36.0 + 92.0 * press) as u8)),
-        egui::StrokeKind::Inside,
+        crate::glass_ui::GlassSpec {
+            mode: crate::glass_ui::GlassMode::SwitchDroplet,
+            corner_radius: thumb_r,
+            bevel: 4.5,
+            dispersion: 1.15 + 0.45 * press,
+            press,
+            hover: f32::from(hovered),
+            tint: WHITE,
+            tint_opacity: 0.92,
+            rim: Color32::WHITE,
+            backdrop_a: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+            backdrop_b: active_color,
+            backdrop_split: t,
+            focus: Color32::TRANSPARENT,
+            alpha: 1.0,
+        },
     );
-    paint_top_specular(p, thumb, thumb_r, (64.0 + 56.0 * press) as u8);
 }
 
 fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option<usize>) {

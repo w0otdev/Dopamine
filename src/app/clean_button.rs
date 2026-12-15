@@ -1,50 +1,45 @@
 use super::bold_font;
-use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke};
+use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
+use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke};
 use std::f32::consts::PI;
 
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A); // Apple Dark systemOrange
 const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
 const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
-const TERTIARY_FILL: Color32 = Color32::from_rgba_premultiplied(28, 28, 31, 61);
+const CARD_BACKDROP: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
+const FOOTER_BACKDROP: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
 
-// 4-layer Apple Liquid Glass capsule pill: translucent base, rim stroke, and overhead specular arc.
 pub(super) fn paint_glass_pill(
-    painter: &Painter,
+    ui: &egui::Ui,
     rect: Rect,
-    base: Color32,
+    tint: Color32,
+    tint_opacity: f32,
     rim: Color32,
-    specular_alpha: f32,
+    hover: f32,
+    press: f32,
+    focus: Color32,
+    backdrop: Color32,
     alpha: f32,
 ) {
-    let radius = (rect.height() * 0.5).round().max(1.0);
-    let corner = CornerRadius::same(radius as u8);
-    painter.rect_filled(rect, corner, base.gamma_multiply(alpha));
-    if specular_alpha > 0.004 {
-        let spec_col = Color32::WHITE.gamma_multiply(specular_alpha * alpha);
-        if rect.width() > 2.0 * radius + 4.0 {
-            painter.line_segment(
-                [
-                    pos2(rect.left() + radius, rect.top() + 1.0),
-                    pos2(rect.right() - radius, rect.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, spec_col),
-            );
-        } else {
-            let c = rect.center();
-            let r = (radius - 1.0).max(1.0);
-            let pts = [
-                pos2(c.x - r * 0.65, c.y - r * 0.76),
-                pos2(c.x, c.y - r),
-                pos2(c.x + r * 0.65, c.y - r * 0.76),
-            ];
-            painter.add(Shape::line(pts.to_vec(), Stroke::new(1.0_f32, spec_col)));
-        }
-    }
-    painter.rect_stroke(
+    paint_glass(
+        ui,
         rect,
-        corner,
-        Stroke::new(1.0_f32, rim.gamma_multiply(alpha)),
-        egui::StrokeKind::Inside,
+        GlassSpec {
+            mode: GlassMode::CapsulePill,
+            corner_radius: rect.height() * 0.5,
+            bevel: 4.5,
+            dispersion: 1.0,
+            press,
+            hover,
+            tint,
+            tint_opacity,
+            rim,
+            backdrop_a: backdrop,
+            backdrop_b: Color32::TRANSPARENT,
+            backdrop_split: 0.0,
+            focus,
+            alpha,
+        },
     );
 }
 
@@ -75,21 +70,25 @@ pub(super) fn toggle(
     let active = super::motion::control(ui.ctx(), id.with("active"), selected != clicked);
     let painter = ui.painter();
     let alpha = if enabled { 1.0 } else { 0.45 };
-    let base = TERTIARY_FILL
-        .blend(Color32::from_white_alpha((18.0 * hover) as u8))
-        .blend(AMBER.gamma_multiply(0.18 * active + 0.08 * active * hover));
-    let rim = Color32::from_white_alpha((30.0 + 18.0 * hover) as u8)
-        .blend(AMBER.gamma_multiply(0.42 * active));
-    paint_glass_pill(painter, rect, base, rim, 0.18 + 0.06 * hover + 0.04 * active, alpha);
-    if resp.has_focus() {
-        let ring = if active > 0.5 { AMBER } else { SYSTEM_BLUE };
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same((rect.height() * 0.5).round() as u8),
-            Stroke::new(1.5_f32, ring.gamma_multiply(0.88)),
-            egui::StrokeKind::Inside,
-        );
-    }
+    let active_tint = Color32::from_rgb(0x2C, 0x2C, 0x2E).lerp_to_gamma(AMBER, active * 0.42);
+    let rim = Color32::WHITE.lerp_to_gamma(AMBER, active * 0.65);
+    let focus = if resp.has_focus() {
+        if active > 0.5 { AMBER } else { SYSTEM_BLUE }
+    } else {
+        Color32::TRANSPARENT
+    };
+    paint_glass_pill(
+        ui,
+        rect,
+        active_tint,
+        0.34 + 0.14 * hover + 0.22 * active,
+        rim,
+        hover,
+        if down { 1.0 } else { 0.0 },
+        focus,
+        CARD_BACKDROP,
+        alpha,
+    );
     let color = SECONDARY_LABEL
         .lerp_to_gamma(Color32::WHITE, hover)
         .lerp_to_gamma(AMBER, active)
@@ -166,14 +165,23 @@ impl Action {
         let scale = 1.0 - 0.04 * press - 0.06 * (1.0 - alpha);
         let center = bounds.center() + vec2(0.0, 1.0 * press);
         let rect = Rect::from_center_size(center, bounds.size() * scale);
-        let radius = (rect.height() * 0.5).round() as u8;
         let font = bold_font(12.2 * scale);
         if matches!(self, Self::Ready { deep: false, .. }) {
-            let fill = Color32::from_rgb(0x2C, 0x2C, 0x2E)
-                .blend(Color32::from_white_alpha((26.0 * hover) as u8))
-                .blend(Color32::from_black_alpha((32.0 * press) as u8));
-            let rim = Color32::from_white_alpha((44.0 + 28.0 * hover) as u8);
-            paint_glass_pill(painter, rect, fill, rim, 0.28 * (1.0 - press), alpha);
+            let tint = Color32::from_rgb(0x2C, 0x2C, 0x2E)
+                .lerp_to_gamma(Color32::from_rgb(0x3E, 0x40, 0x45), hover);
+            let focus = if focused { SYSTEM_BLUE } else { Color32::TRANSPARENT };
+            paint_glass_pill(
+                ui,
+                rect,
+                tint,
+                0.52 + 0.14 * hover,
+                Color32::WHITE,
+                hover,
+                press,
+                focus,
+                FOOTER_BACKDROP,
+                alpha,
+            );
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
@@ -187,8 +195,19 @@ impl Action {
             let fill = AMBER
                 .blend(Color32::from_white_alpha((48.0 * hover) as u8))
                 .blend(Color32::from_black_alpha((36.0 * press) as u8));
-            let rim = Color32::from_white_alpha((66.0 + 26.0 * hover) as u8);
-            paint_glass_pill(painter, rect, fill, rim, 0.36 * (1.0 - press), alpha);
+            let focus = if focused { Color32::WHITE } else { Color32::TRANSPARENT };
+            paint_glass_pill(
+                ui,
+                rect,
+                fill,
+                0.86,
+                Color32::from_rgb(0xFF, 0xE2, 0xA8),
+                hover,
+                press,
+                focus,
+                FOOTER_BACKDROP,
+                alpha,
+            );
             let inset = if cleaning { 31.0 } else { 23.0 };
             broom(
                 ui,
@@ -205,19 +224,6 @@ impl Action {
                 self.label(),
                 font,
                 ink,
-            );
-        }
-        if focused {
-            let ring = if matches!(self, Self::Ready { deep: false, .. }) {
-                SYSTEM_BLUE
-            } else {
-                Color32::WHITE
-            };
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(radius),
-                Stroke::new(1.5_f32, ring.gamma_multiply(0.90 * alpha)),
-                egui::StrokeKind::Inside,
             );
         }
     }

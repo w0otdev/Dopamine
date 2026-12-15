@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["wgc", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
 walkdir = "2"
 windows-sys = { version = "0.59", features = [

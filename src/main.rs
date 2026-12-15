@@ -2,6 +2,7 @@
 
 mod app;
 mod bar;
+mod glass_ui;
 mod icons;
 mod model;
 mod registry;
@@ -210,6 +211,28 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: wgpu::PresentMode::Fifo,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+            eframe::egui_wgpu::WgpuSetupCreateNew {
+                instance_descriptor: wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..Default::default()
+                },
+                power_preference: wgpu::PowerPreference::LowPower,
+                device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
+                    label: Some("dopamine_vulkan_device"),
+                    required_features: wgpu::Features::default(),
+                    required_limits: wgpu::Limits::downlevel_defaults()
+                        .using_resolution(adapter.limits()),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                }),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([CARD_W, CARD_H])
@@ -218,6 +241,8 @@ fn main() -> eframe::Result<()> {
             .with_resizable(false)
             .with_title("Dopamine")
             .with_icon(load_app_icon()),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         ..Default::default()
     };
 
@@ -225,6 +250,11 @@ fn main() -> eframe::Result<()> {
         "Dopamine",
         options,
         Box::new(|cc| {
+            if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                let mut renderer = rs.renderer.write();
+                glass_ui::init_resources(&rs.device, rs.target_format, &mut renderer.callback_resources);
+                bar::init_glass_resources(&rs.device, rs.target_format, &mut renderer.callback_resources);
+            }
             load_system_fonts(&cc.egui_ctx);
             let hwnd = cc
                 .window_handle()
