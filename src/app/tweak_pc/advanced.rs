@@ -1,9 +1,12 @@
 use super::{
-    back_button, bold_font, button, fit_text_with_ellipsis, last_toolbar_action, primary_button,
-    refresh_button, reg_font, sub_bold_font, AMBER, BLUE, GREEN, MUTED, PAD_X, WHITE,
+    apply_glass_widget_visuals, back_button, bold_font, button, fit_text_with_ellipsis,
+    grouped_platter_shape, last_toolbar_action, motion, muted_ink, paint_glass_capsule,
+    primary_button, refresh_button, reg_font, separator_color, sub_bold_font, tertiary_fill,
+    tertiary_label, AMBER, BLUE, GREEN, PAD_X, SYSTEM_GRAY4, WHITE,
 };
 use crate::tweaks::advanced::{plans, Plan, Profile, Row, Source, Values};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
+use std::borrow::Cow;
 use std::io;
 
 pub(super) struct Editor {
@@ -12,6 +15,8 @@ pub(super) struct Editor {
     source: Source,
     profile: Profile,
     tab: usize,
+    tab_slide: motion::Slide,
+    source_slide: motion::Slide,
     notice: Option<(String, Color32)>,
 }
 
@@ -26,6 +31,8 @@ impl Editor {
             source,
             profile,
             tab: 0,
+            tab_slide: motion::Slide::new(0),
+            source_slide: motion::Slide::new(0),
             notice: None,
         })
     }
@@ -65,7 +72,7 @@ impl Editor {
         );
         let refresh = Rect::from_min_size(back.left_top() - vec2(92., 0.), vec2(82., 28.));
         let reload = if dirty {
-            button(ui, refresh, "Discard", true, false).clicked()
+            button(ui, refresh, "power_discard", "Discard", true, false).clicked()
         } else {
             refresh_button(ui, refresh)
         };
@@ -76,40 +83,95 @@ impl Editor {
         let plan = Rect::from_min_size(refresh.left_top() - vec2(238.0, 0.0), vec2(226.0, 28.0));
         self.plan_picker(ui, plan, dirty);
 
-        let mut x = left;
         let y = top + 79.0;
-        for (index, group) in self.profile.groups.iter().enumerate() {
-            let width = [107.0, 136.0, 91.0][index];
-            let tab = Rect::from_min_size(pos2(x, y - 14.0), vec2(width, 28.0));
-            if button(ui, tab, group.label, true, self.tab == index).clicked() {
-                self.tab = index;
-                ui.ctx().request_repaint();
-            }
-            if group.changed() {
-                ui.painter()
-                    .circle_filled(pos2(tab.right() - 9.0, y), 2.5, BLUE);
-            }
-            x += width + 6.0;
-        }
-        for (source, label, width, end) in [
-            (Source::PluggedIn, "Plugged in", 98.0, right - 86.0),
-            (Source::Battery, "Battery", 80.0, right),
-        ] {
-            let bounds = Rect::from_min_size(pos2(end - width, y - 14.0), vec2(width, 28.0));
-            let active = source == self.source;
-            let response = button(ui, bounds, label, !dirty || active, active);
-            if dirty && !active {
-                response.on_hover_text("Apply or discard changes before switching power source.");
-            } else if !active && response.clicked() {
-                self.select(self.selected, source);
-                ui.ctx().request_repaint();
-            }
+        let tab_segments = [
+            Segment {
+                label: self.profile.groups[0].label,
+                width: 102.0,
+                enabled: true,
+                dot: self.profile.groups[0].changed(),
+                tooltip: None,
+            },
+            Segment {
+                label: self.profile.groups[1].label,
+                width: 132.0,
+                enabled: true,
+                dot: self.profile.groups[1].changed(),
+                tooltip: None,
+            },
+            Segment {
+                label: self.profile.groups[2].label,
+                width: 88.0,
+                enabled: true,
+                dot: self.profile.groups[2].changed(),
+                tooltip: None,
+            },
+        ];
+        if let Some(next_tab) = segmented_control(
+            ui,
+            "power_tabs",
+            pos2(left, y - 15.0),
+            30.0,
+            &mut self.tab_slide,
+            self.tab,
+            &tab_segments,
+        ) {
+            self.tab = next_tab;
+            ui.ctx().request_repaint();
         }
 
-        for (index, row) in self.profile.groups[self.tab].rows.iter_mut().enumerate() {
-            let y = top + 107.0 + index as f32 * 69.0;
-            let bounds = Rect::from_min_size(pos2(left, y), vec2(right - left, 65.0));
-            if edit_row(ui, bounds, row) {
+        let source_index = usize::from(self.source == Source::Battery);
+        let source_w = 92.0 + 78.0 + 6.0;
+        let source_segments = [
+            Segment {
+                label: "Plugged in",
+                width: 92.0,
+                enabled: !dirty || self.source == Source::PluggedIn,
+                dot: false,
+                tooltip: (dirty && self.source != Source::PluggedIn)
+                    .then_some("Apply or discard changes before switching power source."),
+            },
+            Segment {
+                label: "Battery",
+                width: 78.0,
+                enabled: !dirty || self.source == Source::Battery,
+                dot: false,
+                tooltip: (dirty && self.source != Source::Battery)
+                    .then_some("Apply or discard changes before switching power source."),
+            },
+        ];
+        if let Some(next_source) = segmented_control(
+            ui,
+            "power_sources",
+            pos2(right - source_w, y - 15.0),
+            30.0,
+            &mut self.source_slide,
+            source_index,
+            &source_segments,
+        ) {
+            let source = if next_source == 0 {
+                Source::PluggedIn
+            } else {
+                Source::Battery
+            };
+            self.select(self.selected, source);
+            ui.ctx().request_repaint();
+        }
+
+        let rows = &mut self.profile.groups[self.tab].rows;
+        let list_top = top + 106.0;
+        let row_h = 68.0;
+        let platter = Rect::from_min_size(
+            pos2(left, list_top),
+            vec2(right - left, rows.len() as f32 * row_h),
+        );
+        ui.painter().add(grouped_platter_shape(platter));
+        for (index, row) in rows.iter_mut().enumerate() {
+            let bounds = Rect::from_min_size(
+                pos2(left, list_top + index as f32 * row_h),
+                vec2(right - left, row_h),
+            );
+            if edit_row(ui, bounds, row, index == 0) {
                 self.notice = None;
                 ui.ctx().request_repaint();
             }
@@ -119,25 +181,25 @@ impl Editor {
     }
 
     fn plan_picker(&mut self, ui: &mut Ui, rect: Rect, dirty: bool) {
-        let mut picker = control_ui(ui, "plan", rect);
+        let mut picker = control_ui(ui, "plan", rect, 14);
         if dirty {
             picker.disable();
         }
         let mut selected = self.selected;
-        let label = |plan: &Plan| {
+        fn plan_label(plan: &Plan) -> Cow<'_, str> {
             if plan.active {
-                format!("{}  ·  Active", plan.name)
+                Cow::Owned(format!("{}  ·  Active", plan.name))
             } else {
-                plan.name.clone()
+                Cow::Borrowed(plan.name.as_str())
             }
-        };
+        }
         let response = egui::ComboBox::from_id_salt("plans")
-            .selected_text(label(&self.plans[selected]))
+            .selected_text(plan_label(&self.plans[selected]).as_ref())
             .width(rect.width())
             .truncate()
             .show_ui(&mut picker, |ui| {
                 for (index, plan) in self.plans.iter().enumerate() {
-                    ui.selectable_value(&mut selected, index, label(plan))
+                    ui.selectable_value(&mut selected, index, plan_label(plan).as_ref())
                         .on_hover_text(format!("{:032x}", plan.id));
                 }
             })
@@ -167,9 +229,9 @@ impl Editor {
         } else {
             "Apply".to_owned()
         };
-        let apply = primary_button(ui, rect, label, count > 0 && error.is_none());
+        let apply = primary_button(ui, rect, "power_apply", label, count > 0 && error.is_none());
         let restore = Rect::from_center_size(pos2(apply.rect.left() - 59.0, y), vec2(96.0, 32.0));
-        if button(ui, restore, "Restore all", can_restore, false)
+        if button(ui, restore, "power_restore_all", "Restore all", can_restore, false)
             .on_hover_text(
                 "Stage original values across all three tabs for this plan and power source.",
             )
@@ -200,31 +262,34 @@ impl Editor {
             Source::Battery => "Battery",
         };
         let context = format!("{}  ·  {source}", self.plans[self.selected].name);
-        let (message, color) = if let Some((text, color)) = &self.notice {
-            (text.clone(), *color)
+        let (message, color): (Cow<'_, str>, Color32) = if let Some((text, color)) = &self.notice {
+            (Cow::Borrowed(text.as_str()), *color)
         } else if let Some(error) = error {
-            (error.to_string(), AMBER)
+            (Cow::Owned(error.to_string()), AMBER)
         } else if count > 0 {
             (
-                "Apply saves pending changes across all three tabs.".into(),
+                Cow::Borrowed("Apply saves pending changes across all three tabs."),
                 BLUE,
             )
         } else if !self.plans[self.selected].active {
             (
-                "This plan takes effect when you activate it in Windows.".into(),
-                MUTED,
+                Cow::Borrowed("This plan takes effect when you activate it in Windows."),
+                muted_ink(),
             )
         } else {
             (
-                "Higher performance can increase heat and power use.".into(),
-                MUTED,
+                Cow::Borrowed("Higher performance can increase heat and power use."),
+                muted_ink(),
             )
         };
         let width = restore.left() - left - 12.0;
-        for (line, text, color, font) in [
+        for (index, (line, text, color, font)) in [
             (y - 9.0, context.as_str(), WHITE, sub_bold_font(12.5)),
-            (y + 9.0, message.as_str(), color, reg_font(12.0)),
-        ] {
+            (y + 9.0, message.as_ref(), color, reg_font(12.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let clipped = fit_text_with_ellipsis(ui, text, font.clone(), width);
             let bounds =
                 ui.painter()
@@ -232,7 +297,7 @@ impl Editor {
             if clipped != text {
                 ui.interact(
                     bounds,
-                    ui.id().with(("power_notice", line.to_bits())),
+                    ui.id().with(("power_notice", index)),
                     Sense::hover(),
                 )
                 .on_hover_text(text);
@@ -241,7 +306,136 @@ impl Editor {
     }
 }
 
-fn control_ui(ui: &mut Ui, label: &str, rect: Rect) -> Ui {
+struct Segment<'a> {
+    label: &'a str,
+    width: f32,
+    enabled: bool,
+    dot: bool,
+    tooltip: Option<&'a str>,
+}
+
+fn segmented_control(
+    ui: &Ui,
+    id_salt: &str,
+    left_top: Pos2,
+    height: f32,
+    slide: &mut motion::Slide,
+    selected: usize,
+    segments: &[Segment<'_>],
+) -> Option<usize> {
+    let pad = 3.0;
+    let total_w: f32 = segments.iter().map(|s| s.width).sum();
+    let track = Rect::from_min_size(left_top, vec2(total_w + pad * 2.0, height));
+    let track_r = height * 0.5;
+    let p = ui.painter();
+    p.rect_filled(track, track_r, tertiary_fill());
+    p.rect_stroke(
+        track,
+        track_r,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner_top = track.top() + pad;
+    let inner_h = height - pad * 2.0;
+    let inner_r = inner_h * 0.5;
+    let mut seg_rects = [Rect::NOTHING; 3];
+    let mut x = track.left() + pad;
+    let mut clicked = None;
+    let mut hovered_idx = None;
+    for (index, seg) in segments.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(pos2(x, inner_top), vec2(seg.width, inner_h));
+        seg_rects[index] = seg_rect;
+        x += seg.width;
+        let sense = if seg.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(seg_rect, ui.id().with((id_salt, index)), sense);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                seg.enabled,
+                index == selected,
+                seg.label,
+            )
+        });
+        if seg.enabled && index != selected {
+            if response.hovered() || response.has_focus() {
+                hovered_idx = Some(index);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                clicked = Some(index);
+            }
+        }
+        if let Some(tip) = seg.tooltip {
+            response.on_hover_text(tip);
+        }
+    }
+
+    let time = ui.input(|i| i.time);
+    let target = clicked.unwrap_or(selected);
+    let pos = slide.position(ui.ctx(), time, target);
+    if let Some(idx) = hovered_idx {
+        p.rect_filled(seg_rects[idx], inner_r, Color32::from_white_alpha(14));
+    }
+
+    let count = segments.len();
+    let floor = (pos.floor() as usize).min(count - 1);
+    let ceil = (pos.ceil() as usize).min(count - 1);
+    let frac = (pos - floor as f32).clamp(0.0, 1.0);
+    let thumb = Rect::from_min_max(
+        pos2(
+            egui::lerp(seg_rects[floor].left()..=seg_rects[ceil].left(), frac),
+            inner_top,
+        ),
+        pos2(
+            egui::lerp(seg_rects[floor].right()..=seg_rects[ceil].right(), frac),
+            inner_top + inner_h,
+        ),
+    );
+    p.rect_filled(
+        thumb.translate(vec2(0.0, 1.0)),
+        inner_r,
+        Color32::from_black_alpha(64),
+    );
+    paint_glass_capsule(
+        p,
+        thumb,
+        SYSTEM_GRAY4,
+        Color32::from_white_alpha(56),
+        76,
+    );
+
+    for (index, seg) in segments.iter().enumerate() {
+        let proximity = (1.0 - (pos - index as f32).abs()).clamp(0.0, 1.0);
+        let ink = if !seg.enabled {
+            tertiary_label()
+        } else {
+            muted_ink().lerp_to_gamma(WHITE, proximity)
+        };
+        let text_offset = if seg.dot { -4.0 } else { 0.0 };
+        p.text(
+            seg_rects[index].center() + vec2(text_offset, 0.0),
+            Align2::CENTER_CENTER,
+            seg.label,
+            sub_bold_font(12.2),
+            ink,
+        );
+        if seg.dot {
+            p.circle_filled(
+                pos2(seg_rects[index].right() - 8.5, seg_rects[index].center().y),
+                2.5,
+                BLUE,
+            );
+        }
+    }
+    clicked
+}
+
+fn control_ui(ui: &mut Ui, label: &str, rect: Rect, corner_radius: u8) -> Ui {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("power_control", label))
@@ -250,22 +444,25 @@ fn control_ui(ui: &mut Ui, label: &str, rect: Rect) -> Ui {
     );
     child.spacing_mut().interact_size.y = rect.height();
     child.spacing_mut().slider_width = rect.width() - 58.0;
-    child.visuals_mut().selection.bg_fill = Color32::from_rgb(49, 105, 161);
+    apply_glass_widget_visuals(child.visuals_mut(), corner_radius);
     child
 }
 
-fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
+fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, is_first: bool) -> bool {
     let setting = row.setting;
     let y = rect.center().y;
-    let x = rect.left();
-    let control = Rect::from_min_size(pos2(rect.right() - 292.0, y - 14.0), vec2(204.0, 28.0));
+    let x = rect.left() + 16.0;
+    let right = rect.right() - 16.0;
+    let control = Rect::from_min_size(pos2(right - 278.0, y - 14.0), vec2(196.0, 28.0));
     let width = control.left() - x - 10.0;
     let painter = ui.painter();
-    painter.hline(
-        rect.left()..=rect.right(),
-        rect.bottom(),
-        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(12)),
-    );
+    if !is_first {
+        painter.hline(
+            x..=right,
+            rect.top(),
+            Stroke::new(1.0_f32, separator_color()),
+        );
+    }
     painter.text(
         pos2(x, y - 17.0),
         Align2::LEFT_CENTER,
@@ -279,7 +476,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
         Align2::LEFT_CENTER,
         &detail,
         reg_font(11.8),
-        MUTED,
+        muted_ink(),
     );
     if detail != setting.detail {
         ui.interact(
@@ -309,7 +506,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
         }
     };
     let mut status = format!("Current  {}", setting.display(values.current));
-    let mut color = MUTED;
+    let mut color = muted_ink();
     if values.original != values.current {
         status.push_str(&format!(
             "    Original  {}",
@@ -320,8 +517,8 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
     if values.changed() {
         color = BLUE;
         painter.rect_filled(
-            Rect::from_min_size(pos2(rect.left() - 8., y - 19.0), vec2(3.0, 38.0)),
-            2,
+            Rect::from_center_size(pos2(rect.left() + 6.0, y), vec2(2.5, 34.0)),
+            1.25,
             BLUE,
         );
     }
@@ -343,7 +540,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
     }
 
     let previous = values.draft;
-    let mut child = control_ui(ui, setting.label, control);
+    let mut child = control_ui(ui, setting.label, control, 12);
     if setting.choices.is_empty() {
         child.add(
             egui::Slider::new(&mut values.draft, 0..=100)
@@ -363,13 +560,13 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
             .response
             .on_hover_text(setting.display(values.draft));
     }
-    let reset = Rect::from_center_size(pos2(rect.right() - 44.0, y), vec2(66.0, 26.0));
+    let reset = Rect::from_center_size(pos2(right - 34.0, y), vec2(68.0, 26.0));
     if values.changed() {
-        if button(ui, reset, "Revert", true, false).clicked() {
+        if button(ui, reset, ("power_row_reset", setting.label), "Revert", true, false).clicked() {
             values.draft = values.current;
         }
     } else if values.current != values.original
-        && button(ui, reset, "Restore", true, false).clicked()
+        && button(ui, reset, ("power_row_reset", setting.label), "Restore", true, false).clicked()
     {
         values.draft = values.original;
     }

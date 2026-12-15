@@ -1,12 +1,11 @@
 use super::{
-    bold_font, fit_text_with_ellipsis, motion, reg_font, sub_bold_font, AMBER, BLUE, GREEN, MUTED,
-    WHITE,
+    apply_glass_widget_visuals, bold_font, fit_text_with_ellipsis, motion, muted_ink,
+    paint_capsule_badge, paint_top_specular, reg_font, separator_color, sub_bold_font,
+    system_fill, tertiary_fill, tertiary_label, AMBER, BLUE, GREEN, RED, SYSTEM_GRAY2, WHITE,
 };
 use crate::icons::{draw_check_icon, draw_close_icon};
 use crate::tweaks::{Pick, Risk, Row};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
-
-const RED: Color32 = Color32::from_rgb(255, 140, 143);
 
 pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, label: &str, fraction: f32) {
     let p = ui.painter();
@@ -27,28 +26,52 @@ pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, label: &str, fraction: f
         WHITE,
     );
     if fraction > 0.0 {
-        let track = Rect::from_center_size(center + vec2(0., 46.), vec2(205., 4.));
-        p.rect_filled(track, 2, Color32::from_white_alpha(22));
+        let track = Rect::from_center_size(center + vec2(0., 46.), vec2(205., 5.));
+        p.rect_filled(track, 2.5, tertiary_fill());
         p.rect_filled(
-            Rect::from_min_size(track.min, vec2(track.width() * fraction, 4.)),
-            2,
+            Rect::from_min_size(track.min, vec2(track.width() * fraction, 5.)),
+            2.5,
             BLUE,
         );
     }
     ui.ctx().request_repaint();
 }
 
-fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool) {
+fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool, hovered: bool, pressed: bool) {
     let t = motion::control(ui.ctx(), id.with("switch"), on);
+    let press = motion::control(ui.ctx(), id.with("switch_press"), pressed);
     let p = ui.painter();
-    let track = Rect::from_center_size(center, vec2(34., 19.));
-    let color = if changed { BLUE } else { GREEN };
-    p.rect_filled(
+    let track = Rect::from_center_size(center, vec2(52., 24.));
+    let active_color = if changed { BLUE } else { GREEN };
+    p.rect_filled(track, 12.0, system_fill().blend(active_color.gamma_multiply(t)));
+    p.rect_stroke(
         track,
-        10,
-        Color32::from_gray(77).blend(color.gamma_multiply(t)),
+        12.0,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(if hovered { 40 } else { 24 })),
+        egui::StrokeKind::Inside,
     );
-    p.circle_filled(center + vec2(-7.5 + t * 15., 0.), 6.6, WHITE);
+
+    let thumb_w = 30.0 + 3.5 * press;
+    let thumb_h = 20.0 + 1.5 * press;
+    let thumb_r = thumb_h * 0.5;
+    let thumb_x = egui::lerp(
+        track.left() + 2.0 + thumb_w * 0.5..=track.right() - 2.0 - thumb_w * 0.5,
+        t,
+    );
+    let thumb = Rect::from_center_size(pos2(thumb_x, center.y), vec2(thumb_w, thumb_h));
+    p.rect_filled(
+        thumb.translate(vec2(0.0, 1.0)),
+        thumb_r,
+        Color32::from_black_alpha(56),
+    );
+    p.rect_filled(thumb, thumb_r, WHITE.gamma_multiply(0.95 - 0.36 * press));
+    p.rect_stroke(
+        thumb,
+        thumb_r,
+        Stroke::new(1.0_f32, Color32::from_white_alpha((36.0 + 92.0 * press) as u8)),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_specular(p, thumb, thumb_r, (64.0 + 56.0 * press) as u8);
 }
 
 fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option<usize>) {
@@ -59,6 +82,8 @@ fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     child.spacing_mut().interact_size.y = rect.height();
+    apply_glass_widget_visuals(child.visuals_mut(), 12);
+
     let label = selected.map_or("Mixed", |i| row.options[i]);
     egui::ComboBox::from_id_salt("option")
         .width(rect.width())
@@ -78,29 +103,37 @@ fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option
 }
 
 fn checkbox(ui: &Ui, center: Pos2, amount: f32, hover: f32) {
-    let rect = Rect::from_center_size(center, vec2(17., 17.));
+    let rect = Rect::from_center_size(center, vec2(18., 18.));
     let p = ui.painter();
-    let border = MUTED
-        .gamma_multiply(0.6 + 0.4 * hover)
+    let border = SYSTEM_GRAY2
+        .lerp_to_gamma(WHITE.gamma_multiply(0.75), hover * 0.5)
         .lerp_to_gamma(BLUE, amount);
-    p.rect_filled(rect, 5, BLUE.gamma_multiply(amount));
+    p.rect_filled(rect, 5.5, BLUE.gamma_multiply(amount));
     p.rect_stroke(
         rect,
-        5,
-        Stroke::new(1.3_f32, border),
+        5.5,
+        Stroke::new(1.5_f32, border),
         egui::StrokeKind::Inside,
     );
     if amount > 0.0 {
+        paint_top_specular(p, rect, 5.5, (52.0 * amount) as u8);
         draw_check_icon(
             p,
             center,
-            10. * amount,
-            super::super::SELECTED_INK.gamma_multiply(amount),
+            10.5 * amount,
+            WHITE.gamma_multiply(amount),
         );
     }
 }
 
-pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, backups: bool) -> bool {
+pub(super) fn setting(
+    ui: &mut Ui,
+    rect: Rect,
+    index: usize,
+    row: &mut Row,
+    backups: bool,
+    is_first: bool,
+) -> bool {
     let before = row.selected;
     let active = row.active();
     let blocked = row.blocked.is_some();
@@ -129,6 +162,7 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
         )
     });
     let hot = response.hovered() || response.has_focus();
+    let down = response.is_pointer_button_down_on();
     let hover = motion::control(ui.ctx(), id.with("hover"), hot && available);
     if clickable && hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -172,20 +206,22 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
     };
     let p = ui.painter();
     let y = rect.center().y;
-    let left = rect.left() + 8.;
-    let right = rect.right() - 8.;
-    p.hline(
-        left..=right,
-        rect.bottom(),
-        Stroke::new(1.0_f32, Color32::from_white_alpha(12)),
-    );
+    let left = rect.left() + 16.;
+    let right = rect.right() - 16.;
+    if !is_first {
+        p.hline(
+            left..=right,
+            rect.top(),
+            Stroke::new(1.0_f32, separator_color()),
+        );
+    }
     let fill =
-        Color32::from_white_alpha((10. * hover) as u8).blend(accent.gamma_multiply(0.08 * t));
-    p.rect_filled(rect.shrink2(vec2(0., 1.)), 7, fill);
+        Color32::from_white_alpha((12. * hover) as u8).blend(accent.gamma_multiply(0.11 * t));
+    p.rect_filled(rect.shrink2(vec2(4., 2.)), 8.0, fill);
     if t > 0.0 {
         p.rect_filled(
-            Rect::from_center_size(pos2(rect.left() + 1., y), vec2(2., 25. * t)),
-            1,
+            Rect::from_center_size(pos2(rect.left() + 6., y), vec2(2.5, 24. * t)),
+            1.25,
             accent.gamma_multiply(t),
         );
     }
@@ -193,9 +229,9 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
     let control_width = if dropdown {
         134.
     } else if blocked || undo || active.is_some() && !custom {
-        92.
+        96.
     } else {
-        54.
+        72.
     };
     let width = right - left - control_width;
     let risk = if !blocked && row.risk == Risk::High {
@@ -207,22 +243,26 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
     };
     let mut title_width = width;
     if let Some((label, ink)) = risk {
-        let note = p.text(
+        let badge = paint_capsule_badge(
+            p,
             pos2(left + width, y - 9.),
-            Align2::RIGHT_CENTER,
             label,
-            sub_bold_font(11.5),
+            sub_bold_font(10.8),
             ink,
+            ink.gamma_multiply(0.16),
+            ink.gamma_multiply(0.35),
         );
-        title_width -= note.width() + 10.;
+        title_width -= badge.width() + 8.;
     }
+    let muted = muted_ink();
+    let tertiary = tertiary_label();
     let title = fit_text_with_ellipsis(ui, &row.title, bold_font(13.1), title_width);
     p.text(
         pos2(left, y - 9.),
         Align2::LEFT_CENTER,
         title,
         bold_font(13.1),
-        if blocked { MUTED } else { WHITE },
+        if blocked { tertiary } else { WHITE },
     );
     let detail = row.blocked.as_deref().unwrap_or(row.detail);
     let line = fit_text_with_ellipsis(
@@ -236,7 +276,7 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
         Align2::LEFT_CENTER,
         line,
         reg_font(12.),
-        MUTED,
+        if blocked { tertiary } else { muted },
     );
 
     let display = match picked {
@@ -255,19 +295,21 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
         switch(
             ui,
             id,
-            pos2(right - 18., y),
+            pos2(right - 26., y),
             display == Some(1),
             picked.is_some(),
+            hot,
+            down,
         );
     } else if !undo && !blocked && !custom && active.is_none() {
-        checkbox(ui, pos2(right - 17., y), t, hover);
+        checkbox(ui, pos2(right - 9., y), t, hover);
     } else {
         let (label, ink) = match picked {
             Some(Pick::Undo) => ("Restore", AMBER),
             Some(Pick::Set(i)) => (row.options[i], BLUE),
-            None if blocked => ("Unavailable", MUTED),
+            None if blocked => ("Unavailable", tertiary),
             None if undo => ("Restore", AMBER),
-            None if custom => ("Mixed", MUTED),
+            None if custom => ("Mixed", muted),
             None => ("Active", GREEN),
         };
         let remove = picked.is_some();
@@ -276,15 +318,15 @@ pub(super) fn setting(ui: &mut Ui, rect: Rect, index: usize, row: &mut Row, back
             pos2(right - offset, y),
             Align2::RIGHT_CENTER,
             label,
-            sub_bold_font(12.3),
+            sub_bold_font(12.2),
             ink,
         );
         if remove {
             draw_close_icon(
                 p,
-                pos2(right - 5., y),
+                pos2(right - 6., y),
                 9.,
-                MUTED.lerp_to_gamma(WHITE, hover),
+                muted.lerp_to_gamma(WHITE, hover),
             );
         }
     }

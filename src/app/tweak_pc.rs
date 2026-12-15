@@ -5,19 +5,50 @@ mod overview;
 use overview::SECTIONS;
 
 use super::{
-    bold_font, clean_button, fit_text_with_ellipsis, last_toolbar_action, motion, refresh_action,
-    reg_font, sub_bold_font, PAD_X,
+    bold_font, clean_button, fit_text_with_ellipsis, last_toolbar_action, motion, reg_font,
+    sub_bold_font, PAD_X,
 };
-use crate::icons::draw_close_icon;
+use crate::icons::{draw_close_icon, draw_rescan_icon};
 use crate::tweaks::{self, Batch, Group, Pick, Row};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Stroke};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke};
+use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const WHITE: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
-const MUTED: Color32 = Color32::from_rgb(0x9A, 0x9D, 0xA2);
-const BLUE: Color32 = Color32::from_rgb(117, 184, 255);
-const GREEN: Color32 = Color32::from_rgb(103, 222, 158);
-const AMBER: Color32 = Color32::from_rgb(255, 193, 96);
+const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+const AMBER: Color32 = Color32::from_rgb(255, 159, 10);
+const RED: Color32 = Color32::from_rgb(255, 69, 58);
+const SURFACE_GROUPED: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
+const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2E);
+const SYSTEM_GRAY2: Color32 = Color32::from_rgb(0x63, 0x63, 0x66);
+const SYSTEM_GRAY3: Color32 = Color32::from_rgb(0x48, 0x48, 0x4A);
+const SYSTEM_GRAY4: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3C);
+
+#[inline]
+fn muted_ink() -> Color32 {
+    Color32::from_rgba_unmultiplied(0xEB, 0xEB, 0xF5, 153)
+}
+
+#[inline]
+fn tertiary_label() -> Color32 {
+    Color32::from_rgba_unmultiplied(0xEB, 0xEB, 0xF5, 77)
+}
+
+#[inline]
+fn separator_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x54, 0x54, 0x58, 153)
+}
+
+#[inline]
+fn system_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(120, 120, 128, 92)
+}
+
+#[inline]
+fn tertiary_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(118, 118, 128, 61)
+}
 
 enum Update {
     Progress(usize, usize),
@@ -31,6 +62,17 @@ enum View {
     Backups,
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 impl View {
     fn includes(self, row: &Row, query: &str) -> bool {
         if self == Self::Backups {
@@ -41,12 +83,12 @@ impl View {
             return false;
         }
         if !query.is_empty() {
-            return row.title.to_lowercase().contains(query)
-                || row.detail.to_lowercase().contains(query)
-                || row.group.label().to_lowercase().contains(query)
+            return contains_ignore_ascii_case(&row.title, query)
+                || contains_ignore_ascii_case(row.detail, query)
+                || contains_ignore_ascii_case(row.group.label(), query)
                 || SECTIONS.iter().any(|section| {
                     section.groups.contains(&row.group)
-                        && section.label.to_lowercase().contains(query)
+                        && contains_ignore_ascii_case(section.label, query)
                 });
         }
         match self {
@@ -235,41 +277,46 @@ impl Page {
             }
         }
         if self.receiver.is_some() {
+            let mut progress_buf = String::new();
             let (label, fraction) = match self.progress {
-                Some((done, total)) if done < total => (
-                    format!("Saving settings  ·  {done} of {total}"),
-                    done as f32 / total as f32,
-                ),
-                Some(_) => ("Verifying settings…".into(), 1.0),
-                None => ("Reading Windows settings…".into(), 0.0),
+                Some((done, total)) if done < total => {
+                    use std::fmt::Write;
+                    let _ = write!(progress_buf, "Saving settings  ·  {done} of {total}");
+                    (progress_buf.as_str(), done as f32 / total as f32)
+                }
+                Some(_) => ("Verifying settings…", 1.0),
+                None => ("Reading Windows settings…", 0.0),
             };
-            controls::loading(ui, card.center(), time, &label, fraction);
+            controls::loading(ui, card.center(), time, label, fraction);
             return false;
         }
 
         let t = self.reveal.progress(ui.ctx(), time);
         let offset = vec2(12.0 * (1.0 - t), 0.0);
-        let query = self.search.trim().to_lowercase();
         let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("settings").max_rect(card));
         pane.multiply_opacity(t);
         if t < 0.5 {
             pane.disable();
         }
         let content = Rect::from_min_max(
-            card.min + vec2(PAD_X - 8.0, 63.0),
-            footer.right_top() - vec2(PAD_X - 8.0, 8.0),
+            card.min + vec2(PAD_X, 64.0),
+            footer.right_top() - vec2(PAD_X - 10.0, 10.0),
         );
-        if self.view == View::Home && query.is_empty() {
-            if let Some(i) = overview::show(&pane, content.translate(offset), &self.rows) {
+        if self.view == View::Home && self.search.trim().is_empty() {
+            let overview_bounds = Rect::from_min_max(
+                card.min + vec2(PAD_X - 4.0, 64.0),
+                footer.right_top() - vec2(PAD_X - 4.0, 10.0),
+            );
+            if let Some(i) = overview::show(&pane, overview_bounds.translate(offset), &self.rows) {
                 self.view = View::Section(i);
                 self.search.clear();
                 self.reveal.start(time);
                 ui.ctx().request_repaint();
             }
         } else {
-            self.list(&mut pane, content, &query, t);
+            self.list(&mut pane, content, t);
         }
-        self.footer(ui, footer, &query, time);
+        self.footer(ui, footer, time);
         false
     }
 
@@ -287,7 +334,7 @@ impl Page {
                 ui.ctx().request_repaint();
             }
             if power && self.search.trim().is_empty() {
-                if button(ui, refresh, "Edit plan", true, false).clicked() {
+                if button(ui, refresh, "edit_plan", "Edit plan", true, false).clicked() {
                     match advanced::Editor::new() {
                         Ok(editor) => {
                             self.advanced = Some(editor);
@@ -328,54 +375,99 @@ impl Page {
     }
 
     fn search_box(&mut self, ui: &mut egui::Ui, search: Rect) {
-        ui.painter()
-            .rect_filled(search, 8, Color32::from_white_alpha(12));
-        let center = search.left_center() + vec2(15., -1.);
-        ui.painter()
-            .circle_stroke(center, 4.5, Stroke::new(1.5_f32, MUTED));
-        ui.painter().line_segment(
-            [center + vec2(3.5, 3.5), center + vec2(7., 7.)],
-            Stroke::new(1.5_f32, MUTED),
+        let radius = search.height() * 0.5;
+        let has_query = !self.search.is_empty();
+        let field = Rect::from_min_max(
+            search.min + vec2(29., 3.),
+            search.max - vec2(if has_query { 26. } else { 12. }, 3.),
         );
-        let field = Rect::from_min_max(search.min + vec2(29., 3.), search.max - vec2(26., 3.));
         let mut input = ui.new_child(egui::UiBuilder::new().id_salt("search_box").max_rect(field));
         let hint = if self.view == View::Backups {
             "Search backups"
         } else {
             "Search all settings"
         };
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
         let response = input.put(
             field,
             egui::TextEdit::singleline(&mut self.search)
                 .frame(false)
                 .font(reg_font(12.5))
-                .hint_text(hint),
+                .hint_text(
+                    egui::RichText::new(hint)
+                        .font(reg_font(12.5))
+                        .color(tertiary_label()),
+                ),
         );
-        if response.has_focus() {
-            ui.painter().rect_stroke(
+        let focused = response.has_focus();
+        let fill = if focused {
+            tertiary_fill().blend(Color32::from_white_alpha(15))
+        } else {
+            tertiary_fill()
+        };
+        let rim = if focused {
+            BLUE.gamma_multiply(0.65)
+        } else {
+            Color32::from_white_alpha(30)
+        };
+        let mut shapes = vec![
+            egui::Shape::rect_filled(search, radius, fill),
+            egui::Shape::rect_stroke(
                 search,
-                8,
-                Stroke::new(1.0_f32, BLUE.gamma_multiply(0.55)),
+                radius,
+                Stroke::new(if focused { 1.5_f32 } else { 1.0_f32 }, rim),
                 egui::StrokeKind::Inside,
-            );
+            ),
+        ];
+        if focused {
+            shapes.push(egui::Shape::rect_stroke(
+                search,
+                radius,
+                Stroke::new(2.0_f32, BLUE.gamma_multiply(0.14)),
+                egui::StrokeKind::Outside,
+            ));
+        } else if search.width() > radius * 2.0 + 2.0 {
+            shapes.push(egui::Shape::line_segment(
+                [
+                    pos2(search.left() + radius, search.top() + 1.0),
+                    pos2(search.right() - radius, search.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
+            ));
         }
-        if !self.search.is_empty() {
+        ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+
+        let icon_color = if focused { WHITE } else { muted_ink() };
+        let center = search.left_center() + vec2(15., -0.5);
+        ui.painter()
+            .circle_stroke(center, 4.3, Stroke::new(1.5_f32, icon_color));
+        ui.painter().line_segment(
+            [center + vec2(3.3, 3.3), center + vec2(6.5, 6.5)],
+            Stroke::new(1.5_f32, icon_color),
+        );
+        if has_query {
             let clear =
-                Rect::from_center_size(search.right_center() - vec2(14., 0.), vec2(23., 23.));
+                Rect::from_center_size(search.right_center() - vec2(14., 0.), vec2(22., 22.));
             let reset = ui
                 .interact(clear, ui.id().with("clear_search"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             reset.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search")
             });
+            let hot = reset.hovered() || reset.has_focus();
+            ui.painter().circle_filled(
+                clear.center(),
+                8.0,
+                if hot { SYSTEM_GRAY2 } else { SYSTEM_GRAY3 },
+            );
             draw_close_icon(
                 ui.painter(),
                 clear.center(),
-                9.,
-                if reset.hovered() || reset.has_focus() {
+                8.5,
+                if hot {
                     WHITE
                 } else {
-                    MUTED
+                    Color32::from_white_alpha(220)
                 },
             );
             if reset.clicked() {
@@ -385,20 +477,29 @@ impl Page {
         }
     }
 
-    fn list(&mut self, ui: &mut egui::Ui, list: Rect, query: &str, t: f32) {
+    fn list(&mut self, ui: &mut egui::Ui, list: Rect, t: f32) {
+        let query = self.search.trim();
         let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("list").max_rect(list));
         pane.set_clip_rect(ui.clip_rect().intersect(list));
         let mut count = 0;
         let scroll = egui::ScrollArea::vertical()
-            .id_salt((self.view, query))
+            .id_salt(self.view)
             .auto_shrink([false, false]);
         scroll.show(&mut pane, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            let row_w = ui.available_width() - 10.0;
+            let bg_idx = ui.painter().add(egui::Shape::Noop);
+            let mut group_rect: Option<Rect> = None;
             for (index, row) in self.rows.iter_mut().enumerate() {
                 if !self.view.includes(row, query) {
                     continue;
                 }
-                let (_, rect) = ui.allocate_space(vec2(ui.available_width() - 9., 51.));
+                let (_, rect) = ui.allocate_space(vec2(row_w, 52.0));
+                group_rect = Some(match group_rect {
+                    Some(bounds) => bounds.union(rect),
+                    None => rect,
+                });
+                let is_first = count == 0;
                 count += 1;
                 if ui.is_rect_visible(rect) {
                     let slide = (1.0 - t) * (8.0 + count.min(6) as f32 * 2.0);
@@ -408,11 +509,17 @@ impl Page {
                         index,
                         row,
                         self.view == View::Backups,
+                        is_first,
                     ) {
                         self.notice = None;
                         ui.ctx().request_repaint();
                     }
                 }
+            }
+            if let Some(bounds) = group_rect {
+                let slide = (1.0 - t) * 8.0;
+                let platter = bounds.translate(vec2(slide, 0.0));
+                ui.painter().set(bg_idx, grouped_platter_shape(platter));
             }
         });
         if count == 0 {
@@ -426,12 +533,13 @@ impl Page {
                 Align2::CENTER_CENTER,
                 text,
                 sub_bold_font(14.),
-                MUTED,
+                muted_ink(),
             );
         }
     }
 
-    fn footer(&mut self, ui: &egui::Ui, rect: Rect, query: &str, time: f64) {
+    fn footer(&mut self, ui: &egui::Ui, rect: Rect, time: f64) {
+        let query_empty = self.search.trim().is_empty();
         let left = rect.left() + PAD_X;
         let mut end = rect.right() - PAD_X;
         let y = rect.center().y;
@@ -449,10 +557,10 @@ impl Page {
                 .all(|pick| pick == Pick::Undo);
             let action = if restoring { "Restore" } else { "Apply" };
             let label = format!("{action} ({selected})");
-            let apply = primary_button(ui, rect, label, prepared.is_ok());
+            let apply = primary_button(ui, rect, "footer_apply", label, prepared.is_ok());
             let clear = Rect::from_min_size(pos2(apply.rect.left() - 68., y - 14.), vec2(54., 28.));
             end = clear.left() - 12.;
-            if button(ui, clear, "Clear", true, false)
+            if button(ui, clear, "clear_selection", "Clear", true, false)
                 .on_hover_text("Clear selection")
                 .clicked()
             {
@@ -470,10 +578,11 @@ impl Page {
                     return;
                 }
             }
-        } else if self.view == View::Home && query.is_empty() {
+        } else if self.view == View::Home && query_empty {
             let backups = self.rows.iter().filter(|row| row.restorable()).count();
             if backups > 0 {
-                let response = primary_button(ui, rect, format!("Backups ({backups})"), true);
+                let response =
+                    primary_button(ui, rect, "footer_backups", format!("Backups ({backups})"), true);
                 end = response.rect.left() - 14.;
                 if response.clicked() {
                     self.view = View::Backups;
@@ -483,26 +592,32 @@ impl Page {
             }
         }
 
-        let message = match (&batch, &self.notice) {
-            (Some(Err(error)), _) => (error.to_string(), AMBER),
-            (_, Some(notice)) => notice.clone(),
+        let muted = muted_ink();
+        let message: (Cow<'_, str>, Color32) = match (&batch, &self.notice) {
+            (Some(Err(error)), _) => (Cow::Owned(error.to_string()), AMBER),
+            (_, Some((text, color))) => (Cow::Borrowed(text.as_str()), *color),
             (Some(Ok(batch)), _) if !batch.restarts.is_empty() => {
-                (batch.restarts.join(" · "), AMBER)
+                (Cow::Owned(batch.restarts.join(" · ")), AMBER)
             }
-            _ if selected > 1 => (format!("{selected} changes selected"), MUTED),
-            _ if selected == 1 => ("1 change selected".into(), MUTED),
-            _ if self.view == View::Backups => ("Choose which settings to restore.".into(), MUTED),
-            _ if self.view == View::Home && query.is_empty() => {
+            _ if selected > 1 => (Cow::Owned(format!("{selected} changes selected")), muted),
+            _ if selected == 1 => (Cow::Borrowed("1 change selected"), muted),
+            _ if self.view == View::Backups => {
+                (Cow::Borrowed("Choose which settings to restore."), muted)
+            }
+            _ if self.view == View::Home && query_empty => {
                 let available = self
                     .rows
                     .iter()
                     .filter(|row| row.group != Group::Legacy && row.blocked.is_none())
                     .count();
-                (format!("{available} settings available on this PC"), MUTED)
+                (
+                    Cow::Owned(format!("{available} settings available on this PC")),
+                    muted,
+                )
             }
             _ => (
-                "Original values are saved before each change.".into(),
-                MUTED,
+                Cow::Borrowed("Original values are saved before each change."),
+                muted,
             ),
         };
         let font = sub_bold_font(12.4);
@@ -515,17 +630,21 @@ impl Page {
         let painted = ui
             .painter()
             .text(pos2(left, y), Align2::LEFT_CENTER, &line, font, message.1);
-        if line != message.0 {
+        if line != message.0.as_ref() {
             ui.interact(painted, ui.id().with("notice"), Sense::hover())
-                .on_hover_text(message.0);
+                .on_hover_text(message.0.as_ref());
         }
     }
 }
 
-fn button_response(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> egui::Response {
-    let id = ui
-        .id()
-        .with(("tweak_button", label, rect.center().y.to_bits()));
+fn button_response(
+    ui: &egui::Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let id = ui.id().with(("tweak_button", id_salt));
     let response = ui.interact(
         rect,
         id,
@@ -551,14 +670,20 @@ fn button_hover(ui: &egui::Ui, response: &egui::Response, enabled: bool) -> f32 
     )
 }
 
-fn primary_button(ui: &egui::Ui, footer: Rect, label: String, enabled: bool) -> egui::Response {
+fn primary_button(
+    ui: &egui::Ui,
+    footer: Rect,
+    id_salt: impl std::hash::Hash,
+    label: String,
+    enabled: bool,
+) -> egui::Response {
     let action = clean_button::Action::Ready { label, deep: false };
     let width = action.width(ui);
     let bounds = Rect::from_min_size(
         pos2(footer.right() - PAD_X - width, footer.center().y - 16.),
         vec2(width, 32.),
     );
-    let response = button_response(ui, bounds, action.label(), enabled);
+    let response = button_response(ui, bounds, id_salt, action.label(), enabled);
     let hover = button_hover(ui, &response, enabled);
     let press = ui.ctx().animate_bool_with_time(
         response.id.with("press"),
@@ -579,93 +704,291 @@ fn primary_button(ui: &egui::Ui, footer: Rect, label: String, enabled: bool) -> 
     response
 }
 
-fn button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, active: bool) -> egui::Response {
-    let response = button_response(ui, rect, label, enabled);
+fn button_press(ui: &egui::Ui, response: &egui::Response, enabled: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(
+        response.id.with("press"),
+        enabled && response.is_pointer_button_down_on(),
+        0.08,
+    )
+}
+
+fn press_rect(rect: Rect, press: f32) -> Rect {
+    let scale = 1.0 - 0.04 * press;
+    Rect::from_center_size(
+        rect.center() + vec2(0.0, 0.8 * press),
+        rect.size() * scale,
+    )
+}
+
+fn paint_top_specular(painter: &egui::Painter, rect: Rect, radius: f32, alpha: u8) {
+    if alpha > 0 && rect.width() > radius * 2.0 + 2.0 {
+        painter.line_segment(
+            [
+                pos2(rect.left() + radius, rect.top() + 1.0),
+                pos2(rect.right() - radius, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(alpha)),
+        );
+    }
+}
+
+fn paint_glass_capsule(
+    painter: &egui::Painter,
+    rect: Rect,
+    fill: Color32,
+    rim: Color32,
+    top_alpha: u8,
+) {
+    let radius = rect.height() * 0.5;
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, rim),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_specular(painter, rect, radius, top_alpha);
+}
+
+fn grouped_platter_shape(rect: Rect) -> egui::Shape {
+    let radius = 12.0_f32;
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(rect, radius, SURFACE_GROUPED),
+        egui::Shape::rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+            egui::StrokeKind::Inside,
+        ),
+    ])
+}
+
+fn apply_glass_widget_visuals(visuals: &mut egui::Visuals, corner_radius: u8) {
+    let radius = egui::CornerRadius::same(corner_radius);
+    visuals.selection.bg_fill = BLUE.gamma_multiply(0.32);
+    for (widget, fill, rim) in [
+        (
+            &mut visuals.widgets.inactive,
+            tertiary_fill(),
+            Color32::from_white_alpha(30),
+        ),
+        (
+            &mut visuals.widgets.hovered,
+            system_fill(),
+            Color32::from_white_alpha(52),
+        ),
+        (
+            &mut visuals.widgets.active,
+            system_fill(),
+            BLUE.gamma_multiply(0.65),
+        ),
+    ] {
+        widget.corner_radius = radius;
+        widget.weak_bg_fill = fill;
+        widget.bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, rim);
+    }
+}
+
+fn paint_capsule_badge(
+    painter: &egui::Painter,
+    right_center: Pos2,
+    text: &str,
+    font: egui::FontId,
+    ink: Color32,
+    fill: Color32,
+    rim: Color32,
+) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, ink);
+    let w = (galley.size().x + 14.0).max(22.0);
+    let h = 18.0;
+    let rect = Rect::from_min_size(
+        pos2(right_center.x - w, right_center.y - h * 0.5),
+        vec2(w, h),
+    );
+    let radius = h * 0.5;
+    painter.rect_filled(rect, radius, fill);
+    if rim.a() > 0 {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, rim),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        Color32::WHITE,
+    );
+    rect
+}
+
+fn button(
+    ui: &egui::Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    enabled: bool,
+    active: bool,
+) -> egui::Response {
+    let response = button_response(ui, rect, id_salt, label, enabled);
     let hover = button_hover(ui, &response, enabled);
+    let press = button_press(ui, &response, enabled);
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    let draw_rect = press_rect(rect, press);
     let fill = if active {
-        Color32::from_rgb(0x36, 0x38, 0x3B)
+        SURFACE_ELEVATED
     } else {
-        Color32::from_white_alpha((14. * hover) as u8)
+        Color32::from_white_alpha((22.0 + 16.0 * hover) as u8)
+    }
+    .gamma_multiply(alpha);
+    let rim = if enabled && response.has_focus() {
+        BLUE.gamma_multiply(0.85)
+    } else if active {
+        Color32::from_white_alpha(52).gamma_multiply(alpha)
+    } else {
+        Color32::from_white_alpha((34.0 + 18.0 * hover) as u8).gamma_multiply(alpha)
     };
     let ink = if !enabled {
-        MUTED.gamma_multiply(0.5)
+        tertiary_label()
     } else if active {
         WHITE
     } else {
-        MUTED.lerp_to_gamma(WHITE, hover)
+        muted_ink().lerp_to_gamma(WHITE, hover)
     };
-    ui.painter().rect_filled(rect, 8, fill);
+    let top_alpha = ((56.0 + 20.0 * hover) * (1.0 - 0.5 * press) * alpha) as u8;
+    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
     ui.painter().text(
-        rect.center(),
+        draw_rect.center(),
         Align2::CENTER_CENTER,
         label,
-        bold_font(12.2),
+        bold_font(12.2 * (1.0 - 0.04 * press)),
         ink,
     );
     response
 }
 
 fn refresh_button(ui: &egui::Ui, rect: Rect) -> bool {
-    refresh_action(ui, rect, "Refresh", true, 0.0)
+    let response = button_response(ui, rect, "refresh", "Refresh", true);
+    let hover = button_hover(ui, &response, true);
+    let press = button_press(ui, &response, true);
+    let draw_rect = press_rect(rect, press);
+    let fill = Color32::from_white_alpha((22.0 + 16.0 * hover) as u8);
+    let rim = if response.has_focus() {
+        BLUE.gamma_multiply(0.85)
+    } else {
+        Color32::from_white_alpha((34.0 + 18.0 * hover) as u8)
+    };
+    let ink = muted_ink().lerp_to_gamma(WHITE, hover);
+    let top_alpha = ((56.0 + 20.0 * hover) * (1.0 - 0.5 * press)) as u8;
+    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
+    let scale = 1.0 - 0.04 * press;
+    draw_rescan_icon(
+        ui.painter(),
+        draw_rect.left_center() + vec2(14.0 * scale, 0.0),
+        12.5 * scale,
+        ink,
+        0.0,
+    );
+    ui.painter().text(
+        draw_rect.right_center() - vec2(10.0 * scale, 0.0),
+        Align2::RIGHT_CENTER,
+        "Refresh",
+        bold_font(12.2 * scale),
+        ink,
+    );
+    response.clicked()
 }
 
 fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
-    let response = button_response(ui, rect, label, enabled);
+    let response = button_response(ui, rect, "back", label, enabled);
     let hover = button_hover(ui, &response, enabled);
-    let ink = if enabled {
-        BLUE
+    let press = button_press(ui, &response, enabled);
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    let draw_rect = press_rect(rect, press);
+    let scale = 1.0 - 0.04 * press;
+    let ink = BLUE.gamma_multiply(alpha);
+    let fill = BLUE.gamma_multiply((0.16 + 0.08 * hover) * alpha);
+    let rim = if enabled && response.has_focus() {
+        BLUE.gamma_multiply(0.85)
     } else {
-        MUTED.gamma_multiply(0.5)
+        BLUE.gamma_multiply((0.35 + 0.15 * hover) * alpha)
     };
-    ui.painter()
-        .rect_filled(rect, 8, ink.gamma_multiply(0.10 + 0.12 * hover));
-    let center = rect.center() - vec2(29. + hover * 2., 0.);
+    let top_alpha = (50.0 * (1.0 - 0.5 * press) * alpha) as u8;
+    paint_glass_capsule(ui.painter(), draw_rect, fill, rim, top_alpha);
+    let center = draw_rect.center() - vec2((29. + hover * 1.5) * scale, 0.);
     ui.painter().add(egui::Shape::line(
         vec![
-            center + vec2(2., -4.5),
-            center - vec2(2.5, 0.),
-            center + vec2(2., 4.5),
+            center + vec2(2. * scale, -4.5 * scale),
+            center - vec2(2.5 * scale, 0.),
+            center + vec2(2. * scale, 4.5 * scale),
         ],
-        Stroke::new(1.6_f32, ink),
+        Stroke::new(1.75_f32, ink),
     ));
     ui.painter().text(
-        rect.center() + vec2(9., 0.),
+        draw_rect.center() + vec2(8. * scale, 0.),
         Align2::CENTER_CENTER,
         label,
-        bold_font(12.2),
+        bold_font(12.2 * scale),
         ink,
     );
     enabled && response.clicked()
 }
 
 pub(super) fn open_button(ui: &egui::Ui, rect: Rect, enabled: bool) -> bool {
-    let response = button_response(ui, rect, "Tweak PC", enabled);
+    let response = button_response(ui, rect, "open_tweak_pc", "Tweak PC", enabled);
     let hover = button_hover(ui, &response, enabled);
-    let color = if enabled {
-        BLUE
+    let press = button_press(ui, &response, enabled);
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    let draw_rect = press_rect(rect, press);
+    let scale = 1.0 - 0.04 * press;
+    let color = BLUE.gamma_multiply(alpha);
+    let fill = BLUE.gamma_multiply((0.16 + 0.08 * hover) * alpha);
+    let rim = if enabled && response.has_focus() {
+        BLUE.gamma_multiply(0.85)
     } else {
-        MUTED.gamma_multiply(0.5)
+        BLUE.gamma_multiply((0.35 + 0.15 * hover) * alpha)
     };
+    let top_alpha = (50.0 * (1.0 - 0.5 * press) * alpha) as u8;
     let painter = ui.painter();
-    painter.rect_filled(rect, 8, color.gamma_multiply(0.10 + 0.12 * hover));
-    let center = rect.center();
-    for (y, x) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -1.0)] {
-        let mid = center + vec2(-30.0, y);
+    paint_glass_capsule(painter, draw_rect, fill, rim, top_alpha);
+    let center = draw_rect.center();
+    for (y, x) in [(-4.5, -2.0), (0.0, 2.5), (4.5, -1.0)] {
+        let mid = center + vec2(-29.0 * scale, y * scale);
         painter.line_segment(
-            [mid - vec2(6.0, 0.0), mid + vec2(6.0, 0.0)],
+            [mid - vec2(5.5 * scale, 0.0), mid + vec2(5.5 * scale, 0.0)],
             Stroke::new(1.4_f32, color),
         );
-        painter.circle_filled(mid + vec2(x, 0.0), 1.9, color);
+        painter.circle_filled(mid + vec2(x * scale, 0.0), 1.9 * scale, color);
     }
     painter.text(
-        center + vec2(10.0, 0.0),
+        center + vec2(10.0 * scale, 0.0),
         Align2::CENTER_CENTER,
         "Tweak PC",
-        bold_font(12.2),
+        bold_font(12.2 * scale),
         color,
     );
     enabled
         && response
             .on_hover_text("Optimize Windows, customize preferences and restore settings")
             .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_ignore_ascii_case;
+
+    #[test]
+    fn ascii_case_insensitive_search_matches() {
+        assert!(contains_ignore_ascii_case("Disable Telemetry", ""));
+        assert!(contains_ignore_ascii_case("Disable Telemetry", "tele"));
+        assert!(contains_ignore_ascii_case("Disable Telemetry", "DISABLE"));
+        assert!(contains_ignore_ascii_case("GPU Scheduling", "gpu sched"));
+        assert!(!contains_ignore_ascii_case("GPU", "gpu scheduling"));
+        assert!(!contains_ignore_ascii_case("Dark Mode", "light"));
+    }
 }
