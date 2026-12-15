@@ -4,6 +4,7 @@ mod matrix;
 
 use crate::model::Category;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Vec2};
+use std::sync::Arc;
 
 pub const BAR_COLS: usize = 103;
 pub const BAR_ROWS: usize = 22;
@@ -23,6 +24,20 @@ struct SparkParticle {
     color: Color32,
 }
 
+#[derive(Clone, PartialEq)]
+struct BarMeshKey {
+    rect_bits: [u32; 4],
+    ppp_bits: u32,
+    total_bytes: u64,
+    used_bytes_bits: u64,
+    display_bytes_bits: [u64; 9],
+    highlights_bits: [u32; 9],
+    magnification_bits: [u32; 9],
+    light_up_bits: [u32; 9],
+    hovered_cat: Option<Category>,
+    pointer_bits: Option<[u32; 2]>,
+}
+
 pub struct StorageBarState {
     glass: glass::GlassRim,
     pub display_bytes: [f64; 9],
@@ -31,6 +46,8 @@ pub struct StorageBarState {
     light_up: [f32; 9],
     waves: [Option<dust::Dissolve>; 9],
     particles: Vec<SparkParticle>,
+    mesh_buf: Arc<egui::Mesh>,
+    cached_state: Option<(BarMeshKey, [[f32; 4]; 9])>,
     rng_state: u64,
     scan_tail: f32,
     was_scanning: bool,
@@ -45,7 +62,9 @@ impl Default for StorageBarState {
             magnification: [0.0; 9],
             light_up: [0.0; 9],
             waves: [None; 9],
-            particles: Vec::with_capacity(320),
+            particles: Vec::new(),
+            mesh_buf: Arc::new(egui::Mesh::default()),
+            cached_state: None,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             scan_tail: 0.0,
             was_scanning: false,
@@ -195,10 +214,71 @@ impl StorageBarState {
             None
         };
 
-        let mut grid = egui::Mesh::default();
+        let dynamic_anim = is_scanning
+            || self.scan_tail > 0.0
+            || clearing_cat.is_some()
+            || self.dissolving_category().is_some()
+            || self.light_up.iter().any(|&v| v > 0.0)
+            || self
+                .highlights
+                .iter()
+                .any(|&h| h > 0.0 && h < 1.0);
+
+        let active_hover_pos = if interactive {
+            hovered_cat.and(pointer)
+        } else {
+            None
+        };
+        let key = BarMeshKey {
+            rect_bits: [
+                frame.min.x.to_bits(),
+                frame.min.y.to_bits(),
+                frame.max.x.to_bits(),
+                frame.max.y.to_bits(),
+            ],
+            ppp_bits: ppp.to_bits(),
+            total_bytes,
+            used_bytes_bits: used_bytes.to_bits(),
+            display_bytes_bits: self.display_bytes.map(f64::to_bits),
+            highlights_bits: self.highlights.map(f32::to_bits),
+            magnification_bits: self.magnification.map(f32::to_bits),
+            light_up_bits: self.light_up.map(f32::to_bits),
+            hovered_cat,
+            pointer_bits: active_hover_pos.map(|p| [p.x.to_bits(), p.y.to_bits()]),
+        };
+
+        if !dynamic_anim {
+            if let Some((cached_key, cached_bands)) = &self.cached_state {
+                if *cached_key == key {
+                    ui.painter().add(egui::Shape::Mesh(Arc::clone(&self.mesh_buf)));
+                    self.glass.paint(
+                        ui,
+                        frame,
+                        pointer,
+                        *cached_bands,
+                        radius,
+                        self.dust_emitters(frame),
+                    );
+                    return (hovered_cat, clicked_cat);
+                }
+            }
+        }
+
+        let mut mesh_buf = std::mem::take(&mut self.mesh_buf);
+        let grid = Arc::make_mut(&mut mesh_buf);
+        grid.vertices.clear();
+        grid.indices.clear();
+        let expected_rects = BAR_ROWS * BAR_COLS + 10;
+        if grid.vertices.capacity() < expected_rects * 4 {
+            grid.vertices.reserve(expected_rects * 4 - grid.vertices.len());
+        }
+        if grid.indices.capacity() < expected_rects * 6 {
+            grid.indices.reserve(expected_rects * 6 - grid.indices.len());
+        }
+
         let mut bands = [[0.0; 4]; 9];
-        let empty_backing = Color32::from_rgb(0x17, 0x19, 0x1B);
-        let empty_dot = Color32::from_rgb(0x28, 0x2B, 0x2F);
+        let empty_backing = Color32::from_rgb(0x12, 0x13, 0x16);
+        let empty_dot = Color32::from_rgb(0x25, 0x27, 0x2B);
         if used_cols < BAR_COLS as f32 {
             let free = frame.with_min_x(filled.right());
             grid.add_colored_rect(free, empty_backing);
@@ -246,8 +326,13 @@ impl StorageBarState {
             ];
             grid.add_colored_rect(block, backing);
 
-            let hover = pointer.filter(|_| interactive && hovered_cat == Some(cat));
+            let hover = active_hover_pos.filter(|_| hovered_cat == Some(cat));
             let clearing = clearing_cat == Some(cat) && self.waves[i].is_none();
+            let hover_motion = 4.0 * highlight * (1.0 - highlight);
+            let pulse_amp = scan
+                .max(if clearing || self.waves[i].is_some() { 1.0 } else { 0.0 })
+                .max(self.light_up[i] / LIGHT_UP_TIME)
+                .max(hover_motion);
             let columns = matrix::dot_columns((start, end));
             for row in 0..BAR_ROWS {
                 for (local, col) in columns.clone().enumerate() {
@@ -256,7 +341,7 @@ impl StorageBarState {
                         continue;
                     }
                     let fraction = (col as f32 + 0.5 - start) / (end - start);
-                    let mut intensity = style.intensity(row, col, fraction, i, time)
+                    let mut intensity = style.intensity(row, col, fraction, i, time, pulse_amp)
                         + 0.16 * highlight
                         + 0.08 * flash;
                     let sparkle = lattice_hash(col as i32, row as i32, i as u32 + 47);
@@ -292,7 +377,9 @@ impl StorageBarState {
             }
         }
 
-        ui.painter().add(grid);
+        self.mesh_buf = mesh_buf;
+        self.cached_state = if dynamic_anim { None } else { Some((key, bands)) };
+        ui.painter().add(egui::Shape::Mesh(Arc::clone(&self.mesh_buf)));
         self.glass
             .paint(ui, frame, pointer, bands, radius, self.dust_emitters(frame));
         (hovered_cat, clicked_cat)
@@ -380,6 +467,7 @@ mod tests {
     #[test]
     fn particles_expire_after_max_life() {
         let mut bar = StorageBarState::default();
+        assert_eq!(bar.particles.capacity(), 0);
         bar.spawn_edge_sparks(200.0, 100.0, 180.0, Category::Caches.color(), 12);
         assert_eq!(bar.particles.len(), 12);
         let target = [0u64; 9];
@@ -387,5 +475,6 @@ mod tests {
             bar.step_animations(&target, [0.0; 9], [0.0; 9], false, 0.04);
         }
         assert!(!bar.has_active_effects());
+        assert_eq!(bar.particles.capacity(), 0);
     }
 }

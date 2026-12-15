@@ -129,7 +129,8 @@ void main() {
     float emissive = 0.0;
     float cornerCut = 0.0;
     float trackRim = trackDistance + halfWidth;
-    vec3 radiance = vec3(0.016 * rimCoverage(trackRim, halfWidth));
+    float overheadRim = 1.0 + 0.45 * smoothstep(-0.2, 0.9, p.y / max(extent.y, 1.0));
+    vec3 radiance = vec3(0.036 * overheadRim * rimCoverage(trackRim, halfWidth));
     if (used > 0.0 && x < used + margin) {
         vec2 filledExtent = vec2(0.5 * used, extent.y);
         vec2 filledPos = vec2(x - filledExtent.x, p.y);
@@ -174,9 +175,11 @@ void main() {
         vec3 key = vec3((lightPos - p) / scale, 18.0);
         vec3 fill = vec3((-lightPos - p) / scale, 18.0);
         vec3 toPointer = vec3((pointerPx.xy - pixel) / scale, 42.0);
-        float specular = 5.6 * reflection(normal, key, 0.34) +
-                         3.0 * reflection(normal, fill, 0.40) +
-                         4.0 * pointerPx.z * reflection(normal, toPointer, 0.30);
+        float topBevelSheen = 0.06 * fresnel(normal.z) * smoothstep(0.0, 0.85, normal.y);
+        float specular = 6.4 * reflection(normal, key, 0.30) +
+                         2.2 * reflection(normal, fill, 0.42) +
+                         4.0 * pointerPx.z * reflection(normal, toPointer, 0.30) +
+                         topBevelSheen;
         radiance += coverage * (transmitted * (1.0 - fresnel(normal.z)) + vec3(specular));
     }
     fragColor = vec4(radiance, emissive);

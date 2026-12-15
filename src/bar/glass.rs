@@ -171,8 +171,12 @@ impl Pipeline {
                 let dust = program(include_str!("dust.vert"), include_str!("dust.frag"))?;
                 let bloom = program(VERTEX, include_str!("bloom.frag"))?;
                 gl.active_texture(glow::TEXTURE0);
+                gl.use_program(Some(glass));
+                gl.uniform_1_i32(gl.get_uniform_location(glass, "backdrop").as_ref(), 0);
                 gl.use_program(Some(bloom));
+                gl.uniform_1_i32(gl.get_uniform_location(bloom, "scene").as_ref(), 0);
                 gl.uniform_1_i32(gl.get_uniform_location(bloom, "bloom").as_ref(), 1);
+                gl.use_program(None);
 
                 Ok(Self {
                     glass,
@@ -352,6 +356,8 @@ impl Pipeline {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
             // egui_glow restores blending, program and vertex array after the callback.
         }
         Ok(())

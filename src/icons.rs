@@ -1,5 +1,6 @@
 use crate::model::Category;
 use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, vec2};
+use std::sync::LazyLock;
 
 // Verified Apple SF Symbols PUA glyphs embedded in SF-Pro-Rounded-Heavy.otf
 pub const SF_APPS: char = '\u{100688}'; // square.grid.2x2.fill
@@ -18,8 +19,11 @@ pub const SF_CHECK: char = '\u{100063}'; // checkmark.circle.fill
 pub const SF_CLOSE: char = '\u{100184}'; // xmark
 pub const SF_OPEN_ARROW: char = '\u{10012F}'; // arrow.up.right
 
+static SF_SYMBOLS_FAMILY: LazyLock<FontFamily> =
+    LazyLock::new(|| FontFamily::Name("sf_symbols".into()));
+
 pub fn sf_symbol_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("sf_symbols".into()))
+    FontId::new(size, SF_SYMBOLS_FAMILY.clone())
 }
 
 pub const fn category_symbol(cat: Category) -> char {
@@ -44,7 +48,7 @@ fn draw_sf_symbol(
     color: Color32,
     angle: f32,
 ) {
-    let galley = painter.layout_no_wrap(glyph.to_string(), sf_symbol_font(size), color);
+    let galley = painter.layout_no_wrap(String::from(glyph), sf_symbol_font(size), color);
     let vc = if galley.mesh_bounds.is_finite() {
         galley.mesh_bounds.center().to_vec2()
     } else {
@@ -59,8 +63,23 @@ fn draw_sf_symbol(
     painter.add(egui::Shape::Text(shape));
 }
 
+// Official Apple iOS Dark Mode semantic tints mapped 1:1 to categories.
+pub const fn category_color(cat: Category) -> Color32 {
+    match cat {
+        Category::Apps => Color32::from_rgb(0x0A, 0x84, 0xFF),          // systemBlue
+        Category::Developer => Color32::from_rgb(0x30, 0xD1, 0x58),     // systemGreen
+        Category::SocialBrowser => Color32::from_rgb(0x64, 0xD2, 0xFF), // systemCyan
+        Category::Media => Color32::from_rgb(0xFF, 0x37, 0x5F),         // systemPink
+        Category::Documents => Color32::from_rgb(0xBF, 0x5A, 0xF2),     // systemPurple
+        Category::Installers => Color32::from_rgb(0xFF, 0xD6, 0x0A),    // systemYellow
+        Category::SystemData => Color32::from_rgb(0xFF, 0x45, 0x3A),    // systemRed
+        Category::Caches => Color32::from_rgb(0xFF, 0x9F, 0x0A),        // systemOrange
+        Category::Trash => Color32::from_rgb(0x8E, 0x8E, 0x93),         // systemGray
+    }
+}
+
 pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: Category, alpha: f32) {
-    draw_category_icon_tinted(painter, rect, cat, cat.color().gamma_multiply(alpha));
+    draw_category_icon_tinted(painter, rect, cat, category_color(cat).gamma_multiply(alpha));
 }
 
 pub fn draw_category_icon_tinted(painter: &Painter, rect: Rect, cat: Category, color: Color32) {

@@ -1,4 +1,5 @@
 use super::{blend_white, lattice_hash, matrix, SparkParticle, StorageBarState, BAR_ROWS};
+use crate::icons::category_color;
 use crate::model::Category;
 use eframe::egui::{pos2, vec2, Color32, Rect};
 
@@ -82,6 +83,7 @@ impl StorageBarState {
         self.light_up = [0.0; 9];
         self.waves = [None; 9];
         self.particles.clear();
+        self.particles.shrink_to_fit();
     }
 
     pub fn begin_cleanup(&mut self, initial: [u64; 9]) {
@@ -178,7 +180,7 @@ impl StorageBarState {
         let age = wave.elapsed - release;
         if age < 0.0 {
             let heat = ease(1.0 + age / 0.09);
-            return lit.blend(blend_white(cat.color(), 0.6).gamma_multiply(heat));
+            return lit.blend(blend_white(category_color(cat), 0.6).gamma_multiply(heat));
         }
         // Cross each release time once, independent of repaint rate.
         if wave.previous < release {
@@ -187,7 +189,7 @@ impl StorageBarState {
                 dot.center().x,
                 dot.top(),
                 dot.bottom(),
-                cat.color(),
+                category_color(cat),
                 fragments,
             );
         }
@@ -197,7 +199,7 @@ impl StorageBarState {
             0.0
         };
         let fade = ease(age / 0.055) * (1.0 - restore);
-        let hot = blend_white(cat.color(), 0.6);
+        let hot = blend_white(category_color(cat), 0.6);
         let cooling = lit.blend(hot.gamma_multiply(1.0 - ease(age / 0.06)));
         cooling.blend(empty.gamma_multiply(fade))
     }
@@ -235,6 +237,9 @@ impl StorageBarState {
     }
 
     pub(super) fn step_dust(&mut self, dt: f32) {
+        if self.particles.is_empty() {
+            return;
+        }
         let drag = (-1.8 * dt).exp();
         self.particles.retain_mut(|p| {
             p.life += dt;
@@ -244,11 +249,17 @@ impl StorageBarState {
             p.pos += p.vel * dt;
             p.life < p.max_life
         });
+        if self.particles.is_empty() {
+            self.particles.shrink_to_fit();
+        }
     }
 
     // A pair of vec4s per particle: centre and diameter in points, power,
     // linear emission colour and the initial white-hot fraction.
     pub(super) fn dust_emitters(&self, rect: Rect) -> Vec<[f32; 8]> {
+        if self.particles.is_empty() {
+            return Vec::new();
+        }
         let mut dust = Vec::with_capacity(self.particles.len());
         for p in &self.particles {
             let t = p.life / p.max_life;

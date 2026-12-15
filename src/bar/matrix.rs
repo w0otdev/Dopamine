@@ -118,8 +118,8 @@ impl Phosphor {
     pub fn for_category(category: Category) -> Self {
         let (backing, emitter, density) = match category {
             Category::Apps => (
-                [18, 36, 61],
-                [89, 169, 255],
+                [14, 34, 62],
+                [64, 156, 255],
                 [
                     [9, 9, 9, 9],
                     [8, 9, 9, 7],
@@ -130,8 +130,8 @@ impl Phosphor {
                 ],
             ),
             Category::Developer => (
-                [17, 45, 28],
-                [82, 232, 135],
+                [15, 44, 26],
+                [64, 224, 118],
                 [
                     [8, 7, 6, 7],
                     [7, 6, 5, 7],
@@ -142,8 +142,8 @@ impl Phosphor {
                 ],
             ),
             Category::Media => (
-                [52, 25, 43],
-                [255, 105, 163],
+                [54, 20, 34],
+                [255, 86, 128],
                 [
                     [2, 2, 2, 1],
                     [3, 2, 2, 2],
@@ -154,8 +154,8 @@ impl Phosphor {
                 ],
             ),
             Category::Documents => (
-                [38, 28, 54],
-                [160, 120, 250],
+                [40, 24, 56],
+                [196, 110, 248],
                 [
                     [6, 8, 9, 9],
                     [3, 4, 6, 8],
@@ -166,8 +166,8 @@ impl Phosphor {
                 ],
             ),
             Category::SocialBrowser => (
-                [16, 39, 47],
-                [66, 223, 242],
+                [16, 40, 52],
+                [100, 218, 255],
                 [
                     [10, 9, 7, 6],
                     [7, 5, 4, 3],
@@ -178,8 +178,8 @@ impl Phosphor {
                 ],
             ),
             Category::Installers => (
-                [46, 36, 17],
-                [255, 219, 66],
+                [48, 39, 14],
+                [255, 220, 54],
                 [
                     [1, 1, 1, 4],
                     [4, 2, 1, 1],
@@ -190,8 +190,8 @@ impl Phosphor {
                 ],
             ),
             Category::Trash => (
-                [35, 36, 42],
-                [206, 217, 235],
+                [32, 33, 37],
+                [190, 196, 206],
                 [
                     [2, 3, 3, 3],
                     [0, 0, 0, 0],
@@ -202,8 +202,8 @@ impl Phosphor {
                 ],
             ),
             Category::Caches => (
-                [48, 28, 19],
-                [255, 147, 61],
+                [50, 31, 14],
+                [255, 168, 46],
                 [
                     [2, 1, 2, 4],
                     [0, 1, 2, 3],
@@ -214,8 +214,8 @@ impl Phosphor {
                 ],
             ),
             Category::SystemData => (
-                [59, 23, 27],
-                [255, 87, 83],
+                [58, 21, 22],
+                [255, 88, 78],
                 [
                     [6, 7, 10, 11],
                     [2, 4, 6, 8],
@@ -234,7 +234,15 @@ impl Phosphor {
     }
 
     // Interpolate the light field within each category as its byte share changes.
-    pub fn intensity(&self, row: usize, col: usize, fraction: f32, seed: usize, time: f32) -> f32 {
+    pub fn intensity(
+        &self,
+        row: usize,
+        col: usize,
+        fraction: f32,
+        seed: usize,
+        time: f32,
+        pulse_amp: f32,
+    ) -> f32 {
         const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
         let x = (fraction * 4.0 - 0.5).clamp(0.0, 3.0);
         let y = ((row as f32 - 1.0) * 5.0 / (BAR_ROWS - 4) as f32).clamp(0.0, 5.0);
@@ -258,7 +266,11 @@ impl Phosphor {
         let threshold = BAYER[row % 4][(col + seed) % 4] as f32;
         let variation = (noise - 0.5) * 5.0 * (level * 0.4).min(1.0);
         let lit = (level - threshold + variation).clamp(0.0, 1.0);
-        let pulse = 0.035 * (time * 1.4 + noise * std::f32::consts::TAU).sin();
+        let pulse = if pulse_amp > 0.0 {
+            0.035 * pulse_amp * (time * 1.4 + noise * std::f32::consts::TAU).sin()
+        } else {
+            0.0
+        };
         0.085 + 0.05 * noise + lit * (0.71 + 0.15 * noise + pulse)
     }
 }

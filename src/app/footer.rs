@@ -3,8 +3,8 @@ use crate::icons::{draw_category_icon, draw_spinner};
 use crate::model::{format_count, format_gb, Category};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense};
 
-const MUTED: Color32 = Color32::from_rgb(0x8E, 0x91, 0x97);
-const NORMAL: Color32 = Color32::from_rgb(0xC8, 0xCA, 0xCF);
+const MUTED: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153); // secondaryLabel
+const NORMAL: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Icon {
@@ -91,7 +91,7 @@ impl Footer {
             let id = if cleaning {
                 ui.id().with("footer_cleaning")
             } else {
-                ui.id().with(("footer_action", row.icon, button))
+                ui.id().with("footer_action")
             };
             let sense = if enabled {
                 Sense::click()
@@ -233,7 +233,7 @@ impl DopamineApp {
                 _ => format!("Nothing to clear in {} right now.", cat.label()),
             };
             let color = if cat == Category::SystemData {
-                Color32::from_rgb(0xFC, 0xA5, 0xA5)
+                Color32::from_rgb(0xFF, 0x45, 0x3A) // systemRed
             } else {
                 MUTED
             };

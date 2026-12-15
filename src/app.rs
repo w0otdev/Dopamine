@@ -5,8 +5,8 @@ mod tweak_pc;
 
 use crate::bar::StorageBarState;
 use crate::icons::{
-    draw_category_icon, draw_category_icon_tinted, draw_check_icon, draw_close_icon,
-    draw_open_arrow_icon, draw_rescan_icon,
+    category_color, draw_category_icon, draw_category_icon_tinted, draw_check_icon,
+    draw_close_icon, draw_open_arrow_icon, draw_rescan_icon,
 };
 use crate::model::{
     format_capacity, format_count, format_gb, Category, CategoryStats, CleanItem, CleanTarget,
@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -41,6 +41,14 @@ pub const CARD_H: f32 = 316.0 + BAR_HEIGHT;
 const CARD_RADIUS: f32 = 16.0;
 const PAD_X: f32 = 28.0;
 const SELECTED_INK: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x11);
+const CARD_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
+const FOOTER_BG: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
+const TERTIARY_FILL: Color32 = Color32::from_rgba_premultiplied(28, 28, 31, 61);
+const SEPARATOR: Color32 = Color32::from_rgba_premultiplied(50, 50, 53, 153);
+const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
+const TERTIARY_LABEL: Color32 = Color32::from_rgba_premultiplied(71, 71, 74, 77);
+const SYSTEM_GREEN: Color32 = Color32::from_rgb(0x30, 0xD1, 0x58);
+const SYSTEM_RED: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
 
 const DWMWCP_ROUND: u32 = 2;
 
@@ -68,13 +76,42 @@ fn paint_category(
 ) {
     let amount = tabs.fill[slot.index()];
     let edge = rect.left() + rect.width() * amount;
+    let pill_r = CornerRadius::same(10);
     if amount < 1.0 {
+        let hover_wash = tabs.highlight[slot.index()] * (1.0 - amount);
+        if hover_wash > 0.01 {
+            painter.rect_filled(
+                rect,
+                pill_r,
+                Color32::from_white_alpha((15.0 * hover_wash) as u8),
+            );
+        }
         draw(&painter.with_clip_rect(rect.with_min_x(edge)), false);
     }
     if amount > 0.0 {
-        let tint = 0.20 * (1.0 - tabs.pinned[slot.index()]);
+        let tint = 0.18 * (1.0 - tabs.pinned[slot.index()]);
         let revealed = rect.with_max_x(edge);
-        painter.rect_filled(revealed, 6, slot.color().lerp_to_gamma(Color32::WHITE, tint));
+        painter.rect_filled(
+            revealed,
+            pill_r,
+            category_color(slot).lerp_to_gamma(Color32::WHITE, tint),
+        );
+        if revealed.width() > 20.0 {
+            let spec = painter.with_clip_rect(revealed);
+            spec.line_segment(
+                [
+                    pos2(rect.left() + 10.0, rect.top() + 1.0),
+                    pos2(rect.right() - 10.0, rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.22 * amount)),
+            );
+            spec.rect_stroke(
+                rect,
+                pill_r,
+                Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.16 * amount)),
+                egui::StrokeKind::Inside,
+            );
+        }
         draw(&painter.with_clip_rect(revealed), true);
     }
 }
@@ -88,14 +125,16 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
         response.id.with("hover"),
         enabled && (response.hovered() || response.has_focus()),
     );
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let base = TERTIARY_FILL.blend(Color32::from_white_alpha((22.0 * hover) as u8));
+    let rim = Color32::from_white_alpha((30.0 + 22.0 * hover) as u8);
     let color = if enabled {
-        Color32::from_rgb(0x9A, 0x9D, 0xA2)
-            .lerp_to_gamma(Color32::from_rgb(0xF3, 0xF4, 0xF6), hover)
+        SECONDARY_LABEL.lerp_to_gamma(Color32::WHITE, hover)
     } else {
-        Color32::from_rgb(0x52, 0x55, 0x5A)
+        TERTIARY_LABEL
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, 8, Color32::from_white_alpha((14.0 * hover) as u8));
+    clean_button::paint_glass_pill(painter, rect, base, rim, 0.20 + 0.08 * hover, alpha);
     draw_rescan_icon(painter, rect.left_center() + vec2(14.0, 0.0), 12.5, color, angle);
     painter.text(
         rect.right_center() - vec2(10.0, 0.0),
@@ -107,8 +146,12 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
     enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+static BOLD_FAMILY: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("bold".into()));
+static SUB_BOLD_FAMILY: LazyLock<FontFamily> =
+    LazyLock::new(|| FontFamily::Name("sub_bold".into()));
+
 pub fn bold_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bold".into()))
+    FontId::new(size, BOLD_FAMILY.clone())
 }
 
 pub fn reg_font(size: f32) -> FontId {
@@ -116,7 +159,7 @@ pub fn reg_font(size: f32) -> FontId {
 }
 
 pub fn sub_bold_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("sub_bold".into()))
+    FontId::new(size, SUB_BOLD_FAMILY.clone())
 }
 
 pub fn apply_native_rounded_frame(hwnd: HWND, radius_logical: f32, ppp: f32) -> (i32, i32) {
@@ -386,7 +429,7 @@ impl DopamineApp {
             sub_key: SubtitleKey::Scanning,
             subtitle: motion::Transition::default(),
             category_tabs: motion::Categories::default(),
-            drive_tabs: motion::Slide::new(drive_index),
+            drive_tabs: motion::Slide::snappy(drive_index),
             page_slide: motion::Slide::new(usize::from(tweaks.is_some())),
             footer: footer::Footer::default(),
             tweak_page: tweaks.map(tweak_pc::Page::new),
@@ -772,7 +815,12 @@ impl eframe::App for DopamineApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0x20 as f32 / 255.0, 0x22 as f32 / 255.0, 0x24 as f32 / 255.0, 1.0]
+        [
+            CARD_BG.r() as f32 / 255.0,
+            CARD_BG.g() as f32 / 255.0,
+            CARD_BG.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -891,15 +939,15 @@ impl eframe::App for DopamineApp {
 
                 painter.rect_filled(
                     card,
-                    CornerRadius::same(16),
-                    Color32::from_rgb(0x20, 0x22, 0x24),
+                    CornerRadius::same(CARD_RADIUS as u8),
+                    CARD_BG,
                 );
                 painter.line_segment(
                     [
-                        pos2(card.left() + 16.0, card.top() + 1.0),
-                        pos2(card.right() - 16.0, card.top() + 1.0),
+                        pos2(card.left() + CARD_RADIUS, card.top() + 1.0),
+                        pos2(card.right() - CARD_RADIUS, card.top() + 1.0),
                     ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(22)),
                 );
 
                 let footer_h = 64.0;
@@ -912,19 +960,26 @@ impl eframe::App for DopamineApp {
                     CornerRadius {
                         nw: 0,
                         ne: 0,
-                        sw: 16,
-                        se: 16,
+                        sw: CARD_RADIUS as u8,
+                        se: CARD_RADIUS as u8,
                     },
-                    Color32::from_rgb(0x1C, 0x1E, 0x20),
+                    FOOTER_BG,
                 );
                 painter.line_segment(
                     [footer_rect.left_top(), footer_rect.right_top()],
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2D, 0x31)),
+                    Stroke::new(1.0_f32, SEPARATOR),
+                );
+                painter.line_segment(
+                    [
+                        pos2(footer_rect.left() + 1.0, footer_rect.top() + 1.0),
+                        pos2(footer_rect.right() - 1.0, footer_rect.top() + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
                 );
                 painter.rect_stroke(
                     card,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x31, 0x34, 0x38)),
+                    CornerRadius::same(CARD_RADIUS as u8),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
                     egui::StrokeKind::Inside,
                 );
 
@@ -953,15 +1008,27 @@ impl eframe::App for DopamineApp {
                 let right_x = card.right() - PAD_X;
                 let used_text = format_gb(self.display_used_f.round().max(0.0) as u64);
                 let cap_text = format!(" of {} used", format_capacity(self.snapshot.total_bytes));
-
-                let used_galley = ui.fonts(|f| {
-                    f.layout_no_wrap(used_text, bold_font(24.0), Color32::from_rgb(0xF3, 0xF4, 0xF6))
+                let used_font = bold_font(24.0);
+                let stable_used_w = ui.fonts(|f| {
+                    let digit_w = ('0'..='9')
+                        .map(|c| f.glyph_width(&used_font, c))
+                        .fold(0.0_f32, f32::max);
+                    used_text.chars().fold(0.0_f32, |acc, ch| {
+                        acc + if ch.is_ascii_digit() {
+                            digit_w
+                        } else {
+                            f.glyph_width(&used_font, ch)
+                        }
+                    })
                 });
-                let used_w = used_galley.size().x;
+
+                let used_galley =
+                    ui.fonts(|f| f.layout_no_wrap(used_text, used_font, Color32::WHITE));
+                let used_w = stable_used_w.max(used_galley.size().x);
                 painter.galley(pos2(left_x, card.top() + 20.0), used_galley, Color32::WHITE);
 
                 let cap_galley = ui.fonts(|f| {
-                    f.layout_no_wrap(cap_text, reg_font(13.0), Color32::from_rgb(0x8C, 0x8F, 0x94))
+                    f.layout_no_wrap(cap_text, reg_font(13.0), SECONDARY_LABEL)
                 });
                 let cap_w = cap_galley.size().x;
                 painter.galley(
@@ -985,21 +1052,41 @@ impl eframe::App for DopamineApp {
 
                 let count = self.drives.len();
                 let drive_right = deep_rect.left() - 12.0;
-                let drive_left = drive_right - (count as f32 * 28.0 - 4.0);
+                let track_pad = 3.0;
+                let seg_w = 24.0;
+                let seg_gap = 4.0;
+                let track_w =
+                    count as f32 * seg_w + count.saturating_sub(1) as f32 * seg_gap + track_pad * 2.0;
+                let drive_left = drive_right - track_w;
                 let can_switch = storage_active && self.clearing.is_none();
                 if count > 1 && (count > 4 || drive_left < left_x + used_w + cap_w + 15.0) {
                     let rect = Rect::from_center_size(
-                        pos2(drive_right - 25.0, deep_rect.center().y),
-                        vec2(50.0, 26.0),
+                        pos2(drive_right - 27.0, deep_rect.center().y),
+                        vec2(54.0, 28.0),
                     );
                     if let Some(drive) = drive_menu(ui, rect, &self.drives, &self.selected_drive, can_switch) {
                         self.switch_drive(drive);
                         self.subtitle.start(time);
                     }
                 } else if count > 1 {
-                    let origin = pos2(drive_left, deep_rect.center().y - 11.0);
+                    let track_rect = Rect::from_min_size(
+                        pos2(drive_left, deep_rect.center().y - 14.0),
+                        vec2(track_w, 28.0),
+                    );
+                    clean_button::paint_glass_pill(
+                        painter,
+                        track_rect,
+                        TERTIARY_FILL,
+                        Color32::from_white_alpha(20),
+                        0.0,
+                        1.0,
+                    );
+                    let origin = track_rect.min + vec2(track_pad, track_pad);
                     let tab_rect = |i: f32| {
-                        Rect::from_min_size(origin + vec2(i * 28.0, 0.0), vec2(24.0, 22.0))
+                        Rect::from_min_size(
+                            origin + vec2(i * (seg_w + seg_gap), 0.0),
+                            vec2(seg_w, 22.0),
+                        )
                     };
                     let mut selected = self.drives.iter()
                         .position(|d| d.eq_ignore_ascii_case(&self.selected_drive))
@@ -1025,19 +1112,38 @@ impl eframe::App for DopamineApp {
                     }
                     let position = self.drive_tabs.position(ctx, time, selected);
                     if let Some(index) = hovered_drive {
-                        painter.rect_filled(tab_rect(index as f32), 6, Color32::from_white_alpha(12));
+                        painter.rect_filled(
+                            tab_rect(index as f32),
+                            CornerRadius::same(11),
+                            Color32::from_white_alpha(14),
+                        );
                     }
                     if position < count as f32 {
-                        painter.rect_filled(tab_rect(position), 6, Color32::from_rgb(0x36, 0x38, 0x3B));
+                        let thumb_rect = tab_rect(position);
+                        painter.rect_filled(
+                            thumb_rect.translate(vec2(0.0, 1.0)),
+                            CornerRadius::same(11),
+                            Color32::from_black_alpha(64),
+                        );
+                        let thumb_fill = Color32::from_rgb(0x3A, 0x3A, 0x3C)
+                            .blend(Color32::from_white_alpha(28));
+                        clean_button::paint_glass_pill(
+                            painter,
+                            thumb_rect,
+                            thumb_fill,
+                            Color32::from_white_alpha(56),
+                            0.30,
+                            1.0,
+                        );
                     }
                     for (index, drive) in self.drives.iter().enumerate() {
                         let base = if hovered_drive == Some(index) {
-                            Color32::from_rgb(0xB8, 0xBC, 0xC2)
+                            Color32::from_rgb(0xD8, 0xDA, 0xDF)
                         } else {
-                            Color32::from_rgb(0x7C, 0x80, 0x87)
+                            SECONDARY_LABEL
                         };
                         let proximity = (1.0 - (position - index as f32).abs()).max(0.0);
-                        let color = base.lerp_to_gamma(Color32::from_rgb(0xF3, 0xF4, 0xF6), proximity);
+                        let color = base.lerp_to_gamma(Color32::WHITE, proximity);
                         painter.text(
                             tab_rect(index as f32).center(),
                             Align2::CENTER_CENTER,
@@ -1165,7 +1271,7 @@ impl eframe::App for DopamineApp {
                         f.layout_no_wrap(
                             cat.label().to_string(),
                             bold_font(12.5),
-                            Color32::from_rgb(0xF3, 0xF4, 0xF6).gamma_multiply(sub_ease),
+                            Color32::WHITE.gamma_multiply(sub_ease),
                         )
                     });
                     let nw = name_g.size().x;
@@ -1176,7 +1282,7 @@ impl eframe::App for DopamineApp {
                         f.layout_no_wrap(
                             format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
                             reg_font(12.3),
-                            Color32::from_rgb(0x9A, 0x9D, 0xA2).gamma_multiply(sub_ease),
+                            SECONDARY_LABEL.gamma_multiply(sub_ease),
                         )
                     });
                     let sw = size_g.size().x;
@@ -1205,13 +1311,13 @@ impl eframe::App for DopamineApp {
                         Align2::LEFT_TOP,
                         clipped,
                         reg_font(12.0),
-                        Color32::from_rgb(0x78, 0x7B, 0x81).gamma_multiply(sub_ease),
+                        SECONDARY_LABEL.gamma_multiply(sub_ease),
                     );
 
                     if show_open {
                         let open_rect = Rect::from_min_size(
-                            pos2(max_sub_x - 62.0, sub_cy - 10.5),
-                            vec2(62.0, 21.0),
+                            pos2(max_sub_x - 62.0, sub_cy - 11.0),
+                            vec2(62.0, 22.0),
                         );
                         let open_alpha = sub_ease.min(tabs.pinned[cat.index()]);
                         let open_resp = ui.interact(
@@ -1219,19 +1325,24 @@ impl eframe::App for DopamineApp {
                             ui.id().with("open_trash_btn"),
                             if storage_active && open_alpha >= 0.5 { Sense::click() } else { Sense::hover() },
                         );
-                        let bg_a = if open_resp.hovered() { 34 } else { 18 };
+                        let hot = open_resp.hovered() || open_resp.has_focus();
                         if open_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        painter.rect_filled(
+                        let open_base = TERTIARY_FILL.blend(Color32::from_white_alpha(if hot { 24 } else { 0 }));
+                        let open_rim = Color32::from_white_alpha(if hot { 52 } else { 32 });
+                        clean_button::paint_glass_pill(
+                            painter,
                             open_rect,
-                            CornerRadius::same(6),
-                            Color32::from_white_alpha(bg_a).gamma_multiply(open_alpha),
+                            open_base,
+                            open_rim,
+                            if hot { 0.26 } else { 0.18 },
+                            open_alpha,
                         );
-                        let open_col = if open_resp.hovered() {
-                            Color32::from_rgb(0xF3, 0xF4, 0xF6)
+                        let open_col = if hot {
+                            Color32::WHITE
                         } else {
-                            Color32::from_rgb(0xB8, 0xBC, 0xC2)
+                            SECONDARY_LABEL
                         }.gamma_multiply(open_alpha);
                         painter.text(
                             pos2(open_rect.left() + 9.0, open_rect.center().y),
@@ -1257,7 +1368,7 @@ impl eframe::App for DopamineApp {
                         painter,
                         pos2(left_x + 7.0, sub_y + 7.5),
                         13.0,
-                        Color32::from_rgb(0x4A, 0xDE, 0x80).gamma_multiply(sub_ease),
+                        SYSTEM_GREEN.gamma_multiply(sub_ease),
                     );
                     let freed_text = match (freed > 0, self.last_cleared_registry > 0, self.last_dism_cleaned) {
                         (true, true, true) => format!(
@@ -1286,7 +1397,7 @@ impl eframe::App for DopamineApp {
                         f.layout_no_wrap(
                             freed_text,
                             bold_font(12.5),
-                            Color32::from_rgb(0xD8, 0xDA, 0xDF).gamma_multiply(sub_ease),
+                            Color32::WHITE.gamma_multiply(sub_ease),
                         )
                     });
                     let fw = freed_g.size().x;
@@ -1299,7 +1410,7 @@ impl eframe::App for DopamineApp {
                             format_gb(self.display_free_f.round().max(0.0) as u64)
                         ),
                         reg_font(12.5),
-                        Color32::from_rgb(0x8C, 0x8F, 0x94).gamma_multiply(sub_ease),
+                        SECONDARY_LABEL.gamma_multiply(sub_ease),
                     );
                 } else {
                     painter.text(
@@ -1310,7 +1421,7 @@ impl eframe::App for DopamineApp {
                             format_gb(self.display_free_f.round().max(0.0) as u64)
                         ),
                         reg_font(12.5),
-                        Color32::from_rgb(0x8E, 0x91, 0x97).gamma_multiply(sub_ease),
+                        SECONDARY_LABEL.gamma_multiply(sub_ease),
                     );
                 }
 
@@ -1322,13 +1433,13 @@ impl eframe::App for DopamineApp {
                     let icon_r = Rect::from_min_size(pos2(x, center_y - 7.5), vec2(15.0, 15.0));
                     let focus = self.bar.focus(cat);
                     let highlight = tabs.highlight[cat.index()];
-                    let name_col = Color32::from_rgb(0xD0, 0xD2, 0xD6)
-                        .blend(Color32::from_rgb(0xF3, 0xF4, 0xF6).gamma_multiply(highlight))
+                    let name_col = Color32::from_rgb(0xEB, 0xEB, 0xF5)
+                        .lerp_to_gamma(Color32::WHITE, highlight)
                         .gamma_multiply(focus);
-                    let size_col = Color32::from_rgb(0x8C, 0x8F, 0x94)
-                        .blend(Color32::from_rgb(0xE5, 0xE7, 0xEB).gamma_multiply(highlight))
+                    let size_col = SECONDARY_LABEL
+                        .lerp_to_gamma(Color32::WHITE, highlight)
                         .gamma_multiply(focus)
-                        .blend(cat.color().gamma_multiply(self.bar.release_strength(cat)));
+                        .blend(category_color(cat).gamma_multiply(self.bar.release_strength(cat)));
                     let name = painter.layout_no_wrap(cat.label().to_owned(), bold_font(12.2), name_col);
                     let size = painter.layout_no_wrap(
                         format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
@@ -1389,7 +1500,6 @@ impl eframe::App for DopamineApp {
             || bar_animating
             || ui_animating
             || self.bar.has_active_effects()
-            || self.active_focus().is_some()
         {
             ctx.request_repaint();
         }
@@ -1406,8 +1516,8 @@ impl DopamineApp {
         if t < 1.0 {
             let painter = ui.painter();
             let cover = 1.0 - (1.0 - t).powi(2);
-            let body = Color32::from_rgb(0x20, 0x22, 0x24).gamma_multiply(cover);
-            let bottom = Color32::from_rgb(0x1C, 0x1E, 0x20).gamma_multiply(cover);
+            let body = CARD_BG.gamma_multiply(cover);
+            let bottom = FOOTER_BG.gamma_multiply(cover);
             let body_rect = Rect::from_min_max(
                 card.min + vec2(2.0, 16.0),
                 footer.right_top() - vec2(2.0, 1.0),
@@ -1540,7 +1650,7 @@ impl DopamineApp {
                 Align2::LEFT_TOP,
                 clipped,
                 reg_font(12.2),
-                Color32::from_rgb(0x6E, 0x71, 0x76).gamma_multiply(alpha),
+                SECONDARY_LABEL.gamma_multiply(alpha),
             );
         }
     }
@@ -1565,8 +1675,17 @@ fn drive_menu(
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
     let painter = ui.painter();
-    let ink = if enabled { Color32::from_gray(224) } else { Color32::from_gray(135) };
-    painter.rect_filled(rect, 7, Color32::from_white_alpha(if hot { 35 } else { 22 }));
+    let ink = if enabled { Color32::WHITE } else { TERTIARY_LABEL };
+    let base = TERTIARY_FILL.blend(Color32::from_white_alpha(if hot { 24 } else { 0 }));
+    let rim = Color32::from_white_alpha(if hot { 52 } else { 30 });
+    clean_button::paint_glass_pill(
+        painter,
+        rect,
+        base,
+        rim,
+        if hot { 0.24 } else { 0.16 },
+        if enabled { 1.0 } else { 0.45 },
+    );
     painter.text(rect.center() - vec2(7.0, 0.0), Align2::CENTER_CENTER,
         selected.trim_end_matches('\\'), bold_font(12.0), ink);
     let tip = rect.center() + vec2(12.0, 2.0);
@@ -1608,16 +1727,40 @@ fn close_button(ui: &egui::Ui, window: Rect) {
     let response = ui.interact(rect, ui.id().with("close_btn"), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
     let hovered = response.hovered();
-    if hovered || response.has_focus() || ui.rect_contains_pointer(window) {
+    let focused = response.has_focus();
+    if hovered || focused || ui.rect_contains_pointer(window) {
         let painter = ui.painter();
+        let down = response.is_pointer_button_down_on();
+        let draw_rect = if down {
+            Rect::from_center_size(rect.center(), rect.size() * 0.94)
+        } else {
+            rect
+        };
+        let base = if hovered {
+            Color32::from_white_alpha(38)
+        } else {
+            Color32::from_white_alpha(16)
+        };
+        let rim = if hovered {
+            Color32::from_white_alpha(56)
+        } else {
+            Color32::from_white_alpha(26)
+        };
+        clean_button::paint_glass_pill(
+            painter,
+            draw_rect,
+            base,
+            rim,
+            if hovered && !down { 0.28 } else { 0.14 },
+            1.0,
+        );
         let color = if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            painter.circle_filled(rect.center(), 12.0, Color32::from_white_alpha(18));
-            Color32::from_rgb(0xF3, 0xF4, 0xF6)
+            Color32::WHITE
         } else {
-            Color32::from_rgb(0x6E, 0x71, 0x76)
+            SECONDARY_LABEL
         };
-        draw_close_icon(painter, rect.center(), 10.5, color);
+        draw_close_icon(painter, draw_rect.center(), 10.5, color);
     }
     if response.clicked() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1634,52 +1777,112 @@ fn paint_immutable_badge(
     let text_col = if solid {
         SELECTED_INK
     } else {
-        Color32::from_rgb(0xFC, 0xA5, 0xA5).gamma_multiply(alpha)
+        SYSTEM_RED.lerp_to_gamma(Color32::WHITE, 0.35).gamma_multiply(alpha)
     };
     let g = painter.layout_no_wrap("Immutable".to_string(), bold_font(font_size), text_col);
-    let w = g.size().x + 8.0;
-    let h = g.size().y + 3.0;
+    let w = g.size().x + 10.0;
+    let h = (g.size().y + 4.0).max(16.0);
     let r = Rect::from_min_size(pos2(left_center.x, left_center.y - h * 0.5), vec2(w, h));
     if !solid {
-        let red = Category::SystemData.color();
-        painter.rect_filled(r, 4, red.gamma_multiply(44.0 / 255.0 * alpha));
+        let radius = CornerRadius::same((h * 0.5).round() as u8);
+        painter.rect_filled(r, radius, SYSTEM_RED.gamma_multiply(0.16 * alpha));
         painter.rect_stroke(
             r,
-            4,
-            Stroke::new(1.0_f32, red.gamma_multiply(130.0 / 255.0 * alpha)),
+            radius,
+            Stroke::new(1.0_f32, SYSTEM_RED.gamma_multiply(0.38 * alpha)),
             egui::StrokeKind::Inside,
         );
     }
     painter.galley(
-        pos2(r.left() + 4.0, r.center().y - g.size().y * 0.5),
+        pos2(r.left() + 5.0, r.center().y - g.size().y * 0.5),
         g,
         Color32::WHITE,
     );
     w
 }
 
-fn fit_text_with_ellipsis(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
-    let full_w = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x);
-    if full_w <= max_width {
-        return text.to_string();
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0;
-    let mut hi = chars.len();
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn fit_text_with_ellipsis(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let full_galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE));
+    if full_galley.size().x <= max_width {
+        return text.to_owned();
+    }
+    if max_width <= 0.0 {
+        return "...".to_owned();
+    }
+    let ell_w = ui.fonts(|f| {
+        f.layout_no_wrap("...".to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let budget = max_width - ell_w;
+    if budget <= 0.0 {
+        return "...".to_owned();
+    }
+    if let Some(row) = full_galley.rows.first() {
+        if row.glyphs.len() == text.chars().count() {
+            let mut cut_byte = 0usize;
+            for ((byte_idx, ch), glyph) in text.char_indices().zip(row.glyphs.iter()) {
+                if glyph.pos.x + glyph.advance_width > budget {
+                    break;
+                }
+                cut_byte = byte_idx + ch.len_utf8();
+            }
+            if cut_byte >= text.len() {
+                return text.to_owned();
+            }
+            if cut_byte == 0 {
+                return "...".to_owned();
+            }
+            let mut out = String::with_capacity(cut_byte + 3);
+            out.push_str(&text[..cut_byte]);
+            out.push_str("...");
+            return out;
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = text.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let candidate: String = chars[..mid].iter().collect::<String>() + "...";
+        let raw = lo + (hi - lo).div_ceil(2);
+        let mut mid = floor_char_boundary(text, raw);
+        if mid == lo {
+            mid = ceil_char_boundary(text, raw);
+        }
+        let mut candidate = String::with_capacity(mid + 3);
+        candidate.push_str(&text[..mid]);
+        candidate.push_str("...");
         let w = ui.fonts(|f| f.layout_no_wrap(candidate, font.clone(), Color32::WHITE).size().x);
         if w <= max_width {
             lo = mid;
         } else {
-            hi = mid - 1;
+            hi = floor_char_boundary(text, mid.saturating_sub(1));
         }
     }
     if lo == 0 {
-        "...".to_string()
+        "...".to_owned()
     } else {
-        chars[..lo].iter().collect::<String>() + "..."
+        let mut out = String::with_capacity(lo + 3);
+        out.push_str(&text[..lo]);
+        out.push_str("...");
+        out
     }
 }
 
@@ -1712,5 +1915,18 @@ mod tests {
         assert!(!parsed_bad.deep_mode);
         assert_eq!(parsed_bad.drive, None);
         assert_eq!(parsed_bad.auto_clear, None);
+    }
+
+    #[test]
+    fn char_boundary_helpers_handle_multibyte_utf8() {
+        let s = "a·😀b";
+        // 'a' (0..1), '·' (1..3), '😀' (3..7), 'b' (7..8)
+        assert_eq!(floor_char_boundary(s, 0), 0);
+        assert_eq!(floor_char_boundary(s, 2), 1);
+        assert_eq!(floor_char_boundary(s, 5), 3);
+        assert_eq!(floor_char_boundary(s, 99), s.len());
+        assert_eq!(ceil_char_boundary(s, 2), 3);
+        assert_eq!(ceil_char_boundary(s, 4), 7);
+        assert_eq!(ceil_char_boundary(s, 99), s.len());
     }
 }
