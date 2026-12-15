@@ -44,7 +44,6 @@ const PAD_X: f32 = 28.0;
 const SELECTED_INK: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x11);
 const CARD_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 const FOOTER_BG: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
-const SEPARATOR: Color32 = Color32::from_rgba_premultiplied(50, 50, 53, 153);
 const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
 const TERTIARY_LABEL: Color32 = Color32::from_rgba_premultiplied(71, 71, 74, 77);
 const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
@@ -97,22 +96,6 @@ fn paint_category(
             pill_r,
             category_color(slot).lerp_to_gamma(Color32::WHITE, tint),
         );
-        if revealed.width() > 20.0 {
-            let spec = painter.with_clip_rect(revealed);
-            spec.line_segment(
-                [
-                    pos2(rect.left() + 10.0, rect.top() + 1.0),
-                    pos2(rect.right() - 10.0, rect.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.22 * amount)),
-            );
-            spec.rect_stroke(
-                rect,
-                pill_r,
-                Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.16 * amount)),
-                egui::StrokeKind::Inside,
-            );
-        }
         draw(&painter.with_clip_rect(revealed), true);
     }
 }
@@ -955,13 +938,6 @@ impl eframe::App for DopamineApp {
                     CornerRadius::same(CARD_RADIUS as u8),
                     CARD_BG,
                 );
-                painter.line_segment(
-                    [
-                        pos2(card.left() + CARD_RADIUS, card.top() + 1.0),
-                        pos2(card.right() - CARD_RADIUS, card.top() + 1.0),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(22)),
-                );
 
                 let footer_h = 64.0;
                 let footer_rect = Rect::from_min_max(
@@ -980,19 +956,12 @@ impl eframe::App for DopamineApp {
                 );
                 painter.line_segment(
                     [footer_rect.left_top(), footer_rect.right_top()],
-                    Stroke::new(1.0_f32, SEPARATOR),
-                );
-                painter.line_segment(
-                    [
-                        pos2(footer_rect.left() + 1.0, footer_rect.top() + 1.0),
-                        pos2(footer_rect.right() - 1.0, footer_rect.top() + 1.0),
-                    ],
                     Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
                 );
                 painter.rect_stroke(
                     card,
                     CornerRadius::same(CARD_RADIUS as u8),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(12)),
                     egui::StrokeKind::Inside,
                 );
 

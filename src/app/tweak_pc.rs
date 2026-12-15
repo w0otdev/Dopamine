@@ -37,7 +37,7 @@ fn tertiary_label() -> Color32 {
 
 #[inline]
 fn separator_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(0x54, 0x54, 0x58, 153)
+    Color32::from_white_alpha(15)
 }
 
 #[inline]
@@ -306,8 +306,8 @@ impl Page {
         );
         if self.view == View::Home && self.search.trim().is_empty() {
             let overview_bounds = Rect::from_min_max(
-                card.min + vec2(PAD_X - 4.0, 64.0),
-                footer.right_top() - vec2(PAD_X - 4.0, 10.0),
+                card.min + vec2(PAD_X, 66.0),
+                footer.right_top() - vec2(PAD_X, 12.0),
             );
             if let Some(i) = overview::show(&pane, overview_bounds.translate(offset), &self.rows) {
                 self.view = View::Section(i);
@@ -714,18 +714,6 @@ fn press_rect(rect: Rect, press: f32) -> Rect {
     )
 }
 
-fn paint_top_specular(painter: &egui::Painter, rect: Rect, radius: f32, alpha: u8) {
-    if alpha > 0 && rect.width() > radius * 2.0 + 2.0 {
-        painter.line_segment(
-            [
-                pos2(rect.left() + radius, rect.top() + 1.0),
-                pos2(rect.right() - radius, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, Color32::from_white_alpha(alpha)),
-        );
-    }
-}
-
 pub(super) fn paint_glass_capsule(
     ui: &egui::Ui,
     rect: Rect,
@@ -767,7 +755,7 @@ fn grouped_platter_shape(rect: Rect) -> egui::Shape {
         egui::Shape::rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(10)),
             egui::StrokeKind::Inside,
         ),
     ])

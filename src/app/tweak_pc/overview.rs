@@ -1,7 +1,6 @@
 use super::{
-    bold_font, fit_text_with_ellipsis, motion, muted_ink, paint_capsule_badge, paint_top_specular,
-    reg_font, sub_bold_font, Group, Row, AMBER, BLUE, GREEN, RED, SURFACE_ELEVATED,
-    SURFACE_GROUPED, WHITE,
+    bold_font, fit_text_with_ellipsis, motion, muted_ink, reg_font, Group, Row, AMBER, BLUE, GREEN,
+    RED, SURFACE_GROUPED, WHITE,
 };
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
 
@@ -72,13 +71,33 @@ pub(super) const SECTIONS: [Section; 9] = [
 ];
 
 pub(super) fn show(ui: &Ui, bounds: Rect, rows: &[Row]) -> Option<usize> {
+    let p = ui.painter();
+    p.rect_filled(bounds, 14.0, SURFACE_GROUPED);
+    p.rect_stroke(
+        bounds,
+        14.0,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(10)),
+        egui::StrokeKind::Inside,
+    );
+
     let cell = bounds.size() / 3.0;
+    let sep = Stroke::new(1.0_f32, Color32::from_white_alpha(13));
+    for row_idx in 1..3 {
+        let y = bounds.top() + row_idx as f32 * cell.y;
+        p.hline(bounds.left() + 14.0..=bounds.right() - 14.0, y, sep);
+    }
+    for col_idx in 1..3 {
+        let x = bounds.left() + col_idx as f32 * cell.x;
+        p.vline(x, bounds.top() + 14.0..=bounds.bottom() - 14.0, sep);
+    }
+
     let mut clicked = None;
     for (index, section) in SECTIONS.iter().enumerate() {
         let origin = bounds.min + vec2((index % 3) as f32 * cell.x, (index / 3) as f32 * cell.y);
-        let rect = Rect::from_min_size(origin, cell).shrink2(vec2(4.0, 4.0));
+        let cell_rect = Rect::from_min_size(origin, cell);
+        let rect = cell_rect.shrink2(vec2(5.0, 5.0));
         let response = ui
-            .interact(rect, ui.id().with(("section", index)), Sense::click())
+            .interact(cell_rect, ui.id().with(("section", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, section.label)
@@ -110,85 +129,62 @@ pub(super) fn show(ui: &Ui, bounds: Rect, rows: &[Row]) -> Option<usize> {
             response.id.with("press"),
             response.is_pointer_button_down_on(),
         );
-        let p = ui.painter();
         let accent = SECTION_ACCENTS[index];
-        let scale = 1.0 - 0.025 * press;
-        let card = Rect::from_center_size(
-            rect.center() + vec2(0.0, 0.8 * press),
-            rect.size() * scale,
-        );
-        let card_fill = SURFACE_GROUPED
-            .lerp_to_gamma(SURFACE_ELEVATED, hover * 0.85)
-            .blend(accent.gamma_multiply(0.08 * hover));
-        let card_rim = if response.has_focus() {
-            BLUE.gamma_multiply(0.85)
-        } else {
-            Color32::from_white_alpha(20)
-                .lerp_to_gamma(accent.gamma_multiply(0.32), hover * 0.75)
-        };
-        p.rect_filled(card, 12.0, card_fill);
-        p.rect_stroke(
-            card,
-            12.0,
-            Stroke::new(if response.has_focus() { 1.5_f32 } else { 1.0_f32 }, card_rim),
-            egui::StrokeKind::Inside,
-        );
-        paint_top_specular(p, card, 12.0, (22.0 + 14.0 * hover - 12.0 * press) as u8);
+        let wash_alpha = (14.0 * hover + 10.0 * press) as u8;
+        if wash_alpha > 0 {
+            p.rect_filled(rect, 10.0, Color32::from_white_alpha(wash_alpha));
+        }
+        if response.has_focus() {
+            p.rect_stroke(
+                rect,
+                10.0,
+                Stroke::new(1.5_f32, BLUE.gamma_multiply(0.85)),
+                egui::StrokeKind::Inside,
+            );
+        }
 
-        let center = card.left_center();
-        let symbol = center + vec2(26.0 * scale, 0.0);
-        let badge_rect = Rect::from_center_size(symbol, egui::Vec2::splat((32.0 + hover * 1.5) * scale));
+        let center = rect.left_center();
+        let symbol = center + vec2(23.0, 0.0);
+        let badge_rect = Rect::from_center_size(symbol, egui::Vec2::splat(28.0));
         p.rect_filled(
             badge_rect,
-            8.0,
-            accent.gamma_multiply(0.18 + 0.08 * hover),
-        );
-        p.rect_stroke(
-            badge_rect,
-            8.0,
-            Stroke::new(1.0_f32, accent.gamma_multiply(0.28 + 0.12 * hover)),
-            egui::StrokeKind::Inside,
+            7.5,
+            accent.gamma_multiply(0.15 + 0.06 * hover),
         );
         icon(
             p,
             symbol,
             section.groups[0],
-            accent.lerp_to_gamma(WHITE, 0.22),
+            accent.lerp_to_gamma(WHITE, 0.16),
         );
-        let x = card.left() + 52.0 * scale;
-        let right = card.right() - 10.0 * scale;
-        let (pill_ink, pill_fill, pill_rim) = if selected > 0 {
-            (
-                accent.lerp_to_gamma(WHITE, 0.35),
-                accent.gamma_multiply(0.18),
-                accent.gamma_multiply(0.35),
-            )
+        let x = rect.left() + 47.0;
+        let right = rect.right() - 10.0;
+        let count_col = if selected > 0 {
+            accent.lerp_to_gamma(WHITE, 0.25)
         } else {
-            (muted_ink(), Color32::from_white_alpha(18), Color32::TRANSPARENT)
+            Color32::from_rgb(0x78, 0x78, 0x80)
         };
-        let badge = paint_capsule_badge(
-            p,
-            pos2(right, center.y - 10.0 * scale),
-            &count,
-            sub_bold_font(11.0 * scale),
-            pill_ink,
-            pill_fill,
-            pill_rim,
+        let num_rect = p.text(
+            pos2(right, center.y - 10.0),
+            Align2::RIGHT_CENTER,
+            count,
+            reg_font(12.0),
+            count_col,
         );
-        let title_font = bold_font(13.3 * scale);
+        let title_font = bold_font(13.2);
         let title =
-            fit_text_with_ellipsis(ui, section.label, title_font.clone(), badge.left() - x - 6.0);
+            fit_text_with_ellipsis(ui, section.label, title_font.clone(), num_rect.left() - x - 6.0);
         p.text(
-            pos2(x, center.y - 10.0 * scale),
+            pos2(x, center.y - 10.0),
             Align2::LEFT_CENTER,
             title,
             title_font,
-            WHITE,
+            Color32::from_rgb(0xF5, 0xF5, 0xF7),
         );
-        let hint_font = reg_font(11.8 * scale);
+        let hint_font = reg_font(11.8);
         let hint = fit_text_with_ellipsis(ui, section.hint, hint_font.clone(), right - x);
         p.text(
-            pos2(x, center.y + 10.5 * scale),
+            pos2(x, center.y + 10.0),
             Align2::LEFT_CENTER,
             hint,
             hint_font,

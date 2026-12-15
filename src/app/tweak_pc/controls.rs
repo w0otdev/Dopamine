@@ -1,7 +1,7 @@
 use super::{
     apply_glass_widget_visuals, bold_font, fit_text_with_ellipsis, motion, muted_ink,
-    paint_capsule_badge, paint_top_specular, reg_font, separator_color, sub_bold_font,
-    system_fill, tertiary_fill, tertiary_label, AMBER, BLUE, GREEN, RED, SYSTEM_GRAY2, WHITE,
+    paint_capsule_badge, reg_font, separator_color, sub_bold_font, system_fill, tertiary_fill,
+    tertiary_label, AMBER, BLUE, GREEN, RED, SYSTEM_GRAY2, WHITE,
 };
 use crate::icons::{draw_check_icon, draw_close_icon};
 use crate::tweaks::{Pick, Risk, Row};
@@ -47,7 +47,7 @@ fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool, hovered:
     p.rect_stroke(
         track,
         12.0,
-        Stroke::new(1.0_f32, Color32::from_white_alpha(if hovered { 40 } else { 24 })),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(if hovered { 18 } else { 10 })),
         egui::StrokeKind::Inside,
     );
 
@@ -123,7 +123,6 @@ fn checkbox(ui: &Ui, center: Pos2, amount: f32, hover: f32) {
         egui::StrokeKind::Inside,
     );
     if amount > 0.0 {
-        paint_top_specular(p, rect, 5.5, (52.0 * amount) as u8);
         draw_check_icon(
             p,
             center,
@@ -256,8 +255,8 @@ pub(super) fn setting(
             label,
             sub_bold_font(10.8),
             ink,
-            ink.gamma_multiply(0.16),
-            ink.gamma_multiply(0.35),
+            ink.gamma_multiply(0.14),
+            Color32::TRANSPARENT,
         );
         title_width -= badge.width() + 8.;
     }
