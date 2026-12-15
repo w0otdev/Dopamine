@@ -33,7 +33,7 @@ fn windows_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
-fn system_command(name: &str) -> Command {
+pub(super) fn system_command(name: &str) -> Command {
     let directory = windows_dir().join("System32");
     let mut command = Command::new(directory.join(name));
     command
@@ -42,7 +42,7 @@ fn system_command(name: &str) -> Command {
     command
 }
 
-fn run(command: &mut Command) -> io::Result<String> {
+pub(super) fn run(command: &mut Command) -> io::Result<String> {
     let output = command.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if output.status.success() {

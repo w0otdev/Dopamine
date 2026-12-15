@@ -1,12 +1,12 @@
 use super::{
-    apply_glass_widget_visuals, back_button, bold_font, button, fit_text_with_ellipsis,
-    grouped_platter_shape, last_toolbar_action, motion, muted_ink, paint_glass_capsule,
-    primary_button, refresh_button, reg_font, separator_color, sub_bold_font,
+    apply_glass_widget_visuals, back_button, bold_font, button, combo_chevron, fit_text_with_ellipsis,
+    last_toolbar_action, motion, muted_ink, paint_glass_capsule,
+    primary_button, refresh_button, reg_font, sub_bold_font,
     tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
 };
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::tweaks::advanced::{plans, Plan, Profile, Row, Source, Values};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Ui};
 use std::borrow::Cow;
 use std::io;
 
@@ -90,21 +90,21 @@ impl Editor {
                 label: self.profile.groups[0].label,
                 width: 102.0,
                 enabled: true,
-                dot: self.profile.groups[0].changed(),
+                changed: self.profile.groups[0].changed(),
                 tooltip: None,
             },
             Segment {
                 label: self.profile.groups[1].label,
                 width: 132.0,
                 enabled: true,
-                dot: self.profile.groups[1].changed(),
+                changed: self.profile.groups[1].changed(),
                 tooltip: None,
             },
             Segment {
                 label: self.profile.groups[2].label,
                 width: 88.0,
                 enabled: true,
-                dot: self.profile.groups[2].changed(),
+                changed: self.profile.groups[2].changed(),
                 tooltip: None,
             },
         ];
@@ -128,7 +128,7 @@ impl Editor {
                 label: "Plugged in",
                 width: 92.0,
                 enabled: !dirty || self.source == Source::PluggedIn,
-                dot: false,
+                changed: false,
                 tooltip: (dirty && self.source != Source::PluggedIn)
                     .then_some("Apply or discard changes before switching power source."),
             },
@@ -136,7 +136,7 @@ impl Editor {
                 label: "Battery",
                 width: 78.0,
                 enabled: !dirty || self.source == Source::Battery,
-                dot: false,
+                changed: false,
                 tooltip: (dirty && self.source != Source::Battery)
                     .then_some("Apply or discard changes before switching power source."),
             },
@@ -162,17 +162,12 @@ impl Editor {
         let rows = &mut self.profile.groups[self.tab].rows;
         let list_top = top + 106.0;
         let row_h = 68.0;
-        let platter = Rect::from_min_size(
-            pos2(left, list_top),
-            vec2(right - left, rows.len() as f32 * row_h),
-        );
-        ui.painter().add(grouped_platter_shape(platter));
         for (index, row) in rows.iter_mut().enumerate() {
             let bounds = Rect::from_min_size(
                 pos2(left, list_top + index as f32 * row_h),
                 vec2(right - left, row_h),
             );
-            if edit_row(ui, bounds, row, index == 0) {
+            if edit_row(ui, bounds, row) {
                 self.notice = None;
                 ui.ctx().request_repaint();
             }
@@ -311,7 +306,7 @@ struct Segment<'a> {
     label: &'a str,
     width: f32,
     enabled: bool,
-    dot: bool,
+    changed: bool,
     tooltip: Option<&'a str>,
 }
 
@@ -429,21 +424,15 @@ fn segmented_control(
         } else {
             muted_ink().lerp_to_gamma(WHITE, proximity)
         };
-        let text_offset = if seg.dot { -4.0 } else { 0.0 };
+        // Tabs with unsaved edits use the selection blue instead of a dot.
+        let ink = if seg.enabled && seg.changed { ink.lerp_to_gamma(BLUE, 0.85) } else { ink };
         p.text(
-            seg_rects[index].center() + vec2(text_offset, 0.0),
+            seg_rects[index].center(),
             Align2::CENTER_CENTER,
             seg.label,
             sub_bold_font(12.2),
             ink,
         );
-        if seg.dot {
-            p.circle_filled(
-                pos2(seg_rects[index].right() - 8.5, seg_rects[index].center().y),
-                2.5,
-                BLUE,
-            );
-        }
     }
     clicked
 }
@@ -461,7 +450,7 @@ fn control_ui(ui: &mut Ui, label: &str, rect: Rect, corner_radius: u8) -> Ui {
     child
 }
 
-fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, is_first: bool) -> bool {
+fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
     let setting = row.setting;
     let y = rect.center().y;
     let x = rect.left() + 16.0;
@@ -469,13 +458,6 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, is_first: bool) -> bool {
     let control = Rect::from_min_size(pos2(right - 278.0, y - 14.0), vec2(196.0, 28.0));
     let width = control.left() - x - 10.0;
     let painter = ui.painter();
-    if !is_first {
-        painter.hline(
-            x..=right,
-            rect.top(),
-            Stroke::new(1.0_f32, separator_color()),
-        );
-    }
     painter.text(
         pos2(x, y - 17.0),
         Align2::LEFT_CENTER,
@@ -529,11 +511,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, is_first: bool) -> bool {
     }
     if values.changed() {
         color = BLUE;
-        painter.rect_filled(
-            Rect::from_center_size(pos2(rect.left() + 6.0, y), vec2(2.5, 34.0)),
-            1.25,
-            BLUE,
-        );
+        painter.rect_filled(rect.shrink2(vec2(4.0, 2.0)), 10.0, Color32::from_white_alpha(10));
     }
     let clipped = fit_text_with_ellipsis(ui, &status, sub_bold_font(11.5), width);
     let bounds = painter.text(
@@ -564,6 +542,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, is_first: bool) -> bool {
         egui::ComboBox::from_id_salt(setting.label)
             .selected_text(setting.display(values.draft))
             .width(control.width())
+            .icon(|ui, r, v, open, _| combo_chevron(ui, r, v, open))
             .truncate()
             .show_ui(&mut child, |ui| {
                 for (index, label) in setting.choices.iter().enumerate() {

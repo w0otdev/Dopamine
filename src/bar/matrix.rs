@@ -242,6 +242,7 @@ impl Phosphor {
         seed: usize,
         time: f32,
         pulse_amp: f32,
+        width: f32,
     ) -> f32 {
         const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
         let x = (fraction * 4.0 - 0.5).clamp(0.0, 3.0);
@@ -255,6 +256,8 @@ impl Phosphor {
         };
         let top = sample(iy);
         let mut level = top + (sample(iy + 1) - top) * (y - iy as f32);
+        // Narrow panels flatten to a uniform fill so they span the full bar height.
+        level = 7.0 + (level - 7.0) * (width / 8.0).clamp(0.0, 1.0);
         if row == 0 || row + 1 == BAR_ROWS {
             level = 11.0;
         } else if row + 2 == BAR_ROWS {

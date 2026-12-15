@@ -1,6 +1,7 @@
 mod advanced;
 mod controls;
 mod overview;
+mod quick;
 
 use overview::SECTIONS;
 
@@ -10,8 +11,8 @@ use super::{
 };
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::icons::{draw_close_icon, draw_rescan_icon};
-use crate::tweaks::{self, Batch, Group, Pick, Row};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke};
+use crate::tweaks::{self, debloat, Batch, Group, Pick, Row};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Stroke};
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -20,7 +21,6 @@ const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
 const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 const AMBER: Color32 = Color32::from_rgb(255, 159, 10);
 const RED: Color32 = Color32::from_rgb(255, 69, 58);
-const SURFACE_GROUPED: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
 const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2E);
 const SYSTEM_GRAY2: Color32 = Color32::from_rgb(0x63, 0x63, 0x66);
 const SYSTEM_GRAY3: Color32 = Color32::from_rgb(0x48, 0x48, 0x4A);
@@ -32,12 +32,7 @@ fn muted_ink() -> Color32 {
 
 #[inline]
 fn tertiary_label() -> Color32 {
-    Color32::from_rgba_unmultiplied(0xEB, 0xEB, 0xF5, 77)
-}
-
-#[inline]
-fn separator_color() -> Color32 {
-    Color32::from_white_alpha(15)
+    Color32::from_rgba_unmultiplied(0xEB, 0xEB, 0xF5, 115)
 }
 
 #[inline]
@@ -52,6 +47,7 @@ fn tertiary_fill() -> Color32 {
 
 enum Update {
     Progress(usize, usize),
+    Apps,
     Ready(Vec<Row>, Option<(String, Color32)>),
 }
 
@@ -110,6 +106,11 @@ pub(super) struct Page {
     pending: String,
     notice: Option<(String, Color32)>,
     reveal: motion::Transition,
+    // Quick Dopamine dialog answers: (keep Bing, keep Office).
+    quick: Option<(bool, bool)>,
+    // Last answers, so the dialog can fade out after closing.
+    quick_last: (bool, bool),
+    removing: bool,
 }
 
 impl Page {
@@ -125,8 +126,11 @@ impl Page {
             pending,
             notice: None,
             reveal: motion::Transition::default(),
+            quick: None,
+            quick_last: (true, true),
+            removing: false,
         };
-        page.start(None);
+        page.start(None, Vec::new());
         page
     }
 
@@ -134,13 +138,14 @@ impl Page {
         self.progress.is_some()
     }
 
-    fn start(&mut self, batch: Option<Batch>) {
+    fn start(&mut self, batch: Option<Batch>, apps: Vec<&'static str>) {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.progress = batch.as_ref().map(|_| (0, 0));
+        self.progress = (batch.is_some() || !apps.is_empty()).then_some((0, 0));
+        self.removing = false;
         self.notice = None;
         std::thread::spawn(move || {
-            let notice = batch.map(|batch| {
+            let mut notice = batch.map(|batch| {
                 let restarts = batch.restarts.join(" · ");
                 match batch.apply(|done, total| {
                     let _ = sender.send(Update::Progress(done, total));
@@ -149,6 +154,15 @@ impl Page {
                     Err(error) => (error.to_string(), AMBER),
                 }
             });
+            // A failed batch was rolled back; do not remove apps on top of it.
+            if !apps.is_empty() && notice.as_ref().is_none_or(|(_, color)| *color == GREEN) {
+                let _ = sender.send(Update::Apps);
+                let saved = notice.take().map(|(text, _)| text).unwrap_or_default();
+                notice = Some(match debloat::remove(&apps) {
+                    Ok(count) => (format!("Removed {count} apps. {saved}"), GREEN),
+                    Err(error) => (format!("App removal failed: {error}. {saved}"), AMBER),
+                });
+            }
             let _ = sender.send(Update::Ready(tweaks::load(), notice));
         });
     }
@@ -157,12 +171,14 @@ impl Page {
         while let Some(receiver) = &self.receiver {
             match receiver.try_recv() {
                 Ok(Update::Progress(done, total)) => self.progress = Some((done, total)),
+                Ok(Update::Apps) => self.removing = true,
                 Ok(Update::Ready(rows, notice)) => {
                     self.rows = rows;
                     self.rows.sort_by_key(|row| row.blocked.is_some());
                     self.notice = notice;
                     self.receiver = None;
                     self.progress = None;
+                    self.removing = false;
                     self.reveal.start(time);
                     if !self.pending.is_empty() {
                         self.restore_selection();
@@ -224,7 +240,7 @@ impl Page {
             if row.blocked.is_some() {
                 continue;
             }
-            if value == "u" && row.restorable() {
+            if value == "u" && (row.restorable() || row.revertible()) {
                 row.selected = Some(Pick::Undo);
             } else if let Ok(n) = value.parse::<usize>() {
                 if n < row.options.len() && row.active() != Some(n) && row.group != Group::Legacy {
@@ -246,7 +262,9 @@ impl Page {
         }
         if self.advanced.take().is_some() {
             self.pending = self.selection();
-            self.start(None);
+            self.start(None, Vec::new());
+        } else if self.quick.take().is_some() {
+            return true;
         } else if !self.search.trim().is_empty() {
             self.search.clear();
         } else if self.view != View::Home {
@@ -281,6 +299,7 @@ impl Page {
         if self.receiver.is_some() {
             let mut progress_buf = String::new();
             let (label, fraction) = match self.progress {
+                _ if self.removing => ("Removing preinstalled apps…", 1.0),
                 Some((done, total)) if done < total => {
                     use std::fmt::Write;
                     let _ = write!(progress_buf, "Saving settings  ·  {done} of {total}");
@@ -305,9 +324,16 @@ impl Page {
             footer.right_top() - vec2(PAD_X - 10.0, 10.0),
         );
         if self.view == View::Home && self.search.trim().is_empty() {
+            let quick_rect = Rect::from_min_size(
+                card.min + vec2(PAD_X + 6.0, 70.0),
+                vec2(card.width() - 2.0 * PAD_X - 12.0, 48.0),
+            );
+            if quick::button_big(&pane, quick_rect.translate(offset)) {
+                self.quick = Some((true, true));
+            }
             let overview_bounds = Rect::from_min_max(
-                card.min + vec2(PAD_X, 66.0),
-                footer.right_top() - vec2(PAD_X, 12.0),
+                card.min + vec2(PAD_X, 126.0),
+                footer.right_top() - vec2(PAD_X, 8.0),
             );
             if let Some(i) = overview::show(&pane, overview_bounds.translate(offset), &self.rows) {
                 self.view = View::Section(i);
@@ -319,7 +345,39 @@ impl Page {
             self.list(&mut pane, content, t);
         }
         self.footer(ui, footer, time);
+        let open = motion::control(ui.ctx(), ui.id().with("quick_open"), self.quick.is_some());
+        if open > 0.001 {
+            let mut keep = self.quick.unwrap_or(self.quick_last);
+            let choice = quick::dialog(ui.ctx(), &mut keep, open);
+            if self.quick.is_some() {
+                self.quick_last = keep;
+                match choice {
+                    None => self.quick = Some(keep),
+                    Some(quick::Choice::Cancel) => self.quick = None,
+                    Some(quick::Choice::Confirm) => {
+                        self.quick = None;
+                        self.quick_dopamine(keep);
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
         false
+    }
+
+    fn quick_dopamine(&mut self, (keep_bing, keep_office): (bool, bool)) {
+        let had_selection = self.rows.iter().any(|row| row.selected.is_some());
+        tweaks::select_quick(&mut self.rows, keep_bing);
+        let batch = match Batch::prepare(&self.rows) {
+            Ok(batch) => Some(batch),
+            // Everything is already applied: only the app removal is left to do.
+            Err(_) if !had_selection && self.rows.iter().all(|row| row.selected.is_none()) => None,
+            Err(error) => {
+                self.notice = Some((error.to_string(), AMBER));
+                return;
+            }
+        };
+        self.start(batch, debloat::packages(keep_bing, keep_office));
     }
 
     fn header(&mut self, ui: &mut egui::Ui, card: Rect, time: f64) -> bool {
@@ -348,7 +406,7 @@ impl Page {
                 }
             } else if refresh_button(ui, refresh) {
                 self.pending = self.selection();
-                self.start(None);
+                self.start(None, Vec::new());
             }
         }
 
@@ -396,7 +454,7 @@ impl Page {
                 } else {
                     Color32::from_white_alpha(65)
                 },
-                backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
+                backdrop_a: Color32::from_rgb(0x00, 0x00, 0x00),
                 backdrop_b: Color32::TRANSPARENT,
                 backdrop_split: 0.0,
                 focus: if focused { BLUE } else { Color32::TRANSPARENT },
@@ -411,7 +469,7 @@ impl Page {
         let hint = if self.view == View::Backups {
             "Search backups"
         } else {
-            "Search all settings"
+            "Search all settings  (Ctrl+F)"
         };
         let response = input.put(
             field,
@@ -424,6 +482,9 @@ impl Page {
                         .color(tertiary_label()),
                 ),
         );
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            response.request_focus();
+        }
         let focused_now = response.has_focus();
         if focused_now != self.search_focused {
             self.search_focused = focused_now;
@@ -482,18 +543,11 @@ impl Page {
         scroll.show(&mut pane, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let row_w = ui.available_width() - 10.0;
-            let bg_idx = ui.painter().add(egui::Shape::Noop);
-            let mut group_rect: Option<Rect> = None;
             for (index, row) in self.rows.iter_mut().enumerate() {
                 if !self.view.includes(row, query) {
                     continue;
                 }
                 let (_, rect) = ui.allocate_space(vec2(row_w, 52.0));
-                group_rect = Some(match group_rect {
-                    Some(bounds) => bounds.union(rect),
-                    None => rect,
-                });
-                let is_first = count == 0;
                 count += 1;
                 if ui.is_rect_visible(rect) {
                     let slide = (1.0 - t) * (8.0 + count.min(6) as f32 * 2.0);
@@ -503,17 +557,11 @@ impl Page {
                         index,
                         row,
                         self.view == View::Backups,
-                        is_first,
                     ) {
                         self.notice = None;
                         ui.ctx().request_repaint();
                     }
                 }
-            }
-            if let Some(bounds) = group_rect {
-                let slide = (1.0 - t) * 8.0;
-                let platter = bounds.translate(vec2(slide, 0.0));
-                ui.painter().set(bg_idx, grouped_platter_shape(platter));
             }
         });
         if count == 0 {
@@ -567,7 +615,7 @@ impl Page {
             }
             if apply.clicked() {
                 if let Some(Ok(batch)) = batch {
-                    self.start(Some(batch));
+                    self.start(Some(batch), Vec::new());
                     ui.ctx().request_repaint();
                     return;
                 }
@@ -739,7 +787,7 @@ pub(super) fn paint_glass_capsule(
             tint,
             tint_opacity,
             rim,
-            backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
+            backdrop_a: Color32::from_rgb(0x00, 0x00, 0x00),
             backdrop_b: Color32::TRANSPARENT,
             backdrop_split: 0.0,
             focus,
@@ -748,17 +796,19 @@ pub(super) fn paint_glass_capsule(
     );
 }
 
-fn grouped_platter_shape(rect: Rect) -> egui::Shape {
-    let radius = 12.0_f32;
-    egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(rect, radius, SURFACE_GROUPED),
-        egui::Shape::rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, Color32::from_white_alpha(10)),
-            egui::StrokeKind::Inside,
-        ),
-    ])
+// Thin chevron shared by every dropdown; flips while the menu is open.
+fn combo_chevron(
+    ui: &egui::Ui,
+    r: Rect,
+    _: &egui::style::WidgetVisuals,
+    open: bool,
+) {
+    let c = r.center();
+    let s = if open { -1.0 } else { 1.0 };
+    ui.painter().add(egui::Shape::line(
+        vec![c + vec2(-3.5, -1.8 * s), c + vec2(0., 1.8 * s), c + vec2(3.5, -1.8 * s)],
+        Stroke::new(1.5_f32, muted_ink()),
+    ));
 }
 
 fn apply_glass_widget_visuals(visuals: &mut egui::Visuals, corner_radius: u8) {
@@ -786,43 +836,6 @@ fn apply_glass_widget_visuals(visuals: &mut egui::Visuals, corner_radius: u8) {
         widget.bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0_f32, rim);
     }
-}
-
-fn paint_capsule_badge(
-    painter: &egui::Painter,
-    right_center: Pos2,
-    text: &str,
-    font: egui::FontId,
-    ink: Color32,
-    fill: Color32,
-    rim: Color32,
-) -> Rect {
-    let galley = painter.layout_no_wrap(text.to_owned(), font, ink);
-    let w = (galley.size().x + 14.0).max(22.0);
-    let h = 18.0;
-    let rect = Rect::from_min_size(
-        pos2(right_center.x - w, right_center.y - h * 0.5),
-        vec2(w, h),
-    );
-    let radius = h * 0.5;
-    painter.rect_filled(rect, radius, fill);
-    if rim.a() > 0 {
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, rim),
-            egui::StrokeKind::Inside,
-        );
-    }
-    painter.galley(
-        pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        Color32::WHITE,
-    );
-    rect
 }
 
 fn button(
@@ -925,23 +938,21 @@ fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
     let alpha = if enabled { 1.0 } else { 0.4 };
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
-    let ink = Color32::from_rgb(0x47, 0xA3, 0xFF)
-        .lerp_to_gamma(Color32::from_rgb(0x70, 0xB8, 0xFF), hover)
+    let ink = Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(WHITE, hover)
         .gamma_multiply(alpha);
     let focus = if enabled && response.has_focus() {
         BLUE
     } else {
         Color32::TRANSPARENT
     };
-    let tint = Color32::from_rgb(0x16, 0x26, 0x3A)
-        .lerp_to_gamma(Color32::from_rgb(0x1D, 0x33, 0x4E), hover);
+    let tint = Color32::from_rgb(0x23, 0x23, 0x26).lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover);
     paint_glass_capsule(
         ui,
         draw_rect,
         GlassMode::CapsulePill,
         tint,
-        0.88,
-        Color32::from_rgba_unmultiplied(110, 185, 255, (150.0 + 50.0 * hover) as u8),
+        0.78,
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,
@@ -973,23 +984,21 @@ pub(super) fn open_button(ui: &egui::Ui, rect: Rect, enabled: bool) -> bool {
     let alpha = if enabled { 1.0 } else { 0.4 };
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
-    let color = Color32::from_rgb(0x47, 0xA3, 0xFF)
-        .lerp_to_gamma(Color32::from_rgb(0x70, 0xB8, 0xFF), hover)
+    let color = Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(WHITE, hover)
         .gamma_multiply(alpha);
     let focus = if enabled && response.has_focus() {
         BLUE
     } else {
         Color32::TRANSPARENT
     };
-    let tint = Color32::from_rgb(0x16, 0x26, 0x3A)
-        .lerp_to_gamma(Color32::from_rgb(0x1D, 0x33, 0x4E), hover);
+    let tint = Color32::from_rgb(0x23, 0x23, 0x26).lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover);
     paint_glass_capsule(
         ui,
         draw_rect,
         GlassMode::CapsulePill,
         tint,
-        0.88,
-        Color32::from_rgba_unmultiplied(110, 185, 255, (150.0 + 50.0 * hover) as u8),
+        0.78,
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,
@@ -997,14 +1006,15 @@ pub(super) fn open_button(ui: &egui::Ui, rect: Rect, enabled: bool) -> bool {
     );
     let painter = ui.painter();
     let center = draw_rect.center();
-    for (y, x) in [(-4.5, -2.0), (0.0, 2.5), (4.5, -1.0)] {
-        let mid = center + vec2(-29.0 * scale, y * scale);
-        painter.line_segment(
-            [mid - vec2(5.5 * scale, 0.0), mid + vec2(5.5 * scale, 0.0)],
-            Stroke::new(1.4_f32, color),
-        );
-        painter.circle_filled(mid + vec2(x * scale, 0.0), 1.9 * scale, color);
-    }
+    // Four-point sparkle.
+    let at = |x: f32, y: f32| center + vec2(-29.0 + x, y) * scale;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            at(0., -6.), at(1.6, -1.6), at(6., 0.), at(1.6, 1.6),
+            at(0., 6.), at(-1.6, 1.6), at(-6., 0.), at(-1.6, -1.6),
+        ],
+        Stroke::new(1.4_f32, color),
+    ));
     painter.text(
         center + vec2(10.0 * scale, 0.0),
         Align2::CENTER_CENTER,

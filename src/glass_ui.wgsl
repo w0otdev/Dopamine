@@ -141,6 +141,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var outward: vec2<f32> = vec2<f32>(0.0, 1.0);
     let d = sd_rounded_box(p, half_ext, radius, &outward);
 
+    if mode == 3 {
+        // Frame: only the pill's hairline rim (same anisotropic arc), nothing inside.
+        let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);
+        let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
+        let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
+        let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
+        let luma = 0.006 + 0.040 * top_arc + 0.013 * bot_arc;
+        let a = select(gamma_from_linear_rgb(vec3<f32>(luma)).x, luma, is_srgb_target) * rim_cov * master_alpha;
+        let c = select(u.rim_rgba.rgb, gamma_from_linear_rgb(u.rim_rgba.rgb), !is_srgb_target);
+        return vec4<f32>(c * a, a);
+    }
     var out_rgb = vec3<f32>(0.0);
     var out_a = 0.0;
 

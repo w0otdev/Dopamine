@@ -42,8 +42,8 @@ pub const CARD_H: f32 = 316.0 + BAR_HEIGHT;
 const CARD_RADIUS: f32 = 16.0;
 const PAD_X: f32 = 28.0;
 const SELECTED_INK: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x11);
-const CARD_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
-const FOOTER_BG: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
+const CARD_BG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+const FOOTER_BG: Color32 = Color32::from_rgb(0x12, 0x12, 0x14);
 const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
 const TERTIARY_LABEL: Color32 = Color32::from_rgba_premultiplied(71, 71, 74, 77);
 const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
@@ -954,15 +954,25 @@ impl eframe::App for DopamineApp {
                     },
                     FOOTER_BG,
                 );
-                painter.line_segment(
-                    [footer_rect.left_top(), footer_rect.right_top()],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
-                );
-                painter.rect_stroke(
+                crate::glass_ui::paint_glass(
+                    ui,
                     card,
-                    CornerRadius::same(CARD_RADIUS as u8),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(12)),
-                    egui::StrokeKind::Inside,
+                    GlassSpec {
+                        mode: GlassMode::FrameRim,
+                        corner_radius: CARD_RADIUS,
+                        bevel: 4.5,
+                        dispersion: 0.0,
+                        press: 0.0,
+                        hover: 0.0,
+                        tint: Color32::TRANSPARENT,
+                        tint_opacity: 0.0,
+                        rim: Color32::WHITE,
+                        backdrop_a: Color32::TRANSPARENT,
+                        backdrop_b: Color32::TRANSPARENT,
+                        backdrop_split: 0.0,
+                        focus: Color32::TRANSPARENT,
+                        alpha: 1.0,
+                    },
                 );
 
                 let bg_drag = ui.interact(card, ui.id().with("card_drag"), Sense::click_and_drag());

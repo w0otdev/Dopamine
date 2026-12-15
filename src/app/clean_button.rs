@@ -5,8 +5,8 @@ use std::f32::consts::PI;
 
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A); // Apple Dark systemOrange
 const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
-const CARD_BACKDROP: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
-const FOOTER_BACKDROP: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
+const CARD_BACKDROP: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+const FOOTER_BACKDROP: Color32 = Color32::from_rgb(0x12, 0x12, 0x14);
 
 pub(super) fn paint_glass_pill(
     ui: &egui::Ui,

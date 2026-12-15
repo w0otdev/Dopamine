@@ -13,6 +13,7 @@ pub enum GlassMode {
     CapsulePill = 0,
     SwitchDroplet = 1,
     SegmentedThumb = 2,
+    FrameRim = 3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +46,7 @@ impl Default for GlassSpec {
             tint: Color32::from_rgb(0x2C, 0x2C, 0x2E),
             tint_opacity: 0.55,
             rim: Color32::WHITE,
-            backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
+            backdrop_a: Color32::from_rgb(0x00, 0x00, 0x00),
             backdrop_b: Color32::TRANSPARENT,
             backdrop_split: 0.0,
             focus: Color32::TRANSPARENT,

@@ -361,7 +361,7 @@ impl StorageBarState {
                         continue;
                     }
                     let fraction = (col as f32 + 0.5 - start) / (end - start);
-                    let mut intensity = style.intensity(row, col, fraction, i, time, pulse_amp)
+                    let mut intensity = style.intensity(row, col, fraction, i, time, pulse_amp, end - start)
                         + 0.16 * highlight
                         + 0.08 * flash;
                     let sparkle = lattice_hash(col as i32, row as i32, i as u32 + 47);

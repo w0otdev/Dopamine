@@ -70,7 +70,7 @@ fn load_font_slot(
 fn build_system_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let dirs = font_search_dirs();
-    let mut loaded_by_path = HashMap::with_capacity(3);
+    let mut loaded_by_path = HashMap::with_capacity(4);
 
     let heavy_key = load_font_slot(
         &mut fonts,
@@ -96,6 +96,17 @@ fn build_system_fonts() -> FontDefinitions {
             "segoeui.ttf",
         ],
     );
+    let regular_key = load_font_slot(
+        &mut fonts,
+        &dirs,
+        &mut loaded_by_path,
+        "sf_regular",
+        &[
+            "SF-Pro-Rounded-Medium.otf",
+            "SF-Pro-Rounded-Regular.otf",
+            "segoeui.ttf",
+        ],
+    );
     let semi_key = load_font_slot(
         &mut fonts,
         &dirs,
@@ -112,7 +123,12 @@ fn build_system_fonts() -> FontDefinitions {
     {
         let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         let mut idx = 0;
-        if let Some(sk) = semi_key {
+        // Body text uses the Medium cut (Regular reads too thin on dark); heavier cuts are fallbacks only.
+        if let Some(rk) = regular_key {
+            prop.insert(idx, rk.to_owned());
+            idx += 1;
+        }
+        if let Some(sk) = semi_key.filter(|sk| Some(*sk) != regular_key) {
             prop.insert(idx, sk.to_owned());
             idx += 1;
         }
@@ -150,11 +166,12 @@ fn build_system_fonts() -> FontDefinitions {
             .insert(FontFamily::Name("sf_symbols".into()), fallback);
     }
 
-    if let Some(bk) = bold_key {
-        let mut sub_list = vec![bk.to_owned()];
-        if let Some(sk) = semi_key {
-            if sk != bk {
-                sub_list.push(sk.to_owned());
+    // Secondary emphasis (status text, labels) uses Semibold, falling back to Bold.
+    if let Some(sk) = semi_key.or(bold_key) {
+        let mut sub_list = vec![sk.to_owned()];
+        if let Some(bk) = bold_key {
+            if bk != sk {
+                sub_list.push(bk.to_owned());
             }
         }
         fonts
@@ -256,6 +273,16 @@ fn main() -> eframe::Result<()> {
                 bar::init_glass_resources(&rs.device, rs.target_format, &mut renderer.callback_resources);
             }
             load_system_fonts(&cc.egui_ctx);
+            cc.egui_ctx.style_mut(|s| {
+                s.visuals.panel_fill = egui::Color32::BLACK;
+                s.visuals.window_fill = egui::Color32::from_rgb(0x1E, 0x1E, 0x21); // popups and tooltips
+                s.visuals.menu_corner_radius = egui::CornerRadius::same(12);
+                s.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_white_alpha(16);
+                s.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                s.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+                s.visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(10, 132, 255, 80);
+                s.visuals.window_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(40));
+            });
             let hwnd = cc
                 .window_handle()
                 .ok()
@@ -280,7 +307,7 @@ mod tests {
         let fonts = build_system_fonts();
         assert!(!fonts.font_data.is_empty());
         assert!(
-            fonts.font_data.len() <= 3,
+            fonts.font_data.len() <= 4,
             "unexpected extra font blobs: {}",
             fonts.font_data.len()
         );

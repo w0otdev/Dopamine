@@ -1,9 +1,8 @@
 use super::{
-    apply_glass_widget_visuals, bold_font, fit_text_with_ellipsis, motion, muted_ink,
-    paint_capsule_badge, reg_font, separator_color, sub_bold_font, system_fill, tertiary_fill,
-    tertiary_label, AMBER, BLUE, GREEN, RED, SYSTEM_GRAY2, WHITE,
+    apply_glass_widget_visuals, bold_font, combo_chevron, fit_text_with_ellipsis, motion, muted_ink,
+    reg_font, sub_bold_font, system_fill, tertiary_fill,
+    tertiary_label, AMBER, BLUE, RED, WHITE,
 };
-use crate::icons::{draw_check_icon, draw_close_icon};
 use crate::tweaks::{Pick, Risk, Row};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui};
 
@@ -37,13 +36,14 @@ pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, label: &str, fraction: f
     ui.ctx().request_repaint();
 }
 
-fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool, hovered: bool, pressed: bool) {
+pub(super) fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, hovered: bool, pressed: bool, enabled: bool) {
+    let alpha = if enabled { 1.0 } else { 0.35 };
     let t = motion::control(ui.ctx(), id.with("switch"), on);
     let press = motion::control(ui.ctx(), id.with("switch_press"), pressed);
     let p = ui.painter();
     let track = Rect::from_center_size(center, vec2(52., 24.));
-    let active_color = if changed { BLUE } else { GREEN };
-    p.rect_filled(track, 12.0, system_fill().blend(active_color.gamma_multiply(t)));
+    let active_color = BLUE;
+    p.rect_filled(track, 12.0, system_fill().blend(active_color.gamma_multiply(t)).gamma_multiply(alpha));
     p.rect_stroke(
         track,
         12.0,
@@ -76,7 +76,7 @@ fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, changed: bool, hovered:
             backdrop_b: active_color,
             backdrop_split: t,
             focus: Color32::TRANSPARENT,
-            alpha: 1.0,
+            alpha,
         },
     );
 }
@@ -94,6 +94,7 @@ fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option
     let label = selected.map_or("Mixed", |i| row.options[i]);
     egui::ComboBox::from_id_salt("option")
         .width(rect.width())
+        .icon(|ui, r, v, open, _| combo_chevron(ui, r, v, open))
         .selected_text(
             egui::RichText::new(label)
                 .font(sub_bold_font(12.2))
@@ -109,43 +110,19 @@ fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option
         });
 }
 
-fn checkbox(ui: &Ui, center: Pos2, amount: f32, hover: f32) {
-    let rect = Rect::from_center_size(center, vec2(18., 18.));
-    let p = ui.painter();
-    let border = SYSTEM_GRAY2
-        .lerp_to_gamma(WHITE.gamma_multiply(0.75), hover * 0.5)
-        .lerp_to_gamma(BLUE, amount);
-    p.rect_filled(rect, 5.5, BLUE.gamma_multiply(amount));
-    p.rect_stroke(
-        rect,
-        5.5,
-        Stroke::new(1.5_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    if amount > 0.0 {
-        draw_check_icon(
-            p,
-            center,
-            10.5 * amount,
-            WHITE.gamma_multiply(amount),
-        );
-    }
-}
-
 pub(super) fn setting(
     ui: &mut Ui,
     rect: Rect,
     index: usize,
     row: &mut Row,
     backups: bool,
-    is_first: bool,
 ) -> bool {
     let before = row.selected;
     let active = row.active();
     let blocked = row.blocked.is_some();
     let custom = row.risk == Risk::Preference;
     let undo =
-        backups || before == Some(Pick::Undo) || (!custom && active.is_some() && row.restorable());
+        backups || before == Some(Pick::Undo) || (!custom && active.is_some() && row.revertible());
     let dropdown = !blocked && !undo && custom && row.options != ["Off", "On"];
     let available = !blocked && (undo || custom || active.is_none());
     let clickable = available && !dropdown;
@@ -204,65 +181,30 @@ pub(super) fn setting(
     });
 
     let picked = row.selected;
-    let t = motion::control(ui.ctx(), id.with("picked"), picked.is_some());
-    let accent = if picked == Some(Pick::Undo) {
-        AMBER
-    } else {
-        BLUE
-    };
     let p = ui.painter();
     let y = rect.center().y;
     let left = rect.left() + 16.;
     let right = rect.right() - 16.;
-    if !is_first {
-        p.hline(
-            left..=right,
-            rect.top(),
-            Stroke::new(1.0_f32, separator_color()),
-        );
-    }
-    let fill =
-        Color32::from_white_alpha((12. * hover) as u8).blend(accent.gamma_multiply(0.11 * t));
-    p.rect_filled(rect.shrink2(vec2(4., 2.)), 8.0, fill);
-    if t > 0.0 {
-        p.rect_filled(
-            Rect::from_center_size(pos2(rect.left() + 6., y), vec2(2.5, 24. * t)),
-            1.25,
-            accent.gamma_multiply(t),
-        );
-    }
+    p.rect_filled(rect.shrink2(vec2(4., 2.)), 10.0, Color32::from_white_alpha((18. * hover + 10. * f32::from(picked.is_some())) as u8));
 
-    let control_width = if dropdown {
-        134.
-    } else if blocked || undo || active.is_some() && !custom {
-        96.
-    } else {
-        72.
-    };
+    let control_width = if dropdown { 134. } else { 72. };
     let width = right - left - control_width;
-    let risk = if !blocked && row.risk == Risk::High {
-        Some(("High risk", RED))
-    } else if picked.is_some() && row.risk == Risk::Moderate {
-        Some(("Moderate risk", AMBER))
-    } else {
-        None
+    // Always shown (not only when picked) so rows never reflow when toggled.
+    let risk = match row.risk {
+        Risk::High if !blocked => Some(("High risk", RED)),
+        Risk::Moderate if !blocked => Some(("Moderate risk", AMBER)),
+        _ => None,
     };
-    let mut title_width = width;
+    let mut text_width = width;
     if let Some((label, ink)) = risk {
-        let badge = paint_capsule_badge(
-            p,
-            pos2(left + width, y - 9.),
-            label,
-            sub_bold_font(10.8),
-            ink,
-            ink.gamma_multiply(0.14),
-            Color32::TRANSPARENT,
-        );
-        title_width -= badge.width() + 8.;
+        // Fixed column so tags line up across rows.
+        let edge = right - control_width - 96.;
+        p.text(pos2(edge, y), Align2::LEFT_CENTER, label, sub_bold_font(12.2), ink);
+        text_width = edge - left - 16.;
     }
     let muted = muted_ink();
     let tertiary = tertiary_label();
-    let title = fit_text_with_ellipsis(ui, &row.title, bold_font(13.1), title_width);
+    let title = fit_text_with_ellipsis(ui, &row.title, bold_font(13.1), text_width);
     p.text(
         pos2(left, y - 9.),
         Align2::LEFT_CENTER,
@@ -275,7 +217,7 @@ pub(super) fn setting(
         ui,
         detail.lines().next().unwrap_or_default(),
         reg_font(12.),
-        width,
+        text_width,
     );
     p.text(
         pos2(left, y + 9.),
@@ -297,44 +239,20 @@ pub(super) fn setting(
             row,
             display,
         );
-    } else if !undo && !blocked && custom && display.is_some() {
-        switch(
-            ui,
-            id,
-            pos2(right - 26., y),
-            display == Some(1),
-            picked.is_some(),
-            hot,
-            down,
-        );
-    } else if !undo && !blocked && !custom && active.is_none() {
-        checkbox(ui, pos2(right - 9., y), t, hover);
+    } else if custom && !undo && !blocked && display.is_none() {
+        p.text(pos2(right, y), Align2::RIGHT_CENTER, "Mixed", sub_bold_font(12.2), muted);
     } else {
-        let (label, ink) = match picked {
-            Some(Pick::Undo) => ("Restore", AMBER),
-            Some(Pick::Set(i)) => (row.options[i], BLUE),
-            None if blocked => ("Unavailable", tertiary),
-            None if undo => ("Restore", AMBER),
-            None if custom => ("Mixed", muted),
-            None => ("Active", GREEN),
+        // One control everywhere: the switch shows the state the PC will have after Apply.
+        let on = if custom && !undo {
+            display == Some(1)
+        } else {
+            match picked {
+                Some(Pick::Undo) => false,
+                Some(Pick::Set(_)) => true,
+                None => undo || active.is_some(),
+            }
         };
-        let remove = picked.is_some();
-        let offset = if remove { 22. } else { 0. };
-        p.text(
-            pos2(right - offset, y),
-            Align2::RIGHT_CENTER,
-            label,
-            sub_bold_font(12.2),
-            ink,
-        );
-        if remove {
-            draw_close_icon(
-                p,
-                pos2(right - 6., y),
-                9.,
-                muted.lerp_to_gamma(WHITE, hover),
-            );
-        }
+        switch(ui, id, pos2(right - 26., y), on, hot && clickable, down && clickable, clickable);
     }
     before != row.selected
 }
