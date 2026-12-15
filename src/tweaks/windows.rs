@@ -5,7 +5,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::core::{w, GUID};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
 };
 use windows_sys::Win32::System::Power::{
     PowerEnumerate, PowerGetActiveScheme, PowerSetActiveScheme, ACCESS_SCHEME,
@@ -75,6 +75,21 @@ fn split_path(path: &str) -> (HKEY, &str) {
     }
 }
 
+fn with_wide_null<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
+    let mut buf = [0u16; 128];
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len + 1 >= buf.len() {
+            let heap = to_wide_null(s);
+            return f(heap.as_ptr());
+        }
+        buf[len] = unit;
+        len += 1;
+    }
+    buf[len] = 0;
+    f(buf.as_ptr())
+}
+
 impl Location<'_> {
     pub(super) fn read(self) -> io::Result<Option<Value>> {
         let Self::Registry(key, name) = self else {
@@ -82,40 +97,81 @@ impl Location<'_> {
         };
 
         let (root, key) = split_path(key);
-        let mut data = vec![0u8; MAX_VALUE_BYTES];
-        let mut size = data.len() as u32;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Unexpected setting format.");
+        let mut stack_buf = [0u8; 512];
+        let mut heap_buf: Vec<u8> = Vec::new();
         let mut kind = 0;
-        let code = unsafe {
-            RegGetValueW(
-                root,
-                to_wide_null(key).as_ptr(),
-                to_wide_null(name).as_ptr(),
-                RRF_RT_ANY | RRF_NOEXPAND,
-                &mut kind,
-                data.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
+        let (code, size) = with_wide_null(key, |key_ptr| {
+            with_wide_null(name, |name_ptr| {
+                let mut size = stack_buf.len() as u32;
+                let code = unsafe {
+                    RegGetValueW(
+                        root,
+                        key_ptr,
+                        name_ptr,
+                        RRF_RT_ANY | RRF_NOEXPAND,
+                        &mut kind,
+                        stack_buf.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                };
+                if code == ERROR_MORE_DATA {
+                    if size as usize > MAX_VALUE_BYTES {
+                        return (code, size);
+                    }
+                    heap_buf.resize(size as usize, 0);
+                    let mut heap_size = size;
+                    let code2 = unsafe {
+                        RegGetValueW(
+                            root,
+                            key_ptr,
+                            name_ptr,
+                            RRF_RT_ANY | RRF_NOEXPAND,
+                            &mut kind,
+                            heap_buf.as_mut_ptr().cast(),
+                            &mut heap_size,
+                        )
+                    };
+                    (code2, heap_size)
+                } else {
+                    (code, size)
+                }
+            })
+        });
         if code == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
+        if code == ERROR_MORE_DATA {
+            return Err(invalid());
+        }
         check(code)?;
-        data.truncate(size as usize);
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Unexpected setting format.");
+        let data = if !heap_buf.is_empty() {
+            &heap_buf[..(size as usize).min(heap_buf.len())]
+        } else {
+            &stack_buf[..(size as usize).min(stack_buf.len())]
+        };
         let value = match kind {
             REG_NONE if data.is_empty() => Value::Absent,
             REG_DWORD => Value::Number(u32::from_le_bytes(data.try_into().map_err(|_| invalid())?)),
             REG_QWORD => Value::Wide(u64::from_le_bytes(data.try_into().map_err(|_| invalid())?)),
             REG_BINARY => Value::Plan(u128::from_be_bytes(data.try_into().map_err(|_| invalid())?)),
-            REG_SZ if size % 2 == 0 => {
-                let mut words: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect();
-                if words.pop() != Some(0) || words.contains(&0) {
+            REG_SZ if data.len() % 2 == 0 => {
+                let (pairs, _) = data.as_chunks::<2>();
+                let Some((&last, body)) = pairs.split_last() else {
+                    return Err(invalid());
+                };
+                if last != [0, 0] {
                     return Err(invalid());
                 }
-                Value::Text(String::from_utf16(&words).map_err(|_| invalid())?)
+                let mut text = String::with_capacity(body.len());
+                for res in std::char::decode_utf16(body.iter().copied().map(u16::from_le_bytes)) {
+                    let ch = res.map_err(|_| invalid())?;
+                    if ch == '\0' {
+                        return Err(invalid());
+                    }
+                    text.push(ch);
+                }
+                Value::Text(text)
             }
             _ => return Err(invalid()),
         };

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
 raw-window-handle = "0.6"
 walkdir = "2"
 windows-sys = { version = "0.59", features = [
@@ -13,6 +13,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemServices",
@@ -24,4 +25,6 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 lto = "thin"
+codegen-units = 1
+panic = "abort"
 strip = true

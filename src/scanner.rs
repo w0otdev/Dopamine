@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,11 +20,26 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::System::Memory::{
+    GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteW, SHERB_NOCONFIRMATION,
     SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// Releases freed heap blocks and trims the process working set back to Windows.
+pub fn trim_working_set() {
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1196,18 +1212,72 @@ pub fn is_verified_build_subdir(name_lower: &str, markers: u8) -> bool {
     }
 }
 
+const DIR_FLAG_COLLECT_DUPS: u8 = 1 << 0;
+const DIR_FLAG_IN_DOWNLOADS: u8 = 1 << 1;
+const DIR_FLAG_DETECT_BUILD_DIRS: u8 = 1 << 2;
+
+#[inline]
+fn pack_dir_flags(collect_dups: bool, in_downloads: bool, detect_build_dirs: bool) -> u8 {
+    let mut f = 0u8;
+    if collect_dups {
+        f |= DIR_FLAG_COLLECT_DUPS;
+    }
+    if in_downloads {
+        f |= DIR_FLAG_IN_DOWNLOADS;
+    }
+    if detect_build_dirs {
+        f |= DIR_FLAG_DETECT_BUILD_DIRS;
+    }
+    f
+}
+
+#[inline]
+fn pack_nz_u32(idx: Option<usize>) -> Option<NonZeroU32> {
+    idx.and_then(|i| u32::try_from(i + 1).ok().and_then(NonZeroU32::new))
+}
+
+#[inline]
+fn pack_nz_u16(idx: Option<usize>) -> Option<NonZeroU16> {
+    idx.and_then(|i| u16::try_from(i + 1).ok().and_then(NonZeroU16::new))
+}
+
 #[derive(Clone)]
 struct DirTask {
-    path: String,
+    path: Box<str>,
+    dynamic_clean_bytes: Option<Arc<AtomicU64>>,
+    top_bucket: Option<NonZeroU32>,
+    clean_bucket: Option<NonZeroU16>,
     fixed_cat: Option<Category>,
     clearable_cat: Option<Category>,
-    collect_dups: bool,
-    in_downloads: bool,
-    detect_build_dirs: bool,
-    top_bucket: Option<usize>,
     bucket_cat: Option<Category>,
-    clean_bucket: Option<usize>,
-    dynamic_clean_bytes: Option<Arc<AtomicU64>>,
+    flags: u8,
+}
+
+impl DirTask {
+    #[inline]
+    fn collect_dups(&self) -> bool {
+        (self.flags & DIR_FLAG_COLLECT_DUPS) != 0
+    }
+
+    #[inline]
+    fn in_downloads(&self) -> bool {
+        (self.flags & DIR_FLAG_IN_DOWNLOADS) != 0
+    }
+
+    #[inline]
+    fn detect_build_dirs(&self) -> bool {
+        (self.flags & DIR_FLAG_DETECT_BUILD_DIRS) != 0
+    }
+
+    #[inline]
+    fn top_bucket_idx(&self) -> Option<usize> {
+        self.top_bucket.map(|n| (n.get() - 1) as usize)
+    }
+
+    #[inline]
+    fn clean_bucket_idx(&self) -> Option<usize> {
+        self.clean_bucket.map(|n| (n.get() - 1) as usize)
+    }
 }
 
 struct WorkQueue {
@@ -1279,6 +1349,37 @@ impl Scratch {
             local_installers: Vec::with_capacity(16),
         }
     }
+
+    fn bound_after_dir(&mut self) {
+        if self.pattern.capacity() > 2048 {
+            self.pattern.clear();
+            self.pattern.shrink_to(512);
+        }
+        if self.child_name.capacity() > 1024 {
+            self.child_name.clear();
+            self.child_name.shrink_to(128);
+        }
+        if self.child_path.capacity() > 2048 {
+            self.child_path.clear();
+            self.child_path.shrink_to(512);
+        }
+        if self.key.capacity() > 2048 {
+            self.key.clear();
+            self.key.shrink_to(512);
+        }
+        if self.sub_names_lower.capacity() > 256 {
+            self.sub_names_lower.clear();
+            self.sub_names_lower.shrink_to(64);
+        }
+        if self.local_dups.capacity() > 128 {
+            self.local_dups.clear();
+            self.local_dups.shrink_to(32);
+        }
+        if self.local_installers.capacity() > 64 {
+            self.local_installers.clear();
+            self.local_installers.shrink_to(16);
+        }
+    }
 }
 
 thread_local! {
@@ -1317,7 +1418,9 @@ fn scan_single_dir(
     let mut local_clean_bytes: u64 = 0;
     let mut local_dyn_bytes: u64 = 0;
     let mut dir_markers: u8 = 0;
-    let track_markers = task.detect_build_dirs;
+    let track_markers = task.detect_build_dirs();
+    let collect_dups = task.collect_dups();
+    let in_downloads = task.in_downloads();
     scratch.sub_tasks.clear();
     scratch.sub_names_lower.clear();
     scratch.local_dups.clear();
@@ -1365,16 +1468,18 @@ fn scan_single_dir(
                             .push(scratch.child_name.to_ascii_lowercase());
                     }
                     scratch.sub_tasks.push(DirTask {
-                        path: scratch.child_path.clone(),
+                        path: Box::from(scratch.child_path.as_str()),
+                        dynamic_clean_bytes: task.dynamic_clean_bytes.clone(),
+                        top_bucket: task.top_bucket,
+                        clean_bucket: task.clean_bucket,
                         fixed_cat: next_fixed,
                         clearable_cat: task.clearable_cat,
-                        collect_dups: task.collect_dups && !is_dev_sub,
-                        in_downloads: task.in_downloads && !is_dev_sub,
-                        detect_build_dirs: task.detect_build_dirs && !is_dev_sub,
-                        top_bucket: task.top_bucket,
                         bucket_cat: task.bucket_cat,
-                        clean_bucket: task.clean_bucket,
-                        dynamic_clean_bytes: task.dynamic_clean_bytes.clone(),
+                        flags: pack_dir_flags(
+                            collect_dups && !is_dev_sub,
+                            in_downloads && !is_dev_sub,
+                            track_markers && !is_dev_sub,
+                        ),
                     });
                 }
             } else {
@@ -1408,7 +1513,7 @@ fn scan_single_dir(
                     let (cat, is_dl_installer) = if let Some(c) = task.fixed_cat {
                         (c, false)
                     } else {
-                        classify_file_u16(name_u16, len, task.in_downloads)
+                        classify_file_u16(name_u16, len, in_downloads)
                     };
                     let idx = cat.index();
                     local_bytes[idx] = local_bytes[idx].saturating_add(len);
@@ -1430,7 +1535,7 @@ fn scan_single_dir(
                     if task.dynamic_clean_bytes.is_some() {
                         local_dyn_bytes = local_dyn_bytes.saturating_add(len);
                     }
-                    if is_dl_installer || (task.collect_dups && len >= MIN_DUP_BYTES) {
+                    if is_dl_installer || (collect_dups && len >= MIN_DUP_BYTES) {
                         scratch.child_name.clear();
                         for c in std::char::decode_utf16(name_u16.iter().copied()) {
                             scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
@@ -1443,7 +1548,7 @@ fn scan_single_dir(
                             scratch
                                 .local_installers
                                 .push((len, scratch.child_path.clone()));
-                        } else if task.collect_dups && len >= MIN_DUP_BYTES {
+                        } else if collect_dups && len >= MIN_DUP_BYTES {
                             scratch
                                 .local_dups
                                 .push((len, scratch.child_path.clone(), cat));
@@ -1478,15 +1583,14 @@ fn scan_single_dir(
                 };
                 promoted.push(DynamicCleanBucket {
                     category: Category::Developer,
-                    path: PathBuf::from(&sub_task.path),
+                    path: PathBuf::from(&*sub_task.path),
                     label,
                     bytes: bytes.clone(),
                 });
                 sub_task.fixed_cat = Some(Category::Developer);
                 sub_task.clearable_cat = Some(Category::Developer);
-                sub_task.detect_build_dirs = false;
-                sub_task.collect_dups = false;
-                sub_task.in_downloads = false;
+                sub_task.flags &=
+                    !(DIR_FLAG_DETECT_BUILD_DIRS | DIR_FLAG_COLLECT_DUPS | DIR_FLAG_IN_DOWNLOADS);
                 sub_task.top_bucket = None;
                 sub_task.bucket_cat = None;
                 sub_task.dynamic_clean_bytes = Some(bytes);
@@ -1510,14 +1614,14 @@ fn scan_single_dir(
             shared.clearable_by_cat[i].fetch_add(local_clearable[i], Ordering::Relaxed);
         }
     }
-    if let Some(bucket_idx) = task.top_bucket {
+    if let Some(bucket_idx) = task.top_bucket_idx() {
         if local_top_bytes > 0 {
             shared.top_buckets[bucket_idx]
                 .bytes
                 .fetch_add(local_top_bytes, Ordering::Relaxed);
         }
     }
-    if let Some(cb_idx) = task.clean_bucket {
+    if let Some(cb_idx) = task.clean_bucket_idx() {
         if local_clean_bytes > 0 {
             shared.clean_buckets[cb_idx]
                 .bytes
@@ -1540,6 +1644,8 @@ fn scan_single_dir(
         }
     }
 
+    scratch.bound_after_dir();
+
     let elapsed_ms = shared.start.elapsed().as_millis() as u64;
     let prev_ms = shared.last_path_ms.load(Ordering::Relaxed);
     if elapsed_ms.saturating_sub(prev_ms) >= 22
@@ -1554,36 +1660,47 @@ fn scan_single_dir(
     }
 }
 
+#[inline]
 fn fnv1a_128_step(mut hash: u128, data: &[u8]) -> u128 {
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
-    for &b in data {
-        hash ^= b as u128;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        hash ^= word as u128;
         hash = hash.wrapping_mul(PRIME);
+        hash ^= hash >> 61;
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let word = u64::from_le_bytes(tail);
+        hash ^= (word as u128) | ((rem.len() as u128) << 64);
+        hash = hash.wrapping_mul(PRIME);
+        hash ^= hash >> 61;
     }
     hash
 }
 
-fn quick_head_tail_hash(path: &Path, len: u64) -> Option<u128> {
+fn quick_head_tail_hash(path: &Path, len: u64, buf: &mut [u8]) -> Option<u128> {
     let mut f = File::open(path).ok()?;
-    let mut buf = [0u8; 16 * 1024];
+    let quick_buf = &mut buf[..16 * 1024];
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D ^ (len as u128);
-    let n1 = f.read(&mut buf).ok()?;
-    h = fnv1a_128_step(h, &buf[..n1]);
-    if len > buf.len() as u64 {
-        let seek_pos = len.saturating_sub(buf.len() as u64);
+    let n1 = f.read(quick_buf).ok()?;
+    h = fnv1a_128_step(h, &quick_buf[..n1]);
+    if len > quick_buf.len() as u64 {
+        let seek_pos = len.saturating_sub(quick_buf.len() as u64);
         f.seek(SeekFrom::Start(seek_pos)).ok()?;
-        let n2 = f.read(&mut buf).ok()?;
-        h = fnv1a_128_step(h, &buf[..n2]);
+        let n2 = f.read(quick_buf).ok()?;
+        h = fnv1a_128_step(h, &quick_buf[..n2]);
     }
     Some(h)
 }
 
-fn full_file_hash(path: &Path) -> Option<u128> {
+fn full_file_hash(path: &Path, buf: &mut [u8]) -> Option<u128> {
     let mut f = File::open(path).ok()?;
-    let mut buf = [0u8; 64 * 1024];
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
     loop {
-        let n = f.read(&mut buf).ok()?;
+        let n = f.read(buf).ok()?;
         if n == 0 {
             break;
         }
@@ -1592,62 +1709,94 @@ fn full_file_hash(path: &Path) -> Option<u128> {
     Some(h)
 }
 
-/// 3-stage duplicate file finder (exact size -> 32KB head+tail hash -> full 128-bit FNV-1a).
+/// 3-stage duplicate file finder (exact size -> 32KB head+tail hash -> full 128-bit hash).
 /// Keeps the oldest original copy untouched and emits only extra copies.
-pub fn find_duplicate_files(candidates: Vec<(u64, String, Category)>) -> Vec<CleanItem> {
-    let mut by_size: HashMap<u64, Vec<(String, Category)>> = HashMap::new();
-    for (len, path, cat) in candidates {
-        by_size.entry(len).or_default().push((path, cat));
+pub fn find_duplicate_files(mut candidates: Vec<(u64, String, Category)>) -> Vec<CleanItem> {
+    if candidates.len() < 2 {
+        return Vec::new();
     }
+    candidates.sort_unstable_by_key(|c| c.0);
 
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut quick_stage: Vec<(u128, usize)> = Vec::new();
+    let mut full_stage: Vec<(u128, u64, usize)> = Vec::new();
     let mut items = Vec::new();
-    for (len, group) in by_size {
-        if group.len() < 2 {
+
+    let mut s_start = 0;
+    while s_start < candidates.len() {
+        let len = candidates[s_start].0;
+        let mut s_end = s_start + 1;
+        while s_end < candidates.len() && candidates[s_end].0 == len {
+            s_end += 1;
+        }
+        if s_end - s_start < 2 {
+            s_start = s_end;
             continue;
         }
-        let mut by_quick: HashMap<u128, Vec<(String, Category)>> = HashMap::new();
-        for (path, cat) in group {
-            if let Some(qh) = quick_head_tail_hash(Path::new(&path), len) {
-                by_quick.entry(qh).or_default().push((path, cat));
+
+        quick_stage.clear();
+        for (idx, candidate) in candidates.iter().enumerate().take(s_end).skip(s_start) {
+            if let Some(qh) = quick_head_tail_hash(Path::new(&candidate.1), len, &mut buf) {
+                quick_stage.push((qh, idx));
             }
         }
-        for (_, q_group) in by_quick {
-            if q_group.len() < 2 {
-                continue;
-            }
-            let mut by_full: HashMap<u128, Vec<(String, Category, u64)>> = HashMap::new();
-            for (path, cat) in q_group {
-                let p = Path::new(&path);
-                if let Some(fh) = full_file_hash(p) {
-                    let mtime = fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(u64::MAX);
-                    by_full.entry(fh).or_default().push((path, cat, mtime));
+        if quick_stage.len() >= 2 {
+            quick_stage.sort_unstable_by_key(|q| q.0);
+            let mut q_start = 0;
+            while q_start < quick_stage.len() {
+                let qh = quick_stage[q_start].0;
+                let mut q_end = q_start + 1;
+                while q_end < quick_stage.len() && quick_stage[q_end].0 == qh {
+                    q_end += 1;
                 }
-            }
-            for (_, mut dup_set) in by_full {
-                if dup_set.len() < 2 {
-                    continue;
-                }
-                dup_set.sort_by_key(|(_, _, mt)| *mt);
-                for (path_str, cat, _) in dup_set.into_iter().skip(1) {
-                    let p = PathBuf::from(&path_str);
-                    if contains_auth_or_session_path(&p) {
-                        continue;
+                if q_end - q_start >= 2 {
+                    full_stage.clear();
+                    for &(_, idx) in &quick_stage[q_start..q_end] {
+                        let p = Path::new(&candidates[idx].1);
+                        if let Some(fh) = full_file_hash(p, &mut buf) {
+                            let mtime = fs::metadata(p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(u64::MAX);
+                            full_stage.push((fh, mtime, idx));
+                        }
                     }
-                    items.push(CleanItem {
-                        id: format!("dup:{}", normalize_key(&p)),
-                        category: cat,
-                        bytes: len,
-                        requires_admin: false,
-                        target: CleanTarget::SingleFile(p),
-                    });
+                    if full_stage.len() >= 2 {
+                        full_stage.sort_unstable_by_key(|f| (f.0, f.1));
+                        let mut f_start = 0;
+                        while f_start < full_stage.len() {
+                            let fh = full_stage[f_start].0;
+                            let mut f_end = f_start + 1;
+                            while f_end < full_stage.len() && full_stage[f_end].0 == fh {
+                                f_end += 1;
+                            }
+                            if f_end - f_start >= 2 {
+                                for &(_, _, idx) in &full_stage[f_start + 1..f_end] {
+                                    let path_str = std::mem::take(&mut candidates[idx].1);
+                                    let cat = candidates[idx].2;
+                                    let p = PathBuf::from(path_str);
+                                    if contains_auth_or_session_path(&p) {
+                                        continue;
+                                    }
+                                    items.push(CleanItem {
+                                        id: format!("dup:{}", normalize_key(&p)),
+                                        category: cat,
+                                        bytes: len,
+                                        requires_admin: false,
+                                        target: CleanTarget::SingleFile(p),
+                                    });
+                                }
+                            }
+                            f_start = f_end;
+                        }
+                    }
                 }
+                q_start = q_end;
             }
         }
+        s_start = s_end;
     }
     items
 }
@@ -1729,16 +1878,14 @@ fn add_root_task(
     };
 
     initial_tasks.push(DirTask {
-        path: s,
+        path: s.into_boxed_str(),
+        dynamic_clean_bytes: None,
+        top_bucket: pack_nz_u32(bucket_idx),
+        clean_bucket: pack_nz_u16(clean_bucket),
         fixed_cat,
         clearable_cat,
-        collect_dups,
-        in_downloads,
-        detect_build_dirs,
-        top_bucket: bucket_idx,
         bucket_cat,
-        clean_bucket,
-        dynamic_clean_bytes: None,
+        flags: pack_dir_flags(collect_dups, in_downloads, detect_build_dirs),
     });
 }
 
@@ -1798,16 +1945,14 @@ fn fan_out_subdirs(
                         bytes: AtomicU64::new(0),
                     });
                     initial_tasks.push(DirTask {
-                        path: sub_s,
+                        path: sub_s.into_boxed_str(),
+                        dynamic_clean_bytes: None,
+                        top_bucket: pack_nz_u32(Some(idx)),
+                        clean_bucket: None,
                         fixed_cat: Some(cat),
                         clearable_cat: None,
-                        collect_dups: false,
-                        in_downloads: false,
-                        detect_build_dirs: false,
-                        top_bucket: Some(idx),
                         bucket_cat: Some(cat),
-                        clean_bucket: None,
-                        dynamic_clean_bytes: None,
+                        flags: 0,
                     });
                 }
             } else {
@@ -2512,8 +2657,8 @@ pub fn run_scan_sync(
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(4, 16);
+        .unwrap_or(4)
+        .clamp(2, 6);
 
     std::thread::scope(|s| {
         for _ in 0..worker_count {
@@ -2544,19 +2689,24 @@ pub fn run_scan_sync(
 
                         scan_single_dir(&task, shared, cancel, &mut scratch);
 
-                        let mut q = shared.queue.lock().unwrap();
-                        q.active -= 1;
-                        let pushed = scratch.sub_tasks.len();
-                        if pushed > 0 {
-                            q.tasks.append(&mut scratch.sub_tasks);
+                        {
+                            let mut q = shared.queue.lock().unwrap();
+                            q.active -= 1;
+                            let pushed = scratch.sub_tasks.len();
+                            if pushed > 0 {
+                                q.tasks.append(&mut scratch.sub_tasks);
+                            }
+                            if q.tasks.is_empty() && q.active == 0 {
+                                q.done = true;
+                                shared.cv.notify_all();
+                            } else if pushed > 1 {
+                                shared.cv.notify_all();
+                            } else if pushed == 1 {
+                                shared.cv.notify_one();
+                            }
                         }
-                        if q.tasks.is_empty() && q.active == 0 {
-                            q.done = true;
-                            shared.cv.notify_all();
-                        } else if pushed > 1 {
-                            shared.cv.notify_all();
-                        } else if pushed == 1 {
-                            shared.cv.notify_one();
+                        if scratch.sub_tasks.capacity() > 256 {
+                            scratch.sub_tasks.shrink_to(64);
                         }
                     }
                 });
@@ -2585,6 +2735,8 @@ pub fn run_scan_sync(
     });
 
     if cancel.load(Ordering::Relaxed) {
+        drop(shared);
+        trim_working_set();
         return None;
     }
 
@@ -2709,6 +2861,7 @@ pub fn run_scan_sync(
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
+    drop(shared);
     let dup_items = find_duplicate_files(dup_raw);
     let mut dup_bytes = 0u64;
     for mut item in dup_items {
@@ -2741,6 +2894,9 @@ pub fn run_scan_sync(
             target: CleanTarget::DismComponentCleanup,
         });
     }
+
+    clean_items.shrink_to_fit();
+    trim_working_set();
 
     Some(DiskSnapshot {
         drive_root,
@@ -2818,13 +2974,13 @@ fn build_extended_file_path(path: &str, buf: &mut Vec<u16>) {
 #[derive(Clone)]
 enum ClearTask {
     Dir {
-        path: String,
+        path: Box<str>,
         cat: Category,
         depth: u16,
     },
     SingleFile {
-        id: String,
-        path: String,
+        id: Box<str>,
+        path: Box<str>,
         cat: Category,
         bytes: u64,
         readonly: bool,
@@ -2867,6 +3023,25 @@ impl ClearScratch {
             child_path: String::with_capacity(512),
             sub_tasks: Vec::with_capacity(32),
             local_prune: Vec::with_capacity(32),
+        }
+    }
+
+    fn bound_after_dir(&mut self) {
+        if self.wide_path.capacity() > 2048 {
+            self.wide_path.clear();
+            self.wide_path.shrink_to(512);
+        }
+        if self.child_name.capacity() > 1024 {
+            self.child_name.clear();
+            self.child_name.shrink_to(128);
+        }
+        if self.child_path.capacity() > 2048 {
+            self.child_path.clear();
+            self.child_path.shrink_to(512);
+        }
+        if self.local_prune.capacity() > 256 {
+            self.local_prune.clear();
+            self.local_prune.shrink_to(32);
         }
     }
 }
@@ -2935,7 +3110,7 @@ fn delete_single_dir(
 
                 let child_depth = depth.saturating_add(1);
                 scratch.sub_tasks.push(ClearTask::Dir {
-                    path: scratch.child_path.clone(),
+                    path: Box::from(scratch.child_path.as_str()),
                     cat,
                     depth: child_depth,
                 });
@@ -2982,6 +3157,8 @@ fn delete_single_dir(
             guard.append(&mut scratch.local_prune);
         }
     }
+
+    scratch.bound_after_dir();
 
     let elapsed_ms = shared.start.elapsed().as_millis() as u64;
     let prev_ms = shared.last_path_ms.load(Ordering::Relaxed);
@@ -3035,8 +3212,8 @@ pub fn run_clear_selected_sync(
                     let attrs = meta.file_attributes();
                     if !is_reparse_or_cloud_only(attrs) && meta.is_file() {
                         initial_tasks.push(ClearTask::SingleFile {
-                            id: item.id,
-                            path: p.to_string_lossy().into_owned(),
+                            id: item.id.into_boxed_str(),
+                            path: p.to_string_lossy().into_owned().into_boxed_str(),
                             cat: item.category,
                             bytes: meta.len(),
                             readonly: (attrs & FILE_ATTRIBUTE_READONLY) != 0,
@@ -3052,7 +3229,7 @@ pub fn run_clear_selected_sync(
                     if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
                         dir_item_ids.push(item.id);
                         initial_tasks.push(ClearTask::Dir {
-                            path: root.to_string_lossy().into_owned(),
+                            path: root.to_string_lossy().into_owned().into_boxed_str(),
                             cat: item.category,
                             depth: 0,
                         });
@@ -3071,7 +3248,7 @@ pub fn run_clear_selected_sync(
                         initial_prune.push((1, root_wide));
                         dir_item_ids.push(item.id);
                         initial_tasks.push(ClearTask::Dir {
-                            path: root_str,
+                            path: root_str.into_boxed_str(),
                             cat: item.category,
                             depth: 1,
                         });
@@ -3112,8 +3289,8 @@ pub fn run_clear_selected_sync(
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(4, 16);
+        .unwrap_or(4)
+        .clamp(2, 6);
 
     std::thread::scope(|s| {
         if !reg_items.is_empty() {
@@ -3236,7 +3413,7 @@ pub fn run_clear_selected_sync(
                                     shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
                                     shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
                                     if let Ok(mut g) = shared.cleared_ids.lock() {
-                                        g.push(id);
+                                        g.push(id.into());
                                     }
                                     if let Ok(mut g) = shared.latest_path.try_lock() {
                                         *g = shorten_path_str(
@@ -3248,19 +3425,24 @@ pub fn run_clear_selected_sync(
                             }
                         }
 
-                        let mut q = shared.queue.lock().unwrap();
-                        q.active -= 1;
-                        let pushed = scratch.sub_tasks.len();
-                        if pushed > 0 {
-                            q.tasks.append(&mut scratch.sub_tasks);
+                        {
+                            let mut q = shared.queue.lock().unwrap();
+                            q.active -= 1;
+                            let pushed = scratch.sub_tasks.len();
+                            if pushed > 0 {
+                                q.tasks.append(&mut scratch.sub_tasks);
+                            }
+                            if q.tasks.is_empty() && q.active == 0 {
+                                q.done = true;
+                                shared.cv.notify_all();
+                            } else if pushed > 1 {
+                                shared.cv.notify_all();
+                            } else if pushed == 1 {
+                                shared.cv.notify_one();
+                            }
                         }
-                        if q.tasks.is_empty() && q.active == 0 {
-                            q.done = true;
-                            shared.cv.notify_all();
-                        } else if pushed > 1 {
-                            shared.cv.notify_all();
-                        } else if pushed == 1 {
-                            shared.cv.notify_one();
+                        if scratch.sub_tasks.capacity() > 256 {
+                            scratch.sub_tasks.shrink_to(32);
                         }
                     }
                 });
@@ -3406,13 +3588,16 @@ pub fn run_clear_selected_sync(
         freed_by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
     }
     let bytes_freed = shared.total_freed.load(Ordering::Relaxed);
-    let cleared_item_ids = shared
+    let mut cleared_item_ids = shared
         .cleared_ids
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
+    cleared_item_ids.shrink_to_fit();
     let (_, remaining_items) = query_recycle_bin(&drive_root);
     let (_, disk_used, disk_free) = query_disk_space(&drive_root).unwrap_or((0, 0, 0));
+    drop(shared);
+    trim_working_set();
 
     ClearSummary {
         bytes_freed,
@@ -3936,5 +4121,19 @@ mod tests {
             );
         }
         assert!(snap.total_bytes > 0);
+    }
+
+    #[test]
+    fn fnv1a_128_word_mixer_detects_bit_flips_and_tail_lengths() {
+        let seed = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58Du128;
+        let a = vec![0xAAu8; 64];
+        let mut b = a.clone();
+        b[0] ^= 1;
+        let mut c = a.clone();
+        c[63] ^= 1;
+        assert_ne!(fnv1a_128_step(seed, &a), fnv1a_128_step(seed, &b));
+        assert_ne!(fnv1a_128_step(seed, &a), fnv1a_128_step(seed, &c));
+        assert_ne!(fnv1a_128_step(seed, &b), fnv1a_128_step(seed, &c));
+        assert_ne!(fnv1a_128_step(seed, &[0u8; 4]), fnv1a_128_step(seed, &[0u8; 8]));
     }
 }

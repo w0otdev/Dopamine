@@ -11,86 +11,130 @@ mod tweaks;
 use app::{apply_native_rounded_frame, DopamineApp, CARD_H, CARD_W};
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub use scanner::trim_working_set;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-fn find_font_bytes(names: &[&str]) -> Option<Vec<u8>> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(5);
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         dirs.push(std::path::Path::new(&local_app).join(r"Microsoft\Windows\Fonts"));
     }
-    dirs.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
+    let win_fonts = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|r| PathBuf::from(r).join("Fonts"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+    dirs.push(win_fonts);
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let dl = std::path::Path::new(&profile).join("Downloads");
         dirs.push(dl.join("SF-Pro-Rounded"));
         dirs.push(dl);
     }
+    dirs
+}
 
+fn find_font_path(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for name in names {
-        for dir in &dirs {
+        for dir in dirs {
             let path = dir.join(name);
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some(bytes);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
     None
 }
 
-fn load_system_fonts(ctx: &egui::Context) {
+fn load_font_slot(
+    fonts: &mut FontDefinitions,
+    dirs: &[PathBuf],
+    loaded_by_path: &mut HashMap<String, &'static str>,
+    slot_key: &'static str,
+    names: &[&str],
+) -> Option<&'static str> {
+    let path = find_font_path(dirs, names)?;
+    let norm = path.to_string_lossy().to_ascii_lowercase();
+    if let Some(&existing_key) = loaded_by_path.get(&norm) {
+        return Some(existing_key);
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    fonts
+        .font_data
+        .insert(slot_key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+    loaded_by_path.insert(norm, slot_key);
+    Some(slot_key)
+}
+
+fn build_system_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
+    let dirs = font_search_dirs();
+    let mut loaded_by_path = HashMap::with_capacity(3);
 
-    let has_heavy = if let Some(heavy_bytes) =
-        find_font_bytes(&["SF-Pro-Rounded-Heavy.otf", "SF-Pro-Rounded-Bold.otf", "segoeuib.ttf"])
-    {
-        fonts
-            .font_data
-            .insert("sf_heavy".to_owned(), Arc::new(FontData::from_owned(heavy_bytes)));
-        true
-    } else {
-        false
-    };
-
-    let has_bold = if let Some(bold_bytes) =
-        find_font_bytes(&["SF-Pro-Rounded-Bold.otf", "SF-Pro-Rounded-Heavy.otf", "segoeuib.ttf"])
-    {
-        fonts
-            .font_data
-            .insert("sf_bold".to_owned(), Arc::new(FontData::from_owned(bold_bytes)));
-        true
-    } else {
-        false
-    };
-
-    let has_semi = if let Some(semi_bytes) =
-        find_font_bytes(&["SF-Pro-Rounded-Semibold.otf", "SF-Pro-Rounded-Medium.otf", "segoeui.ttf"])
-    {
-        fonts
-            .font_data
-            .insert("sf_semi".to_owned(), Arc::new(FontData::from_owned(semi_bytes)));
-        true
-    } else {
-        false
-    };
+    let heavy_key = load_font_slot(
+        &mut fonts,
+        &dirs,
+        &mut loaded_by_path,
+        "sf_heavy",
+        &[
+            "SF-Pro-Rounded-Heavy.otf",
+            "SF-Pro-Rounded-Bold.otf",
+            "segoeuib.ttf",
+            "segoeui.ttf",
+        ],
+    );
+    let bold_key = load_font_slot(
+        &mut fonts,
+        &dirs,
+        &mut loaded_by_path,
+        "sf_bold",
+        &[
+            "SF-Pro-Rounded-Bold.otf",
+            "SF-Pro-Rounded-Heavy.otf",
+            "segoeuib.ttf",
+            "segoeui.ttf",
+        ],
+    );
+    let semi_key = load_font_slot(
+        &mut fonts,
+        &dirs,
+        &mut loaded_by_path,
+        "sf_semi",
+        &[
+            "SF-Pro-Rounded-Semibold.otf",
+            "SF-Pro-Rounded-Medium.otf",
+            "segoeui.ttf",
+            "segoeuib.ttf",
+        ],
+    );
 
     {
         let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         let mut idx = 0;
-        if has_semi {
-            prop.insert(idx, "sf_semi".to_owned());
+        if let Some(sk) = semi_key {
+            prop.insert(idx, sk.to_owned());
             idx += 1;
         }
-        if has_heavy {
-            prop.insert(idx, "sf_heavy".to_owned());
+        if let Some(hk) = heavy_key {
+            if Some(hk) != semi_key {
+                prop.insert(idx, hk.to_owned());
+            }
         }
     }
 
-    if has_heavy {
+    if let Some(hk) = heavy_key {
+        let mut bold_list = vec![hk.to_owned()];
+        if let Some(sk) = semi_key {
+            if sk != hk {
+                bold_list.push(sk.to_owned());
+            }
+        }
         fonts
             .families
-            .insert(FontFamily::Name("bold".into()), vec!["sf_heavy".to_owned()]);
+            .insert(FontFamily::Name("bold".into()), bold_list);
         fonts
             .families
-            .insert(FontFamily::Name("sf_symbols".into()), vec!["sf_heavy".to_owned()]);
+            .insert(FontFamily::Name("sf_symbols".into()), vec![hk.to_owned()]);
     } else {
         let fallback = fonts
             .families
@@ -105,10 +149,16 @@ fn load_system_fonts(ctx: &egui::Context) {
             .insert(FontFamily::Name("sf_symbols".into()), fallback);
     }
 
-    if has_bold {
+    if let Some(bk) = bold_key {
+        let mut sub_list = vec![bk.to_owned()];
+        if let Some(sk) = semi_key {
+            if sk != bk {
+                sub_list.push(sk.to_owned());
+            }
+        }
         fonts
             .families
-            .insert(FontFamily::Name("sub_bold".into()), vec!["sf_bold".to_owned()]);
+            .insert(FontFamily::Name("sub_bold".into()), sub_list);
     } else {
         let fallback = fonts
             .families
@@ -121,7 +171,24 @@ fn load_system_fonts(ctx: &egui::Context) {
             .insert(FontFamily::Name("sub_bold".into()), fallback);
     }
 
-    ctx.set_fonts(fonts);
+    if fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .is_none_or(Vec::is_empty)
+    {
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts.families.insert(FontFamily::Monospace, prop);
+    }
+
+    fonts
+}
+
+fn load_system_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_system_fonts());
 }
 
 fn load_app_icon() -> egui::IconData {
@@ -172,4 +239,30 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(DopamineApp::new(hwnd, launch)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_fonts_deduplicate_paths_and_populate_families() {
+        let fonts = build_system_fonts();
+        assert!(!fonts.font_data.is_empty());
+        assert!(
+            fonts.font_data.len() <= 3,
+            "unexpected extra font blobs: {}",
+            fonts.font_data.len()
+        );
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name("bold".into()),
+            FontFamily::Name("sub_bold".into()),
+            FontFamily::Name("sf_symbols".into()),
+        ] {
+            let list = fonts.families.get(&family).expect("missing font family");
+            assert!(!list.is_empty(), "font family {family:?} should not be empty");
+        }
+    }
 }

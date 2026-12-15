@@ -90,7 +90,22 @@ impl CategoryStats {
         }
     }
 
+    fn write_top_folders(&self, out: &mut String) -> bool {
+        let mut wrote = false;
+        for (name, bytes) in self.top_folders.iter().filter(|(_, b)| *b > 0).take(2) {
+            if wrote {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+            out.push(' ');
+            write_gb(*bytes, out);
+            wrote = true;
+        }
+        wrote
+    }
+
     pub fn detail_summary(&self, cat: Category) -> String {
+        let mut count_buf = [0u8; 26];
         if self.bytes == 0 {
             return match cat {
                 Category::Trash => "Recycle Bin is empty.".to_string(),
@@ -98,7 +113,7 @@ impl CategoryStats {
                     if self.registry_count > 0 {
                         format!(
                             "{} abandoned registry entries · Safe to clean.",
-                            format_count(self.registry_count)
+                            format_count_buf(self.registry_count, &mut count_buf)
                         )
                     } else {
                         "No clearable caches found.".to_string()
@@ -109,115 +124,132 @@ impl CategoryStats {
             };
         }
 
-        let top_list = || -> String {
-            let parts: Vec<String> = self
-                .top_folders
-                .iter()
-                .take(2)
-                .filter(|(_, b)| *b > 0)
-                .map(|(n, b)| format!("{n} {}", format_gb(*b)))
-                .collect();
-            parts.join(", ")
-        };
+        let has_top = self.top_folders.iter().any(|(_, b)| *b > 0);
+        let mut out = String::with_capacity(80);
 
         match cat {
             Category::Apps => {
-                let top = top_list();
-                if top.is_empty() {
-                    format!("{} files across installed applications.", format_count(self.file_count))
+                if !has_top {
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" files across installed applications.");
                 } else {
-                    format!("Largest: {top}.")
+                    out.push_str("Largest: ");
+                    self.write_top_folders(&mut out);
+                    out.push('.');
                 }
             }
             Category::Developer => {
-                let top = top_list();
-                if top.is_empty() {
-                    "Toolchains, SDKs, and package registries.".to_string()
-                } else if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
-                    format!("Largest: {top} ({} clearable).", format_gb(self.clearable_bytes))
+                if !has_top {
+                    out.push_str("Toolchains, SDKs, and package registries.");
                 } else {
-                    format!("Largest: {top}.")
+                    out.push_str("Largest: ");
+                    self.write_top_folders(&mut out);
+                    if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
+                        out.push_str(" (");
+                        write_gb(self.clearable_bytes, &mut out);
+                        out.push_str(" clearable).");
+                    } else {
+                        out.push('.');
+                    }
                 }
             }
             Category::SocialBrowser => {
-                let top = top_list();
-                let clear_note = if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
-                    format!(" ({} clearable · logins safe)", format_gb(self.clearable_bytes))
+                if !has_top {
+                    out.push_str("Browsers, Zalo, Discord & social apps");
                 } else {
-                    " · logins safe".to_string()
-                };
-                if top.is_empty() {
-                    format!("Browsers, Zalo, Discord & social apps{clear_note}.")
+                    self.write_top_folders(&mut out);
+                }
+                if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
+                    out.push_str(" (");
+                    write_gb(self.clearable_bytes, &mut out);
+                    out.push_str(" clearable · logins safe).");
                 } else {
-                    format!("{top}{clear_note}.")
+                    out.push_str(" · logins safe.");
                 }
             }
             Category::Media => {
-                let top = top_list();
-                if top.is_empty() {
-                    format!("{} photos, videos & audio files.", format_count(self.file_count))
+                if !has_top {
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" photos, videos & audio files.");
                 } else if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
-                    format!("{top} ({} cache clearable).", format_gb(self.clearable_bytes))
+                    self.write_top_folders(&mut out);
+                    out.push_str(" (");
+                    write_gb(self.clearable_bytes, &mut out);
+                    out.push_str(" cache clearable).");
                 } else {
-                    format!("{} items across {top}.", format_count(self.file_count))
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" items across ");
+                    self.write_top_folders(&mut out);
+                    out.push('.');
                 }
             }
             Category::Documents => {
-                let top = top_list();
                 if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
-                    format!("{} duplicates found ({top}).", format_gb(self.clearable_bytes))
-                } else if self.file_count > 0 && !top.is_empty() {
-                    format!("{} files across {top}.", format_count(self.file_count))
+                    write_gb(self.clearable_bytes, &mut out);
+                    out.push_str(" duplicates found (");
+                    self.write_top_folders(&mut out);
+                    out.push_str(").");
+                } else if self.file_count > 0 && has_top {
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" files across ");
+                    self.write_top_folders(&mut out);
+                    out.push('.');
                 } else {
-                    format!("{} local documents and archives.", format_count(self.file_count))
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" local documents and archives.");
                 }
             }
             Category::Installers => {
-                let top = top_list();
-                if top.is_empty() {
-                    "Setup packages, app updaters & Windows Update cache · Safe to remove.".to_string()
+                if !has_top {
+                    out.push_str(
+                        "Setup packages, app updaters & Windows Update cache · Safe to remove.",
+                    );
                 } else {
-                    format!("{top} · Safe to remove.")
+                    self.write_top_folders(&mut out);
+                    out.push_str(" · Safe to remove.");
                 }
             }
             Category::SystemData => {
-                let top = top_list();
-                if top.is_empty() {
-                    "Windows OS files, WinSxS, and protected system state.".to_string()
+                if !has_top {
+                    out.push_str("Windows OS files, WinSxS, and protected system state.");
                 } else {
-                    format!("Windows OS, {top} · Protected system state.")
+                    out.push_str("Windows OS, ");
+                    self.write_top_folders(&mut out);
+                    out.push_str(" · Protected system state.");
                 }
             }
             Category::Caches => {
-                let top = top_list();
                 if self.registry_count > 0 {
-                    if top.is_empty() {
-                        format!(
-                            "{} abandoned registry entries · Apps rebuild caches when needed.",
-                            format_count(self.registry_count)
-                        )
+                    if !has_top {
+                        out.push_str(format_count_buf(self.registry_count, &mut count_buf));
+                        out.push_str(
+                            " abandoned registry entries · Apps rebuild caches when needed.",
+                        );
                     } else {
-                        format!(
-                            "{top} · {} abandoned registry entries.",
-                            format_count(self.registry_count)
-                        )
+                        self.write_top_folders(&mut out);
+                        out.push_str(" · ");
+                        out.push_str(format_count_buf(self.registry_count, &mut count_buf));
+                        out.push_str(" abandoned registry entries.");
                     }
-                } else if top.is_empty() {
-                    "Apps rebuild them when they need them.".to_string()
+                } else if !has_top {
+                    out.push_str("Apps rebuild them when they need them.");
                 } else {
-                    format!("{top} · Apps rebuild them when needed.")
+                    self.write_top_folders(&mut out);
+                    out.push_str(" · Apps rebuild them when needed.");
                 }
             }
             Category::Trash => {
                 if self.file_count == 1 {
-                    "1 item waiting to be permanently deleted.".to_string()
+                    out.push_str("1 item waiting to be permanently deleted.");
                 } else if self.file_count > 1 {
-                    format!("{} items in the Recycle Bin.", format_count(self.file_count))
+                    out.push_str(format_count_buf(self.file_count, &mut count_buf));
+                    out.push_str(" items in the Recycle Bin.");
                 } else {
-                    "Deleted items waiting to be permanently removed.".to_string()
+                    out.push_str("Deleted items waiting to be permanently removed.");
                 }
             }
         }
+        out
     }
 }
 
@@ -307,19 +339,27 @@ pub enum WorkerEvent {
     },
 }
 
-pub fn format_gb(bytes: u64) -> String {
+fn write_gb(bytes: u64, out: &mut String) {
+    use std::fmt::Write;
     if bytes == 0 {
-        return "0.0 GB".to_string();
+        out.push_str("0.0 GB");
+        return;
     }
     let gb = bytes as f64 / GB;
     if gb < 0.1 {
         let mb = (bytes as f64 / MB).round().max(1.0);
-        format!("{mb:.0} MB")
+        let _ = write!(out, "{mb:.0} MB");
     } else if gb >= 1024.0 {
-        format!("{:.2} TB", gb / 1024.0)
+        let _ = write!(out, "{:.2} TB", gb / 1024.0);
     } else {
-        format!("{gb:.1} GB")
+        let _ = write!(out, "{gb:.1} GB");
     }
+}
+
+pub fn format_gb(bytes: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_gb(bytes, &mut out);
+    out
 }
 
 pub fn format_capacity(bytes: u64) -> String {
@@ -336,16 +376,28 @@ pub fn format_capacity(bytes: u64) -> String {
     }
 }
 
-pub fn format_count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
+fn format_count_buf(mut n: u64, buf: &mut [u8; 26]) -> &str {
+    let mut i = buf.len();
+    let mut digits = 0u8;
+    loop {
+        if digits > 0 && digits % 3 == 0 {
+            i -= 1;
+            buf[i] = b',';
         }
-        out.push(ch);
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+        if n == 0 {
+            break;
+        }
     }
-    out.chars().rev().collect()
+    std::str::from_utf8(&buf[i..]).unwrap()
+}
+
+pub fn format_count(n: u64) -> String {
+    let mut buf = [0u8; 26];
+    format_count_buf(n, &mut buf).to_owned()
 }
 
 #[cfg(test)]
@@ -383,5 +435,15 @@ mod tests {
         let msg = stats.detail_summary(Category::Media);
         assert!(msg.contains("1,420 items"));
         assert!(msg.contains("Pictures 4.0 GB"));
+    }
+
+    #[test]
+    fn format_count_handles_boundaries() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(1_420), "1,420");
+        assert_eq!(format_count(1_000_000), "1,000,000");
+        assert_eq!(format_count(u64::MAX), "18,446,744,073,709,551,615");
     }
 }

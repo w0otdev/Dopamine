@@ -241,23 +241,22 @@ impl Row {
     }
 
     pub fn details(&self) -> String {
+        use std::fmt::Write;
         let mut text = format!("{}\n{}", self.title, self.detail);
         if !self.restart.is_empty() {
-            text.push_str(&format!("\nRequires: {}", self.restart));
+            let _ = write!(text, "\nRequires: {}", self.restart);
         }
         if let Some(reason) = &self.blocked {
-            text.push_str(&format!("\n{reason}"));
+            let _ = write!(text, "\n{reason}");
             return text;
         }
+        let default_pick = (self.options.len() == 1).then_some(Pick::Set(0));
         for item in &self.bindings {
-            let mut line = format!("\n{}  ·  {}", item.target.label(), item.current.display());
-            let pick = self
-                .selected
-                .or_else(|| (self.options.len() == 1).then_some(Pick::Set(0)));
+            let _ = write!(text, "\n{}  ·  {}", item.target.label(), item.current.display());
+            let pick = self.selected.or(default_pick);
             if let Some(edit) = pick.and_then(|pick| item.edit(pick)) {
-                line.push_str(&format!(" → {}", edit.desired.display()));
+                let _ = write!(text, " → {}", edit.desired.display());
             }
-            text.push_str(&line);
         }
         text
     }

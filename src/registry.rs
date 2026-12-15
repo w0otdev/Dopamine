@@ -1,7 +1,7 @@
 use crate::model::{Category, CleanItem, CleanTarget};
 use std::collections::HashSet;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -39,31 +39,41 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn find_ignore_ascii_case(haystack: &str, needle_upper: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_upper.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_uppercase() == b))
+}
+
 pub fn expand_known_env_vars(input: &str) -> String {
-    let vars = [
-        ("USERPROFILE", std::env::var("USERPROFILE").ok()),
-        ("LOCALAPPDATA", std::env::var("LOCALAPPDATA").ok()),
-        ("APPDATA", std::env::var("APPDATA").ok()),
-        ("PROGRAMFILES(X86)", std::env::var("ProgramFiles(x86)").ok()),
-        ("PROGRAMFILES", std::env::var("ProgramFiles").ok()),
-        ("PROGRAMDATA", std::env::var("ProgramData").ok()),
-        ("SYSTEMROOT", std::env::var("SystemRoot").ok()),
-        ("WINDIR", std::env::var("windir").ok()),
+    if !input.contains('%') {
+        return input.to_owned();
+    }
+    const VARS: [(&str, &str); 8] = [
+        ("%USERPROFILE%", "USERPROFILE"),
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+        ("%APPDATA%", "APPDATA"),
+        ("%PROGRAMFILES(X86)%", "ProgramFiles(x86)"),
+        ("%PROGRAMFILES%", "ProgramFiles"),
+        ("%PROGRAMDATA%", "ProgramData"),
+        ("%SYSTEMROOT%", "SystemRoot"),
+        ("%WINDIR%", "windir"),
     ];
 
     let mut out = input.to_string();
-    for (name, val_opt) in vars {
-        let Some(val) = val_opt else {
+    for (token_upper, env_name) in VARS {
+        if find_ignore_ascii_case(&out, token_upper).is_none() {
+            continue;
+        }
+        let Ok(val) = std::env::var(env_name) else {
             continue;
         };
-        let token = format!("%{name}%");
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let token_lower = token.to_ascii_lowercase();
-            let Some(pos) = lower.find(&token_lower) else {
-                break;
-            };
-            out.replace_range(pos..pos + token.len(), &val);
+        while let Some(pos) = find_ignore_ascii_case(&out, token_upper) {
+            out.replace_range(pos..pos + token_upper.len(), &val);
         }
     }
     out
@@ -120,7 +130,14 @@ pub fn is_safe_abandoned_local_path(raw_path: &str, mounted_fixed_drives: &[Stri
         return false;
     }
 
-    let lower = expanded.replace('/', "\\").to_ascii_lowercase();
+    let mut lower = String::with_capacity(expanded.len());
+    for b in expanded.bytes() {
+        lower.push(if b == b'/' {
+            '\\'
+        } else {
+            (b as char).to_ascii_lowercase()
+        });
+    }
     for blocked in [
         "\\windows\\",
         "\\system32\\",
@@ -157,24 +174,45 @@ fn open_hkcu_key(subkey: &str, access: u32) -> Option<RegKeyHandle> {
     }
 }
 
-fn decode_utf16_z(slice: &[u16]) -> String {
-    let end = slice.iter().position(|&w| w == 0).unwrap_or(slice.len());
-    String::from_utf16_lossy(&slice[..end])
+fn decode_utf16_le_z(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for res in std::char::decode_utf16(
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0),
+    ) {
+        out.push(res.unwrap_or('\u{FFFD}'));
+    }
+    out
 }
 
 pub(crate) fn enum_reg_values_hkcu(subkey: &str) -> Vec<(String, u32, String)> {
+    enum_reg_values_hkcu_inner(subkey, true)
+}
+
+fn enum_reg_values_hkcu_inner(subkey: &str, read_strings: bool) -> Vec<(String, u32, String)> {
     let Some(h) = open_hkcu_key(subkey, KEY_READ) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut name_buf = vec![0u16; 1024];
-    let mut data_buf = vec![0u8; 4096];
+    let mut data_buf = if read_strings {
+        vec![0u8; 4096]
+    } else {
+        Vec::new()
+    };
     let mut idx: u32 = 0;
 
     loop {
         let mut name_len = name_buf.len() as u32;
         let mut data_len = data_buf.len() as u32;
         let mut reg_type: u32 = 0;
+        let data_ptr = if read_strings {
+            data_buf.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
         let status = unsafe {
             RegEnumValueW(
                 h.0,
@@ -183,8 +221,12 @@ pub(crate) fn enum_reg_values_hkcu(subkey: &str) -> Vec<(String, u32, String)> {
                 &mut name_len,
                 std::ptr::null_mut(),
                 &mut reg_type,
-                data_buf.as_mut_ptr(),
-                &mut data_len,
+                data_ptr,
+                if read_strings {
+                    &mut data_len
+                } else {
+                    std::ptr::null_mut()
+                },
             )
         };
         if status == ERROR_NO_MORE_ITEMS {
@@ -195,12 +237,8 @@ pub(crate) fn enum_reg_values_hkcu(subkey: &str) -> Vec<(String, u32, String)> {
             continue;
         }
         let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        let val_str = if reg_type == 1 || reg_type == 2 {
-            let words: Vec<u16> = data_buf[..(data_len as usize).min(data_buf.len())]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            decode_utf16_z(&words)
+        let val_str = if read_strings && (reg_type == 1 || reg_type == 2) {
+            decode_utf16_le_z(&data_buf[..(data_len as usize).min(data_buf.len())])
         } else {
             String::new()
         };
@@ -247,8 +285,8 @@ fn read_reg_string_hkcu(subkey: &str, value_name: Option<&str>) -> Option<String
     let h = open_hkcu_key(subkey, KEY_READ)?;
     let val_w = value_name.map(to_wide_null);
     let val_ptr = val_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
-    let mut buf = vec![0u8; 4096];
-    let mut len = buf.len() as u32;
+    let mut stack_buf = [0u8; 1024];
+    let mut len = stack_buf.len() as u32;
     let mut reg_type: u32 = 0;
     let status = unsafe {
         RegQueryValueExW(
@@ -256,18 +294,36 @@ fn read_reg_string_hkcu(subkey: &str, value_name: Option<&str>) -> Option<String
             val_ptr,
             std::ptr::null_mut(),
             &mut reg_type,
-            buf.as_mut_ptr(),
+            stack_buf.as_mut_ptr(),
             &mut len,
         )
     };
+    if status == ERROR_MORE_DATA && (reg_type == 1 || reg_type == 2) && len > 0 && len <= 64 * 1024 {
+        let mut heap_buf = vec![0u8; len as usize];
+        let mut heap_len = len;
+        let status2 = unsafe {
+            RegQueryValueExW(
+                h.0,
+                val_ptr,
+                std::ptr::null_mut(),
+                &mut reg_type,
+                heap_buf.as_mut_ptr(),
+                &mut heap_len,
+            )
+        };
+        if status2 != ERROR_SUCCESS || (reg_type != 1 && reg_type != 2) {
+            return None;
+        }
+        return Some(decode_utf16_le_z(
+            &heap_buf[..(heap_len as usize).min(heap_buf.len())],
+        ));
+    }
     if status != ERROR_SUCCESS || (reg_type != 1 && reg_type != 2) {
         return None;
     }
-    let words: Vec<u16> = buf[..(len as usize).min(buf.len())]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    Some(decode_utf16_z(&words))
+    Some(decode_utf16_le_z(
+        &stack_buf[..(len as usize).min(stack_buf.len())],
+    ))
 }
 
 fn strip_muicache_suffix(name: &str) -> &str {
@@ -318,7 +374,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
     let mut seen_ids = HashSet::new();
 
     // 1. MuiCache
-    for (val_name, _, _) in enum_reg_values_hkcu(SUBKEY_MUICACHE) {
+    for (val_name, _, _) in enum_reg_values_hkcu_inner(SUBKEY_MUICACHE, false) {
         if val_name.eq_ignore_ascii_case("LangID") {
             continue;
         }
@@ -330,7 +386,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 2. Compatibility Assistant Store & 3. AppCompatFlags\Layers
     for subkey in [SUBKEY_COMPAT_STORE, SUBKEY_COMPAT_LAYERS] {
-        for (val_name, _, _) in enum_reg_values_hkcu(subkey) {
+        for (val_name, _, _) in enum_reg_values_hkcu_inner(subkey, false) {
             if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
                 push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
             }
@@ -441,7 +497,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     if deep_mode {
         // 8. Compatibility Assistant Persisted
-        for (val_name, _, _) in enum_reg_values_hkcu(SUBKEY_COMPAT_PERSISTED) {
+        for (val_name, _, _) in enum_reg_values_hkcu_inner(SUBKEY_COMPAT_PERSISTED, false) {
             if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
                 push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_COMPAT_PERSISTED, val_name);
             }
@@ -453,7 +509,7 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
             SUBKEY_FEATURE_BADGE,
             SUBKEY_FEATURE_JUMP,
         ] {
-            for (val_name, _, _) in enum_reg_values_hkcu(subkey) {
+            for (val_name, _, _) in enum_reg_values_hkcu_inner(subkey, false) {
                 if is_deep_abandoned_feature_usage_value(&val_name, mounted_fixed_drives) {
                     push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
                 }

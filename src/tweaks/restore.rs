@@ -9,6 +9,19 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid restore record.")
 }
 
+fn format_decimal_u128(mut n: u128, buf: &mut [u8; 39]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap()
+}
+
 impl Value {
     pub(super) fn display(&self) -> String {
         match self {
@@ -24,14 +37,26 @@ impl Value {
     // Length-prefixed UTF-8 keeps arbitrary registry text (including newlines)
     // and the distinction between an empty string and an absent value.
     fn append(&self, output: &mut String) {
-        let (kind, data) = match self {
-            Self::Absent => ('-', String::new()),
-            Self::Text(s) => ('s', s.clone()),
-            Self::Number(n) => ('d', n.to_string()),
-            Self::Wide(n) => ('q', n.to_string()),
-            Self::Plan(id) => ('p', id.to_string()),
-        };
-        output.push_str(&format!("{kind}{}:{data}", data.len()));
+        use std::fmt::Write;
+        let mut tmp = [0u8; 39];
+        match self {
+            Self::Absent => output.push_str("-0:"),
+            Self::Text(s) => {
+                let _ = write!(output, "s{}:{s}", s.len());
+            }
+            Self::Number(n) => {
+                let s = format_decimal_u128(*n as u128, &mut tmp);
+                let _ = write!(output, "d{}:{s}", s.len());
+            }
+            Self::Wide(n) => {
+                let s = format_decimal_u128(*n as u128, &mut tmp);
+                let _ = write!(output, "q{}:{s}", s.len());
+            }
+            Self::Plan(id) => {
+                let s = format_decimal_u128(*id, &mut tmp);
+                let _ = write!(output, "p{}:{s}", s.len());
+            }
+        }
     }
 
     fn take(input: &mut &str) -> io::Result<Self> {
