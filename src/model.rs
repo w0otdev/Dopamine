@@ -49,6 +49,7 @@ impl Category {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn color(self) -> Color32 {
         match self {
             Category::Apps => Color32::from_rgb(0x3B, 0x82, 0xF6),
