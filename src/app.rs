@@ -1,7 +1,12 @@
+mod clean_button;
+mod footer;
+mod motion;
+mod tweak_pc;
+
 use crate::bar::StorageBarState;
 use crate::icons::{
-    draw_category_icon, draw_check_icon, draw_close_icon, draw_open_arrow_icon, draw_rescan_icon,
-    draw_spinner,
+    draw_category_icon, draw_category_icon_tinted, draw_check_icon, draw_close_icon,
+    draw_open_arrow_icon, draw_rescan_icon,
 };
 use crate::model::{
     format_capacity, format_count, format_gb, Category, CategoryStats, CleanItem, CleanTarget,
@@ -31,10 +36,76 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const CARD_W: f32 = 728.0;
-pub const CARD_H: f32 = 412.0;
+const BAR_HEIGHT: f32 = 144.0;
+pub const CARD_H: f32 = 316.0 + BAR_HEIGHT;
 const CARD_RADIUS: f32 = 16.0;
 const PAD_X: f32 = 28.0;
+const SELECTED_INK: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x11);
+
 const DWMWCP_ROUND: u32 = 2;
+
+fn matrix_rect(card: Rect) -> Rect {
+    Rect::from_min_size(
+        card.min + vec2(PAD_X, 84.0),
+        vec2(card.width() - PAD_X * 2.0, BAR_HEIGHT),
+    )
+}
+
+fn category_rect(bar: Rect, index: usize) -> Rect {
+    let gap = 24.0;
+    let width = (bar.width() - gap * 2.0) / 3.0;
+    let x = bar.left() + (index % 3) as f32 * (width + gap);
+    let y = bar.bottom() + 24.0 + (index / 3) as f32 * 38.0;
+    Rect::from_min_size(pos2(x - 8.0, y + 3.0), vec2(width + 16.0, 30.0))
+}
+
+fn paint_category(
+    painter: &egui::Painter,
+    rect: Rect,
+    slot: Category,
+    tabs: &motion::CategoryFrame,
+    draw: impl Fn(&egui::Painter, bool),
+) {
+    let amount = tabs.fill[slot.index()];
+    let edge = rect.left() + rect.width() * amount;
+    if amount < 1.0 {
+        draw(&painter.with_clip_rect(rect.with_min_x(edge)), false);
+    }
+    if amount > 0.0 {
+        let tint = 0.20 * (1.0 - tabs.pinned[slot.index()]);
+        let revealed = rect.with_max_x(edge);
+        painter.rect_filled(revealed, 6, slot.color().lerp_to_gamma(Color32::WHITE, tint));
+        draw(&painter.with_clip_rect(revealed), true);
+    }
+}
+
+fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: f32) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, ui.id().with(("refresh", label)), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hover = motion::control(
+        ui.ctx(),
+        response.id.with("hover"),
+        enabled && (response.hovered() || response.has_focus()),
+    );
+    let color = if enabled {
+        Color32::from_rgb(0x9A, 0x9D, 0xA2)
+            .lerp_to_gamma(Color32::from_rgb(0xF3, 0xF4, 0xF6), hover)
+    } else {
+        Color32::from_rgb(0x52, 0x55, 0x5A)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, Color32::from_white_alpha((14.0 * hover) as u8));
+    draw_rescan_icon(painter, rect.left_center() + vec2(14.0, 0.0), 12.5, color, angle);
+    painter.text(
+        rect.right_center() - vec2(10.0, 0.0),
+        Align2::RIGHT_CENTER,
+        label,
+        bold_font(12.2),
+        color,
+    );
+    enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
 
 pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
@@ -100,6 +171,30 @@ pub struct LaunchOptions {
     pub deep_mode: bool,
     pub drive: Option<String>,
     pub auto_clear: Option<String>,
+    pub tweaks: Option<String>,
+}
+
+impl LaunchOptions {
+    pub fn elevation_args(&self) -> String {
+        // Rebuild only recognized options. Drive roots are passed as C: without a trailing slash.
+        let mut params = String::from("--elevation-requested");
+        if self.deep_mode {
+            params.push_str(" --deep");
+        }
+        if let Some(drive) = &self.drive {
+            params.push_str(" --drive ");
+            params.push_str(drive.trim_end_matches('\\'));
+        }
+        if let Some(scope) = &self.auto_clear {
+            params.push_str(" --clear ");
+            params.push_str(scope);
+        }
+        if let Some(choices) = &self.tweaks {
+            params.push_str(" --tweaks=");
+            params.push_str(choices);
+        }
+        params
+    }
 }
 
 pub fn parse_launch_args(args: &[String]) -> LaunchOptions {
@@ -111,7 +206,7 @@ pub fn parse_launch_args(args: &[String]) -> LaunchOptions {
             "--drive" => {
                 if let Some(val) = args.get(i + 1) {
                     let trimmed = val.trim();
-                    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+                    if trimmed.as_bytes().get(1) == Some(&b':') && trimmed.as_bytes()[0].is_ascii_alphabetic() {
                         opts.drive = Some(format!("{}:\\", &trimmed[0..1].to_ascii_uppercase()));
                     }
                     i += 1;
@@ -134,6 +229,12 @@ pub fn parse_launch_args(args: &[String]) -> LaunchOptions {
                         opts.auto_clear = Some(lower);
                     }
                     i += 1;
+                }
+            }
+            arg if arg.starts_with("--tweaks=") => {
+                let choices = &arg["--tweaks=".len()..];
+                if choices.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b'u' | b'-' | b',')) {
+                    opts.tweaks = Some(choices.to_owned());
                 }
             }
             _ => {}
@@ -213,12 +314,14 @@ pub struct DopamineApp {
     hovered_bar: Option<Category>,
     hovered_legend: Option<Category>,
     pinned_cat: Option<Category>,
-    row_hover_t: [f32; 9],
-    rescan_hover_t: f32,
-    deep_hover_t: f32,
     rescan_spin_vel: f32,
     sub_key: SubtitleKey,
-    sub_anim: f32,
+    subtitle: motion::Transition,
+    category_tabs: motion::Categories,
+    drive_tabs: motion::Slide,
+    page_slide: motion::Slide,
+    footer: footer::Footer,
+    tweak_page: Option<tweak_pc::Page>,
     bar: StorageBarState,
     rx: Receiver<WorkerEvent>,
     tx: mpsc::Sender<WorkerEvent>,
@@ -237,8 +340,17 @@ impl DopamineApp {
             .or_else(|| drives.first().cloned())
             .unwrap_or_else(|| "C:\\".to_string());
         let deep_mode = launch.deep_mode;
+        let drive_index = drives.iter().position(|d| d == &selected_drive).unwrap_or(0);
         let is_elevated = is_process_elevated();
-        let pending_auto_clear = launch.auto_clear.as_deref().and_then(parse_clear_scope);
+        let tweaks = launch.tweaks;
+        let pending_auto_clear = launch
+            .auto_clear
+            .as_deref()
+            .filter(|_| match &launch.drive {
+                Some(drive) => drive.eq_ignore_ascii_case(&selected_drive),
+                None => true,
+            })
+            .and_then(parse_clear_scope);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         spawn_scan(selected_drive.clone(), deep_mode, tx.clone(), cancel.clone());
@@ -270,12 +382,14 @@ impl DopamineApp {
             hovered_bar: None,
             hovered_legend: None,
             pinned_cat: None,
-            row_hover_t: [0.0; 9],
-            rescan_hover_t: 0.0,
-            deep_hover_t: 0.0,
             rescan_spin_vel: 5.8,
             sub_key: SubtitleKey::Scanning,
-            sub_anim: 1.0,
+            subtitle: motion::Transition::default(),
+            category_tabs: motion::Categories::default(),
+            drive_tabs: motion::Slide::new(drive_index),
+            page_slide: motion::Slide::new(usize::from(tweaks.is_some())),
+            footer: footer::Footer::default(),
+            tweak_page: tweaks.map(tweak_pc::Page::new),
             bar: StorageBarState::default(),
             rx,
             tx,
@@ -292,6 +406,11 @@ impl DopamineApp {
         self.worker_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.worker_cancel = cancel.clone();
+        // Ignore queued events from a cancelled scan when switching drives or modes.
+        (self.tx, self.rx) = mpsc::channel();
+        self.bar.reset_cleanup();
+        self.hovered_bar = None;
+        self.hovered_legend = None;
         self.is_scanning = true;
         self.pinned_cat = None;
         self.pending_auto_clear = None;
@@ -316,6 +435,10 @@ impl DopamineApp {
             return;
         }
         self.selected_drive = drive;
+        self.snapshot = DiskSnapshot::default();
+        self.bar.display_bytes = [0.0; 9];
+        self.display_free_f = 0.0;
+        self.display_used_f = 0.0;
         self.start_rescan();
     }
 
@@ -335,7 +458,7 @@ impl DopamineApp {
         self.last_dism_cleaned = false;
         self.status_path.clear();
 
-        self.bar.trigger_clear_tail(active_cat);
+        self.bar.begin_cleanup(self.clearing_initial_cats);
         let drive = self.snapshot.drive_root.clone();
         let finished_cat = match scope {
             ClearScope::Single(c) => Some(c),
@@ -473,7 +596,6 @@ impl DopamineApp {
                     self.clearing_active_cat = Some(active_cat);
                     self.snapshot.used_bytes =
                         self.clearing_initial_used.saturating_sub(bytes_freed);
-                    self.bar.trigger_clear_tail(active_cat);
                     for i in 0..9 {
                         self.snapshot.categories[i].bytes =
                             self.clearing_initial_cats[i].saturating_sub(freed_by_cat[i]);
@@ -491,8 +613,7 @@ impl DopamineApp {
                     disk_used,
                     disk_free,
                 } => {
-                    self.clearing = None;
-                    self.clearing_active_cat = None;
+                    // Keep the cleaning controls active until the last LEDs have detached.
                     self.status_path.clear();
                     self.last_freed_bytes = Some(bytes_freed);
                     self.last_cleared_registry = registry_cleared;
@@ -519,9 +640,6 @@ impl DopamineApp {
                     for i in 0..9 {
                         self.snapshot.categories[i].bytes =
                             self.clearing_initial_cats[i].saturating_sub(freed_by_cat[i]);
-                        if freed_by_cat[i] > 0 {
-                            self.bar.trigger_clear_tail(Category::ALL[i]);
-                        }
                     }
                     self.snapshot.categories[Category::Trash.index()].file_count = remaining_items;
 
@@ -574,12 +692,16 @@ impl DopamineApp {
         arr
     }
 
-    fn active_focus(&self) -> Option<Category> {
+    fn hovered_category(&self) -> Option<Category> {
         if self.is_scanning || self.clearing.is_some() {
             None
         } else {
-            self.hovered_bar.or(self.hovered_legend).or(self.pinned_cat)
+            self.hovered_bar.or(self.hovered_legend)
         }
+    }
+
+    fn active_focus(&self) -> Option<Category> {
+        self.hovered_category().or(self.pinned_cat)
     }
 
     fn is_cat_clearable(&self, cat: Category) -> bool {
@@ -638,15 +760,17 @@ impl DopamineApp {
     }
 
     fn clearing_bar_cat(&self) -> Option<Category> {
-        match self.clearing {
-            Some(ClearScope::Single(c)) => Some(c),
-            Some(ClearScope::All) => self.clearing_active_cat,
-            None => None,
-        }
+        self.bar.dissolving_category().or(self.clearing_active_cat)
     }
 }
 
 impl eframe::App for DopamineApp {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.bar.destroy_gl(gl);
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0x20 as f32 / 255.0, 0x22 as f32 / 255.0, 0x24 as f32 / 255.0, 1.0]
     }
@@ -672,8 +796,20 @@ impl eframe::App for DopamineApp {
             }
         }
 
+        let time = ctx.input(|i| i.time);
+        if self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing)
+            && ctx.input(|input| input.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.pinned_cat.is_some() {
+            if ctx.memory(|m| m.any_popup_open()) {
+                ctx.memory_mut(|m| m.close_popup());
+            } else if let Some(page) = &mut self.tweak_page {
+                if !page.back(time) {
+                    self.page_slide.position(ctx, time, 0);
+                }
+            } else if self.pinned_cat.is_some() {
                 self.pinned_cat = None;
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -698,8 +834,24 @@ impl eframe::App for DopamineApp {
             ui_animating = true;
         }
 
+        let target_bytes = self.current_target_bytes();
+        if self.clearing.is_some() {
+            self.bar
+                .animate_cleanup(&target_bytes, self.snapshot.total_bytes, dt);
+            if self.last_freed_bytes.is_some() && self.bar.dissolving_category().is_none() {
+                self.clearing = None;
+                self.clearing_active_cat = None;
+            }
+        }
+        let freed = if self.clearing.is_some() {
+            self.bar.released_bytes(&self.clearing_initial_cats)
+        } else {
+            0.0
+        };
         let target_used = if self.is_scanning {
             self.scanned_total as f64
+        } else if self.clearing.is_some() {
+            (self.clearing_initial_used as f64 - freed).max(0.0)
         } else {
             self.snapshot.used_bytes as f64
         };
@@ -718,34 +870,18 @@ impl eframe::App for DopamineApp {
             self.display_free_f = target_free;
         }
 
-        let target_bytes = self.current_target_bytes();
-        let active_focus = self.active_focus();
-        let bar_animating = self
-            .bar
-            .step_animations(&target_bytes, active_focus, self.is_scanning, dt);
-
-        let next_sub_key = if self.is_scanning {
-            SubtitleKey::Scanning
-        } else if let Some(c) = self.clearing {
-            SubtitleKey::Clearing(c)
-        } else if let Some(c) = active_focus {
-            SubtitleKey::Category(c)
-        } else if self.last_freed_bytes.is_some() {
-            SubtitleKey::Freed
-        } else {
-            SubtitleKey::Idle
-        };
-        if next_sub_key != self.sub_key {
-            self.sub_key = next_sub_key;
-            self.sub_anim = 0.0;
+        let page_t = self.page_slide.sample(ctx, time);
+        if self.page_slide.returning() && page_t == 0.0 {
+            self.tweak_page = None;
         }
-        if self.sub_anim < 1.0 {
-            self.sub_anim = (self.sub_anim + dt / 0.16).min(1.0);
-            ui_animating = true;
-        }
-        let sub_ease = 1.0 - (1.0 - self.sub_anim).powi(3);
-        let sub_y_offset = (1.0 - sub_ease) * 3.0;
-        let time = ctx.input(|i| i.time);
+        let tabs = self.category_tabs.sample(ctx, time);
+        let bar_animating = self.bar.step_animations(
+            &target_bytes,
+            tabs.highlight,
+            tabs.zoom,
+            self.is_scanning,
+            dt,
+        );
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -799,37 +935,20 @@ impl eframe::App for DopamineApp {
                     self.pinned_cat = None;
                 }
 
-                // Hover-only close button
-                let close_rect = Rect::from_center_size(
-                    pos2(card.right() - 16.0, card.top() + 16.0),
-                    vec2(20.0, 20.0),
-                );
-                let card_hovered = ui
-                    .input(|i| i.pointer.hover_pos())
-                    .map(|p| card.contains(p))
-                    .unwrap_or(false);
-                let close_resp = ui.interact(close_rect, ui.id().with("close_btn"), Sense::click());
-                if card_hovered || close_resp.hovered() {
-                    if close_resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        painter.circle_filled(
-                            close_rect.center(),
-                            9.5,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                        );
+                if page_t >= 1.0 {
+                    self.show_tweaks(ui, card, footer_rect, page_t, time);
+                    if !self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing) {
+                        close_button(ui, card);
                     }
-                    let c = if close_resp.hovered() {
-                        Color32::from_rgb(0xF3, 0xF4, 0xF6)
-                    } else {
-                        Color32::from_rgb(0x6E, 0x71, 0x76)
-                    };
-                    draw_close_icon(painter, close_rect.center(), 10.5, c);
-                }
-                if close_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
 
                 // --- HEADER LINE 1 ---
+                let storage_active = self.tweak_page.is_none();
+                let slide = vec2(-6.0 * page_t, 0.0);
+                let window = card;
+                let card = card.translate(slide);
+                let storage_footer = footer_rect.translate(slide);
                 let left_x = card.left() + PAD_X;
                 let right_x = card.right() - PAD_X;
                 let used_text = format_gb(self.display_used_f.round().max(0.0) as u64);
@@ -851,188 +970,156 @@ impl eframe::App for DopamineApp {
                     Color32::WHITE,
                 );
 
-                // Clean Rescan & Deep toggle pills (top-right)
-                let rescan_rect = Rect::from_min_max(
-                    pos2(right_x - 94.0, card.top() + 22.0),
-                    pos2(right_x - 14.0, card.top() + 48.0),
-                );
-                let deep_rect = Rect::from_min_max(
-                    pos2(rescan_rect.left() - 78.0, card.top() + 22.0),
-                    pos2(rescan_rect.left() - 8.0, card.top() + 48.0),
-                );
+                // Keep the action row fixed while disk usage animates.
+                let tweak_rect = last_toolbar_action(card, 96.0);
+                let rescan_rect = Rect::from_min_size(tweak_rect.left_top() - vec2(92.0, 0.0), vec2(82.0, 28.0));
+                let deep_rect = Rect::from_min_size(rescan_rect.left_top() - vec2(114.0, 0.0), vec2(110.0, 28.0));
+                let can_open = self.clearing.is_none() && self.pending_auto_clear.is_none()
+                    && self.page_slide.returning();
+                if tweak_pc::open_button(ui, tweak_rect, can_open) {
+                    self.hovered_bar = None;
+                    self.hovered_legend = None;
+                    self.tweak_page.get_or_insert_with(|| tweak_pc::Page::new(String::new()));
+                    self.page_slide.position(ctx, time, 1);
+                }
 
-                // Compact inline fixed-drive switcher pills (only when >1 fixed drive exists)
-                if self.drives.len() > 1 {
-                    let mut pill_x = left_x + used_w + 3.0 + cap_w + 14.0;
-                    let pill_y = card.top() + 25.0;
-                    let max_x = deep_rect.left() - 12.0;
-                    let can_switch = self.clearing.is_none();
-                    let drives = self.drives.clone();
-                    for drv in drives {
-                        if pill_x + 28.0 > max_x {
-                            break;
-                        }
-                        let label = drv.trim_end_matches('\\');
-                        let r = Rect::from_min_size(pos2(pill_x, pill_y), vec2(28.0, 20.0));
-                        let resp = ui.interact(
-                            r,
-                            ui.id().with(("drv_pill", label)),
+                let count = self.drives.len();
+                let drive_right = deep_rect.left() - 12.0;
+                let drive_left = drive_right - (count as f32 * 28.0 - 4.0);
+                let can_switch = storage_active && self.clearing.is_none();
+                if count > 1 && (count > 4 || drive_left < left_x + used_w + cap_w + 15.0) {
+                    let rect = Rect::from_center_size(
+                        pos2(drive_right - 25.0, deep_rect.center().y),
+                        vec2(50.0, 26.0),
+                    );
+                    if let Some(drive) = drive_menu(ui, rect, &self.drives, &self.selected_drive, can_switch) {
+                        self.switch_drive(drive);
+                        self.subtitle.start(time);
+                    }
+                } else if count > 1 {
+                    let origin = pos2(drive_left, deep_rect.center().y - 11.0);
+                    let tab_rect = |i: f32| {
+                        Rect::from_min_size(origin + vec2(i * 28.0, 0.0), vec2(24.0, 22.0))
+                    };
+                    let mut selected = self.drives.iter()
+                        .position(|d| d.eq_ignore_ascii_case(&self.selected_drive))
+                        .unwrap_or(0);
+                    let mut hovered_drive = None;
+                    for index in 0..count {
+                        let response = ui.interact(
+                            tab_rect(index as f32),
+                            ui.id().with(("drv_pill", index)),
                             if can_switch { Sense::click() } else { Sense::hover() },
                         );
-                        let is_sel = drv.eq_ignore_ascii_case(&self.selected_drive);
-                        if resp.hovered() && can_switch && !is_sel {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if can_switch && index != selected {
+                            if response.hovered() {
+                                hovered_drive = Some(index);
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if response.clicked() {
+                                selected = index;
+                                self.switch_drive(self.drives[index].clone());
+                                self.subtitle.start(time);
+                            }
                         }
-                        if is_sel {
-                            painter.rect_filled(
-                                r,
-                                CornerRadius::same(6),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                            );
-                            painter.rect_stroke(
-                                r,
-                                CornerRadius::same(6),
-                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else if resp.hovered() && can_switch {
-                            painter.rect_filled(
-                                r,
-                                CornerRadius::same(6),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                            );
-                        }
-                        let col = if is_sel {
-                            Color32::from_rgb(0xF3, 0xF4, 0xF6)
-                        } else if resp.hovered() && can_switch {
+                    }
+                    let position = self.drive_tabs.position(ctx, time, selected);
+                    if let Some(index) = hovered_drive {
+                        painter.rect_filled(tab_rect(index as f32), 6, Color32::from_white_alpha(12));
+                    }
+                    if position < count as f32 {
+                        painter.rect_filled(tab_rect(position), 6, Color32::from_rgb(0x36, 0x38, 0x3B));
+                    }
+                    for (index, drive) in self.drives.iter().enumerate() {
+                        let base = if hovered_drive == Some(index) {
                             Color32::from_rgb(0xB8, 0xBC, 0xC2)
                         } else {
                             Color32::from_rgb(0x7C, 0x80, 0x87)
                         };
-                        painter.text(r.center(), Align2::CENTER_CENTER, label, bold_font(11.0), col);
-                        if resp.clicked() && can_switch && !is_sel {
-                            self.switch_drive(drv);
-                        }
-                        pill_x += 32.0;
+                        let proximity = (1.0 - (position - index as f32).abs()).max(0.0);
+                        let color = base.lerp_to_gamma(Color32::from_rgb(0xF3, 0xF4, 0xF6), proximity);
+                        painter.text(
+                            tab_rect(index as f32).center(),
+                            Align2::CENTER_CENTER,
+                            drive.trim_end_matches('\\'),
+                            bold_font(11.0),
+                            color,
+                        );
                     }
                 }
-                let deep_enabled = self.clearing.is_none();
-                let deep_resp = ui.interact(
+                if clean_button::toggle(
+                    ui,
                     deep_rect,
-                    ui.id().with("deep_mode_btn"),
-                    if deep_enabled { Sense::click() } else { Sense::hover() },
-                );
-                let target_dh = if deep_enabled && deep_resp.hovered() { 1.0 } else { 0.0 };
-                let d_diff = target_dh - self.deep_hover_t;
-                if d_diff.abs() > 0.01 {
-                    self.deep_hover_t += d_diff * (1.0 - (-16.0 * dt).exp());
-                    ui_animating = true;
-                } else {
-                    self.deep_hover_t = target_dh;
-                }
-                if deep_resp.hovered() && deep_enabled {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if self.deep_mode {
-                    painter.rect_filled(
-                        deep_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, (34.0 + 10.0 * self.deep_hover_t) as u8),
-                    );
-                    painter.rect_stroke(
-                        deep_rect,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 140)),
-                        egui::StrokeKind::Inside,
-                    );
-                } else if self.deep_hover_t > 0.01 {
-                    painter.rect_filled(
-                        deep_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * self.deep_hover_t) as u8),
-                    );
-                }
-                let dot_col = if self.deep_mode {
-                    if self.is_elevated {
-                        Color32::from_rgb(0x4A, 0xDE, 0x80)
-                    } else {
-                        Color32::from_rgb(0xF5, 0x9E, 0x0B)
-                    }
-                } else if deep_resp.hovered() && deep_enabled {
-                    Color32::from_rgb(0xB8, 0xBC, 0xC2)
-                } else {
-                    Color32::from_rgb(0x7C, 0x80, 0x87)
-                };
-                painter.circle_filled(pos2(deep_rect.left() + 13.0, deep_rect.center().y), 3.2, dot_col);
-                let deep_text_col = if !deep_enabled {
-                    Color32::from_rgb(0x52, 0x55, 0x5A)
-                } else if self.deep_mode {
-                    Color32::from_rgb(0xFE, 0xF3, 0xC7)
-                } else if deep_resp.hovered() {
-                    Color32::from_rgb(0xF3, 0xF4, 0xF6)
-                } else {
-                    Color32::from_rgb(0x9A, 0x9D, 0xA2)
-                };
-                painter.text(
-                    pos2(deep_rect.right() - 10.0, deep_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "Deep",
-                    bold_font(12.2),
-                    deep_text_col,
-                );
-                if deep_resp.clicked() && deep_enabled {
+                    self.deep_mode,
+                    self.is_scanning,
+                    storage_active && self.clearing.is_none(),
+                ) {
                     self.deep_mode = !self.deep_mode;
                     self.start_rescan();
                 }
 
-                let rescan_enabled = self.clearing.is_none();
-                let rescan_resp = ui.interact(
-                    rescan_rect,
-                    ui.id().with("rescan_btn"),
-                    if rescan_enabled { Sense::click() } else { Sense::hover() },
-                );
-                let target_rh = if rescan_enabled && rescan_resp.hovered() { 1.0 } else { 0.0 };
-                let r_diff = target_rh - self.rescan_hover_t;
-                if r_diff.abs() > 0.01 {
-                    self.rescan_hover_t += r_diff * (1.0 - (-16.0 * dt).exp());
-                    ui_animating = true;
-                } else {
-                    self.rescan_hover_t = target_rh;
-                }
-                if self.rescan_hover_t > 0.01 {
-                    painter.rect_filled(
-                        rescan_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * self.rescan_hover_t) as u8),
-                    );
-                }
-                let rescan_col = if !rescan_enabled {
-                    Color32::from_rgb(0x52, 0x55, 0x5A)
-                } else if rescan_resp.hovered() {
-                    Color32::from_rgb(0xF3, 0xF4, 0xF6)
-                } else {
-                    Color32::from_rgb(0x9A, 0x9D, 0xA2)
-                };
-                if rescan_resp.hovered() && rescan_enabled {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                draw_rescan_icon(
-                    painter,
-                    pos2(rescan_rect.left() + 14.0, rescan_rect.center().y),
-                    12.5,
-                    rescan_col,
-                    self.rescan_angle,
-                );
-                painter.text(
-                    pos2(rescan_rect.right() - 10.0, rescan_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "Rescan",
-                    bold_font(12.2),
-                    rescan_col,
-                );
-                if rescan_resp.clicked() && rescan_enabled {
+                let rescan_enabled = storage_active && self.clearing.is_none();
+                if refresh_action(ui, rescan_rect, "Rescan", rescan_enabled, self.rescan_angle) {
                     self.start_rescan();
                 }
+
+                // --- LUMINOUS OLED DOT-MATRIX BAR ---
+                let bar_rect = matrix_rect(card);
+                let (hbar, cbar) = self.bar.paint(
+                    ui,
+                    bar_rect,
+                    self.snapshot.total_bytes,
+                    self.display_used_f,
+                    self.is_scanning,
+                    self.clearing_bar_cat(),
+                    time,
+                );
+                self.hovered_bar = hbar.filter(|_| self.tweak_page.is_none());
+                if let Some(c) = cbar {
+                    if storage_active && !self.is_scanning && self.clearing.is_none() {
+                        self.pinned_cat = if self.pinned_cat == Some(c) { None } else { Some(c) };
+                    }
+                }
+
+                // Read every tab before drawing the selection or resolving the footer action.
+                let legend_rect = |idx: usize| category_rect(bar_rect, idx);
+                let col_w = legend_rect(0).width() - 16.0;
+                self.hovered_legend = None;
+                if self.tweak_page.is_none() && !self.is_scanning && self.clearing.is_none() {
+                    for (idx, cat) in Category::ALL.into_iter().enumerate() {
+                        let resp = ui.interact(legend_rect(idx), ui.id().with(("legend", idx)), Sense::click());
+                        if resp.hovered() {
+                            self.hovered_legend = Some(cat);
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            self.pinned_cat = if self.pinned_cat == Some(cat) { None } else { Some(cat) };
+                        }
+                    }
+                }
+                let hovered = self.hovered_category();
+                let active_focus = self.active_focus();
+                if self.category_tabs.retarget(time, tabs, hovered, self.pinned_cat) {
+                    ctx.request_repaint();
+                }
+
+                let next_sub_key = if self.is_scanning {
+                    SubtitleKey::Scanning
+                } else if let Some(c) = self.clearing {
+                    SubtitleKey::Clearing(c)
+                } else if let Some(c) = active_focus {
+                    SubtitleKey::Category(c)
+                } else if self.last_freed_bytes.is_some() {
+                    SubtitleKey::Freed
+                } else {
+                    SubtitleKey::Idle
+                };
+                if next_sub_key != self.sub_key {
+                    self.sub_key = next_sub_key;
+                    self.subtitle.start(time);
+                }
+                let sub_ease = self.subtitle.progress(ctx, time);
+                let sub_y_offset = (1.0 - sub_ease) * 3.0;
 
                 // --- HEADER LINE 2: Contextual Subtitle ---
                 let sub_y = card.top() + 56.0 + sub_y_offset;
@@ -1087,7 +1174,7 @@ impl eframe::App for DopamineApp {
 
                     let size_g = ui.fonts(|f| {
                         f.layout_no_wrap(
-                            format_gb(stats.bytes),
+                            format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
                             reg_font(12.3),
                             Color32::from_rgb(0x9A, 0x9D, 0xA2).gamma_multiply(sub_ease),
                         )
@@ -1098,16 +1185,17 @@ impl eframe::App for DopamineApp {
 
                     if cat == Category::SystemData {
                         let badge_w = paint_immutable_badge(
-                            ui,
+                            painter,
                             pos2(x, sub_cy),
                             sub_ease,
                             9.5,
+                            false,
                         );
                         x += badge_w + 9.0;
                     }
 
                     // Only Trash (single Recycle Bin) shows Open -> never show Open on multi-component groups
-                    let show_open = self.pinned_cat == Some(Category::Trash);
+                    let show_open = cat == Category::Trash && self.pinned_cat == Some(cat);
                     let open_reserve = if show_open { 68.0 } else { 0.0 };
                     let detail = stats.detail_summary(cat);
                     let avail_w = (max_sub_x - open_reserve - x).max(20.0);
@@ -1122,10 +1210,15 @@ impl eframe::App for DopamineApp {
 
                     if show_open {
                         let open_rect = Rect::from_min_size(
-                            pos2(right_x - 62.0, sub_cy - 10.5),
+                            pos2(max_sub_x - 62.0, sub_cy - 10.5),
                             vec2(62.0, 21.0),
                         );
-                        let open_resp = ui.interact(open_rect, ui.id().with("open_trash_btn"), Sense::click());
+                        let open_alpha = sub_ease.min(tabs.pinned[cat.index()]);
+                        let open_resp = ui.interact(
+                            open_rect,
+                            ui.id().with("open_trash_btn"),
+                            if storage_active && open_alpha >= 0.5 { Sense::click() } else { Sense::hover() },
+                        );
                         let bg_a = if open_resp.hovered() { 34 } else { 18 };
                         if open_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1133,13 +1226,13 @@ impl eframe::App for DopamineApp {
                         painter.rect_filled(
                             open_rect,
                             CornerRadius::same(6),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, bg_a),
+                            Color32::from_white_alpha(bg_a).gamma_multiply(open_alpha),
                         );
                         let open_col = if open_resp.hovered() {
                             Color32::from_rgb(0xF3, 0xF4, 0xF6)
                         } else {
                             Color32::from_rgb(0xB8, 0xBC, 0xC2)
-                        };
+                        }.gamma_multiply(open_alpha);
                         painter.text(
                             pos2(open_rect.left() + 9.0, open_rect.center().y),
                             Align2::LEFT_CENTER,
@@ -1153,7 +1246,7 @@ impl eframe::App for DopamineApp {
                             9.5,
                             open_col,
                         );
-                        if open_resp.clicked() {
+                        if storage_active && open_resp.clicked() {
                             let _ = Command::new("explorer.exe")
                                 .arg("shell:RecycleBinFolder")
                                 .spawn();
@@ -1221,356 +1314,73 @@ impl eframe::App for DopamineApp {
                     );
                 }
 
-                // --- LUMINOUS OLED DOT-MATRIX BAR ---
-                let bar_rect = Rect::from_min_size(
-                    pos2(left_x, card.top() + 84.0),
-                    vec2(CARD_W - PAD_X * 2.0, 96.0),
+                // Keep the ink and the opaque selection on the same moving edge.
+                for (idx, cat) in Category::ALL.into_iter().enumerate() {
+                    let hit_rect = legend_rect(idx);
+                    let x = hit_rect.left() + 8.0;
+                    let center_y = hit_rect.center().y;
+                    let icon_r = Rect::from_min_size(pos2(x, center_y - 7.5), vec2(15.0, 15.0));
+                    let focus = self.bar.focus(cat);
+                    let highlight = tabs.highlight[cat.index()];
+                    let name_col = Color32::from_rgb(0xD0, 0xD2, 0xD6)
+                        .blend(Color32::from_rgb(0xF3, 0xF4, 0xF6).gamma_multiply(highlight))
+                        .gamma_multiply(focus);
+                    let size_col = Color32::from_rgb(0x8C, 0x8F, 0x94)
+                        .blend(Color32::from_rgb(0xE5, 0xE7, 0xEB).gamma_multiply(highlight))
+                        .gamma_multiply(focus)
+                        .blend(cat.color().gamma_multiply(self.bar.release_strength(cat)));
+                    let name = painter.layout_no_wrap(cat.label().to_owned(), bold_font(12.2), name_col);
+                    let size = painter.layout_no_wrap(
+                        format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
+                        reg_font(12.0),
+                        size_col,
+                    );
+                    let name_pos = pos2(x + 22.0, center_y - name.size().y * 0.5);
+                    let size_pos = pos2(x + col_w - size.size().x, center_y - size.size().y * 0.5);
+                    let name_end = name_pos.x + name.size().x;
+                    let draw_row = |p: &egui::Painter, solid: bool| {
+                        if solid {
+                            draw_category_icon_tinted(p, icon_r, cat, SELECTED_INK);
+                            p.galley_with_override_text_color(name_pos, name.clone(), SELECTED_INK);
+                            p.galley_with_override_text_color(size_pos, size.clone(), SELECTED_INK);
+                        } else {
+                            draw_category_icon(p, icon_r, cat, focus);
+                            p.galley(name_pos, name.clone(), Color32::WHITE);
+                            p.galley(size_pos, size.clone(), Color32::WHITE);
+                        }
+                        if cat == Category::SystemData && size_pos.x - name_end >= 56.0 {
+                            paint_immutable_badge(p, pos2(name_end + 6.0, center_y), focus, 8.8, solid);
+                        }
+                    };
+                    paint_category(&painter, hit_rect, cat, &tabs, draw_row);
+                }
+
+                let row = self.footer_row(freed);
+                let clean_clicked = self.footer.show(
+                    ui, storage_footer, row, dt, time, self.rescan_angle,
                 );
-                let (hbar, cbar) = self.bar.paint(
-                    ui,
-                    bar_rect,
-                    self.snapshot.total_bytes,
-                    self.is_scanning,
-                    self.clearing_bar_cat(),
-                    self.pinned_cat,
-                    time,
-                );
-                self.hovered_bar = hbar;
-                if let Some(c) = cbar {
-                    if !self.is_scanning && self.clearing.is_none() {
-                        self.pinned_cat = if self.pinned_cat == Some(c) { None } else { Some(c) };
+                if clean_clicked && storage_active {
+                    if let Some(cat) = self.pinned_cat {
+                        self.start_clear(cat);
+                    } else {
+                        self.start_clear_all();
                     }
                 }
-
-                // --- 3x3 UNIFIED CATEGORY LEGEND GRID ---
-                let grid_top = card.top() + 204.0;
-                let col_gap = 24.0;
-                let col_w = ((CARD_W - PAD_X * 2.0) - col_gap * 2.0) / 3.0;
-                let row_h = 38.0;
-                let mut new_hovered_legend = None;
-
-                for (idx, &cat) in Category::ALL.iter().enumerate() {
-                    let row = idx / 3;
-                    let col = idx % 3;
-                    let x = left_x + col as f32 * (col_w + col_gap);
-                    let y = grid_top + row as f32 * row_h;
-                    let pill_r =
-                        Rect::from_min_size(pos2(x - 8.0, y + 3.0), vec2(col_w + 16.0, 30.0));
-
-                    let resp = ui.interact(pill_r, ui.id().with(("legend", idx)), Sense::click());
-                    let interactive = !self.is_scanning && self.clearing.is_none();
-                    if resp.hovered() && interactive {
-                        new_hovered_legend = Some(cat);
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() && interactive {
-                        self.pinned_cat = if self.pinned_cat == Some(cat) {
-                            None
-                        } else {
-                            Some(cat)
-                        };
-                    }
-
-                    let is_pinned = self.pinned_cat == Some(cat) && interactive;
-                    let is_highlighted = active_focus == Some(cat);
-                    let target_row_t = if is_pinned || (interactive && is_highlighted) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let t_diff = target_row_t - self.row_hover_t[idx];
-                    if t_diff.abs() > 0.01 {
-                        self.row_hover_t[idx] += t_diff * (1.0 - (-16.0 * dt).exp());
-                        ui_animating = true;
-                    } else {
-                        self.row_hover_t[idx] = target_row_t;
-                    }
-
-                    if self.row_hover_t[idx] > 0.01 {
-                        let fill_a = (15.0 * self.row_hover_t[idx]) as u8;
-                        painter.rect_filled(
-                            pill_r,
-                            CornerRadius::same(8),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-                        );
-                        if is_pinned {
-                            painter.rect_stroke(
-                                pill_r,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0_f32, cat.color().gamma_multiply(0.55)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    }
-
-                    let focus = self.bar.seg_focus[idx];
-                    let icon_r =
-                        Rect::from_min_size(pos2(x, pill_r.center().y - 7.5), vec2(15.0, 15.0));
-                    draw_category_icon(painter, icon_r, cat, focus);
-
-                    let name_col = if is_highlighted {
-                        Color32::from_rgb(0xF3, 0xF4, 0xF6)
-                    } else {
-                        Color32::from_rgb(0xD0, 0xD2, 0xD6).gamma_multiply(focus)
-                    };
-                    let size_col = if is_highlighted {
-                        Color32::from_rgb(0xE5, 0xE7, 0xEB)
-                    } else {
-                        Color32::from_rgb(0x8C, 0x8F, 0x94).gamma_multiply(focus)
-                    };
-
-                    let name_g = ui.fonts(|f| {
-                        f.layout_no_wrap(cat.label().to_string(), bold_font(12.2), name_col)
-                    });
-                    let name_w = name_g.size().x;
-                    painter.galley(
-                        pos2(x + 22.0, pill_r.center().y - name_g.size().y * 0.5),
-                        name_g,
-                        Color32::WHITE,
-                    );
-
-                    let size_str = format_gb(self.bar.display_bytes[idx].round().max(0.0) as u64);
-                    let size_font = if is_highlighted {
-                        bold_font(12.0)
-                    } else {
-                        reg_font(12.0)
-                    };
-                    let size_g = ui.fonts(|f| f.layout_no_wrap(size_str, size_font, size_col));
-                    let size_w = size_g.size().x;
-                    painter.galley(
-                        pos2(x + col_w - size_w, pill_r.center().y - size_g.size().y * 0.5),
-                        size_g,
-                        Color32::WHITE,
-                    );
-
-                    if cat == Category::SystemData {
-                        let gap = (x + col_w - size_w) - (x + 22.0 + name_w);
-                        if gap >= 56.0 {
-                            paint_immutable_badge(
-                                ui,
-                                pos2(x + 22.0 + name_w + 6.0, pill_r.center().y),
-                                focus,
-                                8.8,
-                            );
-                        }
-                    }
+                if page_t > 0.0 {
+                    self.show_tweaks(ui, window, footer_rect, page_t, time);
                 }
-                self.hovered_legend = new_hovered_legend;
-
-                // --- CLEAN SINGLE-LINE FOOTER ACTION BAR ---
-                let fy = footer_rect.center().y;
-                if self.is_scanning {
-                    draw_spinner(
-                        painter,
-                        pos2(left_x + 8.0, fy),
-                        14.0,
-                        time,
-                        Color32::from_rgb(0x9A, 0x9D, 0xA2),
-                    );
-                    painter.text(
-                        pos2(left_x + 24.0, fy),
-                        Align2::LEFT_CENTER,
-                        "Looking for things you can clear",
-                        sub_bold_font(12.4),
-                        Color32::from_rgb(0x8E, 0x91, 0x97),
-                    );
-                } else if let Some(scope) = self.clearing {
-                    match scope {
-                        ClearScope::All => {
-                            let msg = if self.deep_mode {
-                                "Deep cleaning caches, system & junk..."
-                            } else {
-                                "Clearing all safe caches, installers & junk..."
-                            };
-                            let btn_label = if self.deep_mode { "Deep clean" } else { "Clear all" };
-                            let btn_w = self.measure_button_w(ui, btn_label);
-                            let max_msg_w = (right_x - btn_w - 16.0 - left_x).max(60.0);
-                            let clipped = fit_text_with_ellipsis(ui, msg, sub_bold_font(12.4), max_msg_w);
-                            painter.text(
-                                pos2(left_x, fy),
-                                Align2::LEFT_CENTER,
-                                clipped,
-                                sub_bold_font(12.4),
-                                Color32::from_rgb(0xC8, 0xCA, 0xCF),
-                            );
-                            self.paint_action_button(ui, ctx, right_x, fy, btn_label, false);
-                        }
-                        ClearScope::Single(cat) => {
-                            let (msg, btn_label) = self.category_clear_copy(cat);
-                            let icon_r =
-                                Rect::from_center_size(pos2(left_x + 8.0, fy), vec2(15.0, 15.0));
-                            draw_category_icon(painter, icon_r, cat, 1.0);
-                            let btn_w = self.measure_button_w(ui, btn_label);
-                            let max_msg_w = (right_x - btn_w - 16.0 - (left_x + 24.0)).max(60.0);
-                            let clipped =
-                                fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
-                            painter.text(
-                                pos2(left_x + 24.0, fy),
-                                Align2::LEFT_CENTER,
-                                clipped,
-                                sub_bold_font(12.4),
-                                Color32::from_rgb(0xC8, 0xCA, 0xCF),
-                            );
-                            self.paint_action_button(ui, ctx, right_x, fy, btn_label, false);
-                        }
-                    }
-                } else if let Some(cat) = self.pinned_cat {
-                    if cat == Category::SystemData {
-                        let icon_r =
-                            Rect::from_center_size(pos2(left_x + 8.0, fy), vec2(15.0, 15.0));
-                        draw_category_icon(painter, icon_r, Category::SystemData, 1.0);
-                        painter.text(
-                            pos2(left_x + 24.0, fy),
-                            Align2::LEFT_CENTER,
-                            "System data is immutable and protected by Windows.",
-                            sub_bold_font(12.4),
-                            Color32::from_rgb(0xFC, 0xA5, 0xA5),
-                        );
-                    } else if self.is_cat_clearable(cat) {
-                        let (msg, base_label) = self.category_clear_copy(cat);
-                        let btn_label = if self.scope_needs_admin(ClearScope::Single(cat)) {
-                            format!("{base_label} (Admin)")
-                        } else {
-                            base_label.to_string()
-                        };
-                        let icon_r =
-                            Rect::from_center_size(pos2(left_x + 8.0, fy), vec2(15.0, 15.0));
-                        draw_category_icon(painter, icon_r, cat, 1.0);
-                        let btn_w = self.measure_button_w(ui, &btn_label);
-                        let max_msg_w = (right_x - btn_w - 16.0 - (left_x + 24.0)).max(60.0);
-                        let clipped = fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
-                        painter.text(
-                            pos2(left_x + 24.0, fy),
-                            Align2::LEFT_CENTER,
-                            clipped,
-                            sub_bold_font(12.4),
-                            Color32::from_rgb(0xC8, 0xCA, 0xCF),
-                        );
-                        if self.paint_action_button(ui, ctx, right_x, fy, &btn_label, true) {
-                            self.start_clear(cat);
-                        }
-                    } else {
-                        let icon_r =
-                            Rect::from_center_size(pos2(left_x + 8.0, fy), vec2(15.0, 15.0));
-                        draw_category_icon(painter, icon_r, cat, 1.0);
-                        let empty_msg = match cat {
-                            Category::Apps => {
-                                "Installed applications cannot be bulk cleared.".to_string()
-                            }
-                            Category::Trash => "The Trash is already empty.".to_string(),
-                            _ => format!("Nothing to clear in {} right now.", cat.label()),
-                        };
-                        painter.text(
-                            pos2(left_x + 24.0, fy),
-                            Align2::LEFT_CENTER,
-                            empty_msg,
-                            sub_bold_font(12.4),
-                            Color32::from_rgb(0x8E, 0x91, 0x97),
-                        );
-                    }
-                } else {
-                    let (total_clearable, cat_count, reg_count) = self.clearable_all_summary();
-                    let has_dism = self.deep_mode
-                        && self.snapshot.has_dism_cleanup
-                        && !self.cleared_cats_this_scan[Category::Installers.index()];
-                    if (total_clearable > 0 && cat_count > 0) || reg_count > 0 || has_dism {
-                        let (msg, btn_label) = if self.deep_mode {
-                            let label = if self.scope_needs_admin(ClearScope::All) {
-                                "Deep clean (Admin)"
-                            } else {
-                                "Deep clean"
-                            };
-                            let text = match (total_clearable > 0, reg_count > 0, has_dism) {
-                                (true, true, true) => format!(
-                                    "Deep: {}, {} registry & WinSxS ready. Logins safe.",
-                                    format_gb(total_clearable),
-                                    format_count(reg_count)
-                                ),
-                                (true, true, false) => format!(
-                                    "Deep: {} & {} registry entries ready. Logins safe.",
-                                    format_gb(total_clearable),
-                                    format_count(reg_count)
-                                ),
-                                (true, false, true) => format!(
-                                    "Deep: {} & WinSxS component store ready. Logins safe.",
-                                    format_gb(total_clearable)
-                                ),
-                                (false, true, true) => format!(
-                                    "Deep: {} registry & WinSxS component store ready.",
-                                    format_count(reg_count)
-                                ),
-                                (false, false, true) => {
-                                    "Deep: WinSxS component store can be cleaned safely.".to_string()
-                                }
-                                _ => format!(
-                                    "Deep: {} across {} categories ready. Logins safe.",
-                                    format_gb(total_clearable),
-                                    cat_count
-                                ),
-                            };
-                            (text, label)
-                        } else if total_clearable > 0 && reg_count > 0 {
-                            (
-                                format!(
-                                    "{} & {} registry entries can be cleared. Logins stay safe.",
-                                    format_gb(total_clearable),
-                                    format_count(reg_count)
-                                ),
-                                "Clear all",
-                            )
-                        } else if total_clearable == 0 && reg_count > 0 {
-                            (
-                                format!(
-                                    "{} abandoned registry entries can be cleared safely.",
-                                    format_count(reg_count)
-                                ),
-                                "Clean registry",
-                            )
-                        } else if cat_count == 1 {
-                            (
-                                format!(
-                                    "{} can be cleared safely. Logins stay untouched.",
-                                    format_gb(total_clearable)
-                                ),
-                                "Clear all",
-                            )
-                        } else {
-                            (
-                                format!(
-                                    "{} across {} categories can be cleared. Logins stay safe.",
-                                    format_gb(total_clearable),
-                                    cat_count
-                                ),
-                                "Clear all",
-                            )
-                        };
-                        let btn_w = self.measure_button_w(ui, btn_label);
-                        let max_msg_w = (right_x - btn_w - 16.0 - left_x).max(60.0);
-                        let clipped = fit_text_with_ellipsis(ui, &msg, sub_bold_font(12.4), max_msg_w);
-                        painter.text(
-                            pos2(left_x, fy),
-                            Align2::LEFT_CENTER,
-                            clipped,
-                            sub_bold_font(12.4),
-                            Color32::from_rgb(0xC8, 0xCA, 0xCF),
-                        );
-                        if self.paint_action_button(ui, ctx, right_x, fy, btn_label, true) {
-                            self.start_clear_all();
-                        }
-                    } else {
-                        painter.text(
-                            pos2(left_x, fy),
-                            Align2::LEFT_CENTER,
-                            "Nothing else is worth clearing right now.",
-                            sub_bold_font(12.4),
-                            Color32::from_rgb(0x8E, 0x91, 0x97),
-                        );
-                    }
-                }
+                close_button(ui, window);
             });
 
         if self.close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if self.tweak_page.is_some() {
+            if self.is_scanning {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             return;
         }
 
@@ -1579,7 +1389,7 @@ impl eframe::App for DopamineApp {
             || bar_animating
             || ui_animating
             || self.bar.has_active_effects()
-            || active_focus.is_some()
+            || self.active_focus().is_some()
         {
             ctx.request_repaint();
         }
@@ -1587,6 +1397,40 @@ impl eframe::App for DopamineApp {
 }
 
 impl DopamineApp {
+    fn show_tweaks(&mut self, ui: &mut egui::Ui, card: Rect, footer: Rect, t: f32, time: f64) {
+        let Some(page) = &mut self.tweak_page else {
+            return;
+        };
+        // Composite over the rendered storage layer so the OpenGL bloom, text
+        // and footer all travel and fade together. The window frame stays fixed.
+        if t < 1.0 {
+            let painter = ui.painter();
+            let cover = 1.0 - (1.0 - t).powi(2);
+            let body = Color32::from_rgb(0x20, 0x22, 0x24).gamma_multiply(cover);
+            let bottom = Color32::from_rgb(0x1C, 0x1E, 0x20).gamma_multiply(cover);
+            let body_rect = Rect::from_min_max(
+                card.min + vec2(2.0, 16.0),
+                footer.right_top() - vec2(2.0, 1.0),
+            );
+            let header = Rect::from_min_max(
+                card.min + vec2(16.0, 4.0),
+                pos2(card.right() - 16.0, body_rect.top()),
+            );
+            painter.rect_filled(header, 0, body);
+            painter.rect_filled(body_rect, 0, body);
+            painter.rect_filled(footer.shrink2(vec2(16.0, 2.0)), 0, bottom);
+        }
+        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt("tweak_page").max_rect(card));
+        let offset = vec2(12.0 * (1.0 - t), 0.0);
+        if self.page_slide.returning() || t < 0.5 {
+            layer.disable();
+        }
+        layer.set_opacity(t * t);
+        if page.show(&mut layer, card.translate(offset), footer.translate(offset)) {
+            self.page_slide.position(ui.ctx(), time, 0);
+        }
+    }
+
     fn category_clear_copy(&self, cat: Category) -> (String, &'static str) {
         let cb = if cat == Category::Trash {
             self.snapshot.categories[cat.index()].bytes
@@ -1700,99 +1544,112 @@ impl DopamineApp {
             );
         }
     }
+}
 
-    fn measure_button_w(&self, ui: &egui::Ui, label: &str) -> f32 {
-        let g = ui.fonts(|f| f.layout_no_wrap(label.to_string(), bold_font(12.2), Color32::WHITE));
-        g.size().x + 30.0
+fn drive_menu(
+    ui: &egui::Ui,
+    rect: Rect,
+    drives: &[String],
+    selected: &str,
+    enabled: bool,
+) -> Option<String> {
+    let id = ui.id().with("drive_menu");
+    let popup = id.with("choices");
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Select drive"));
+    let hot = enabled && (response.hovered() || response.has_focus());
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    if enabled && response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let painter = ui.painter();
+    let ink = if enabled { Color32::from_gray(224) } else { Color32::from_gray(135) };
+    painter.rect_filled(rect, 7, Color32::from_white_alpha(if hot { 35 } else { 22 }));
+    painter.text(rect.center() - vec2(7.0, 0.0), Align2::CENTER_CENTER,
+        selected.trim_end_matches('\\'), bold_font(12.0), ink);
+    let tip = rect.center() + vec2(12.0, 2.0);
+    painter.add(egui::Shape::line(
+        vec![tip - vec2(3.0, 3.0), tip, tip + vec2(3.0, -3.0)],
+        Stroke::new(1.5_f32, ink),
+    ));
+    if !enabled {
+        return None;
+    }
+    let mut choice = None;
+    egui::popup_below_widget(ui, popup, &response, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(76.0);
+        egui::ScrollArea::vertical().max_height(208.0).show(ui, |ui| {
+            for drive in drives {
+                let active = drive.eq_ignore_ascii_case(selected);
+                if ui.selectable_label(active, drive.trim_end_matches('\\')).clicked() && !active {
+                    choice = Some(drive.clone());
+                }
+            }
+        });
+    });
+    choice
+}
 
-    fn paint_action_button(
-        &self,
-        ui: &egui::Ui,
-        ctx: &egui::Context,
-        right_x: f32,
-        center_y: f32,
-        label: &str,
-        enabled: bool,
-    ) -> bool {
-        let btn_w = self.measure_button_w(ui, label);
-        let btn_rect = Rect::from_min_size(
-            pos2(right_x - btn_w, center_y - 16.0),
-            vec2(btn_w, 32.0),
-        );
-        let resp = ui.interact(
-            btn_rect,
-            ui.id().with(("footer_btn", label)),
-            if enabled { Sense::click() } else { Sense::hover() },
-        );
-        let alpha = if enabled { 1.0 } else { 0.45 };
-        let pressed = enabled && resp.is_pointer_button_down_on();
-        let bg = if pressed {
-            Color32::from_rgb(0x24, 0x27, 0x2A)
-        } else if enabled && resp.hovered() {
-            Color32::from_rgb(0x36, 0x3A, 0x3E)
-        } else {
-            Color32::from_rgb(0x2B, 0x2E, 0x31)
-        }
-        .gamma_multiply(alpha);
-        let border = if enabled && resp.hovered() {
-            Color32::from_rgb(0x4D, 0x51, 0x57)
-        } else {
-            Color32::from_rgb(0x3D, 0x40, 0x45)
-        }
-        .gamma_multiply(alpha);
-        let text_col = Color32::from_rgb(0xEA, 0xEC, 0xEE).gamma_multiply(alpha);
+fn close_rect(window: Rect) -> Rect {
+    // Align the glyph's right edge with the content below it.
+    let center = window.right_top() + vec2(-PAD_X - 5.0, 35.0);
+    Rect::from_center_size(center, vec2(28.0, 28.0))
+}
 
-        if enabled && resp.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+fn last_toolbar_action(card: Rect, width: f32) -> Rect {
+    let close = close_rect(card);
+    Rect::from_min_size(close.left_top() - vec2(width + 12.0, 0.0), vec2(width, close.height()))
+}
 
+fn close_button(ui: &egui::Ui, window: Rect) {
+    let rect = close_rect(window);
+    let response = ui.interact(rect, ui.id().with("close_btn"), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+    let hovered = response.hovered();
+    if hovered || response.has_focus() || ui.rect_contains_pointer(window) {
         let painter = ui.painter();
-        painter.rect_filled(btn_rect, CornerRadius::same(8), bg);
-        if enabled && !pressed {
-            painter.line_segment(
-                [
-                    pos2(btn_rect.left() + 8.0, btn_rect.top() + 1.0),
-                    pos2(btn_rect.right() - 8.0, btn_rect.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-            );
-        }
-        painter.rect_stroke(
-            btn_rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            btn_rect.center() + vec2(0.0, if pressed { 0.5 } else { 0.0 }),
-            Align2::CENTER_CENTER,
-            label,
-            bold_font(12.2),
-            text_col,
-        );
-        enabled && resp.clicked()
+        let color = if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            painter.circle_filled(rect.center(), 12.0, Color32::from_white_alpha(18));
+            Color32::from_rgb(0xF3, 0xF4, 0xF6)
+        } else {
+            Color32::from_rgb(0x6E, 0x71, 0x76)
+        };
+        draw_close_icon(painter, rect.center(), 10.5, color);
+    }
+    if response.clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
 
-fn paint_immutable_badge(ui: &egui::Ui, left_center: Pos2, alpha: f32, font_size: f32) -> f32 {
-    let text_col = Color32::from_rgb(0xFC, 0xA5, 0xA5).gamma_multiply(alpha);
-    let g = ui.fonts(|f| f.layout_no_wrap("Immutable".to_string(), bold_font(font_size), text_col));
+fn paint_immutable_badge(
+    painter: &egui::Painter,
+    left_center: Pos2,
+    alpha: f32,
+    font_size: f32,
+    solid: bool,
+) -> f32 {
+    let text_col = if solid {
+        SELECTED_INK
+    } else {
+        Color32::from_rgb(0xFC, 0xA5, 0xA5).gamma_multiply(alpha)
+    };
+    let g = painter.layout_no_wrap("Immutable".to_string(), bold_font(font_size), text_col);
     let w = g.size().x + 8.0;
     let h = g.size().y + 3.0;
     let r = Rect::from_min_size(pos2(left_center.x, left_center.y - h * 0.5), vec2(w, h));
-    let painter = ui.painter();
-    painter.rect_filled(
-        r,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, (44.0 * alpha) as u8),
-    );
-    painter.rect_stroke(
-        r,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, (130.0 * alpha) as u8)),
-        egui::StrokeKind::Inside,
-    );
+    if !solid {
+        let red = Category::SystemData.color();
+        painter.rect_filled(r, 4, red.gamma_multiply(44.0 / 255.0 * alpha));
+        painter.rect_stroke(
+            r,
+            4,
+            Stroke::new(1.0_f32, red.gamma_multiply(130.0 / 255.0 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
     painter.galley(
         pos2(r.left() + 4.0, r.center().y - g.size().y * 0.5),
         g,

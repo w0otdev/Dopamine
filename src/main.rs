@@ -6,6 +6,7 @@ mod icons;
 mod model;
 mod registry;
 mod scanner;
+mod tweaks;
 
 use app::{apply_native_rounded_frame, DopamineApp, CARD_H, CARD_W};
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
@@ -132,6 +133,16 @@ fn load_app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let launch = app::parse_launch_args(&args);
+    if !scanner::is_process_elevated() {
+        // Ask once before starting the UI or any scan. A cancelled request ends this launch.
+        if args.first().map(String::as_str) != Some("--elevation-requested") {
+            scanner::launch_elevated(std::ptr::null_mut(), &launch.elevation_args());
+        }
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([CARD_W, CARD_H])
@@ -142,9 +153,6 @@ fn main() -> eframe::Result<()> {
             .with_icon(load_app_icon()),
         ..Default::default()
     };
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let launch = app::parse_launch_args(&args);
 
     eframe::run_native(
         "Dopamine",

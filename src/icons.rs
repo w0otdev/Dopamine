@@ -60,8 +60,11 @@ fn draw_sf_symbol(
 }
 
 pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: Category, alpha: f32) {
+    draw_category_icon_tinted(painter, rect, cat, cat.color().gamma_multiply(alpha));
+}
+
+pub fn draw_category_icon_tinted(painter: &Painter, rect: Rect, cat: Category, color: Color32) {
     let size = rect.height().min(rect.width()) * 0.92;
-    let color = cat.color().gamma_multiply(alpha);
     draw_sf_symbol(painter, rect.center(), category_symbol(cat), size, color, 0.0);
 }
 
@@ -69,8 +72,7 @@ pub fn draw_rescan_icon(painter: &Painter, center: Pos2, size: f32, color: Color
     draw_sf_symbol(painter, center, SF_RESCAN, size, color, angle);
 }
 
-pub fn draw_spinner(painter: &Painter, center: Pos2, size: f32, time: f64, color: Color32) {
-    let angle = ((time as f32) * 3.4) % std::f32::consts::TAU;
+pub fn draw_spinner(painter: &Painter, center: Pos2, size: f32, angle: f32, color: Color32) {
     draw_sf_symbol(painter, center, SF_SPINNER, size, color, angle);
 }
 

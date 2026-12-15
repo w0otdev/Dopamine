@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Registry::{
 
 const SUBKEY_MUICACHE: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
 const SUBKEY_COMPAT_STORE: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store";
-const SUBKEY_COMPAT_LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+pub(crate) const SUBKEY_COMPAT_LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 const SUBKEY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const SUBKEY_APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
 const SUBKEY_UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -35,7 +35,7 @@ impl Drop for RegKeyHandle {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -162,7 +162,7 @@ fn decode_utf16_z(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end])
 }
 
-fn enum_reg_values_hkcu(subkey: &str) -> Vec<(String, u32, String)> {
+pub(crate) fn enum_reg_values_hkcu(subkey: &str) -> Vec<(String, u32, String)> {
     let Some(h) = open_hkcu_key(subkey, KEY_READ) else {
         return Vec::new();
     };

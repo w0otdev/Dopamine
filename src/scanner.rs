@@ -225,24 +225,28 @@ pub fn is_process_elevated() -> bool {
 }
 
 pub fn relaunch_as_admin(hwnd: HWND, drive_root: &str, clear_arg: Option<&str>) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
+    let trimmed = drive_root.trim();
+    let Some(letter) = trimmed.as_bytes().first().filter(|b| b.is_ascii_alphabetic()) else {
         return false;
     };
-    let exe_str = exe.to_string_lossy();
-    let trimmed = drive_root.trim();
-    let drive_arg = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-        format!("{}:\\", &trimmed[0..1].to_ascii_uppercase())
-    } else {
-        "C:\\".to_string()
-    };
-    let mut params = format!("--deep --drive \"{drive_arg}\"");
+    // A trailing backslash inside quotes would escape the closing quote on Windows.
+    let mut params = format!("--deep --drive {}:", letter.to_ascii_uppercase() as char);
     if let Some(arg) = clear_arg {
         params.push_str(" --clear ");
         params.push_str(arg);
     }
+    launch_elevated(hwnd, &params)
+}
+
+pub fn launch_elevated(hwnd: HWND, params: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     let op_w = to_wide_null("runas");
-    let exe_w = to_wide_null(&exe_str);
-    let params_w = to_wide_null(&params);
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_w = to_wide_null(params);
     let ret = unsafe {
         ShellExecuteW(
             hwnd,
