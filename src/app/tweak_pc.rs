@@ -385,15 +385,19 @@ impl Page {
             GlassSpec {
                 mode: GlassMode::CapsulePill,
                 corner_radius: search.height() * 0.5,
-                bevel: 4.5,
-                dispersion: 0.95,
+                bevel: 4.0,
+                dispersion: 0.9,
                 press: 0.0,
-                hover: f32::from(focused) * 0.4,
-                tint: Color32::from_rgb(0x24, 0x24, 0x28),
-                tint_opacity: if focused { 0.56 } else { 0.44 },
-                rim: if focused { BLUE } else { Color32::WHITE },
+                hover: f32::from(focused) * 0.25,
+                tint: Color32::from_rgb(0x1D, 0x1D, 0x20),
+                tint_opacity: 0.85,
+                rim: if focused {
+                    Color32::from_rgba_unmultiplied(64, 156, 255, 190)
+                } else {
+                    Color32::from_white_alpha(65)
+                },
                 backdrop_a: Color32::from_rgb(0x16, 0x16, 0x18),
-                backdrop_b: if focused { BLUE } else { Color32::TRANSPARENT },
+                backdrop_b: Color32::TRANSPARENT,
                 backdrop_split: 0.0,
                 focus: if focused { BLUE } else { Color32::TRANSPARENT },
                 alpha: 1.0,
@@ -849,14 +853,14 @@ fn button(
     let tint = if active {
         SURFACE_ELEVATED
     } else {
-        Color32::from_rgb(0x28, 0x28, 0x2B)
+        Color32::from_rgb(0x23, 0x23, 0x26).lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover)
     };
     let ink = if !enabled {
         tertiary_label()
     } else if active {
         WHITE
     } else {
-        muted_ink().lerp_to_gamma(WHITE, hover)
+        Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(WHITE, hover)
     };
     let focus = if enabled && response.has_focus() {
         BLUE
@@ -868,8 +872,8 @@ fn button(
         draw_rect,
         GlassMode::CapsulePill,
         tint,
-        if active { 0.62 } else { 0.36 + 0.14 * hover },
-        Color32::WHITE,
+        if active { 0.84 } else { 0.78 },
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,
@@ -890,7 +894,7 @@ fn refresh_button(ui: &egui::Ui, rect: Rect) -> bool {
     let hover = button_hover(ui, &response, true);
     let press = button_press(ui, &response, true);
     let draw_rect = press_rect(rect, press);
-    let ink = muted_ink().lerp_to_gamma(WHITE, hover);
+    let ink = Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(WHITE, hover);
     let focus = if response.has_focus() {
         BLUE
     } else {
@@ -900,9 +904,9 @@ fn refresh_button(ui: &egui::Ui, rect: Rect) -> bool {
         ui,
         draw_rect,
         GlassMode::CapsulePill,
-        Color32::from_rgb(0x28, 0x28, 0x2B),
-        0.36 + 0.14 * hover,
-        Color32::WHITE,
+        Color32::from_rgb(0x23, 0x23, 0x26).lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover),
+        0.78,
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,
@@ -933,19 +937,23 @@ fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
     let alpha = if enabled { 1.0 } else { 0.4 };
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
-    let ink = BLUE.gamma_multiply(alpha);
+    let ink = Color32::from_rgb(0x47, 0xA3, 0xFF)
+        .lerp_to_gamma(Color32::from_rgb(0x70, 0xB8, 0xFF), hover)
+        .gamma_multiply(alpha);
     let focus = if enabled && response.has_focus() {
         BLUE
     } else {
         Color32::TRANSPARENT
     };
+    let tint = Color32::from_rgb(0x16, 0x26, 0x3A)
+        .lerp_to_gamma(Color32::from_rgb(0x1D, 0x33, 0x4E), hover);
     paint_glass_capsule(
         ui,
         draw_rect,
         GlassMode::CapsulePill,
-        BLUE,
-        0.24 + 0.10 * hover,
-        BLUE.lerp_to_gamma(Color32::WHITE, 0.45),
+        tint,
+        0.88,
+        Color32::from_rgba_unmultiplied(110, 185, 255, (150.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,
@@ -977,19 +985,23 @@ pub(super) fn open_button(ui: &egui::Ui, rect: Rect, enabled: bool) -> bool {
     let alpha = if enabled { 1.0 } else { 0.4 };
     let draw_rect = press_rect(rect, press);
     let scale = 1.0 - 0.04 * press;
-    let color = BLUE.gamma_multiply(alpha);
+    let color = Color32::from_rgb(0x47, 0xA3, 0xFF)
+        .lerp_to_gamma(Color32::from_rgb(0x70, 0xB8, 0xFF), hover)
+        .gamma_multiply(alpha);
     let focus = if enabled && response.has_focus() {
         BLUE
     } else {
         Color32::TRANSPARENT
     };
+    let tint = Color32::from_rgb(0x16, 0x26, 0x3A)
+        .lerp_to_gamma(Color32::from_rgb(0x1D, 0x33, 0x4E), hover);
     paint_glass_capsule(
         ui,
         draw_rect,
         GlassMode::CapsulePill,
-        BLUE,
-        0.24 + 0.10 * hover,
-        BLUE.lerp_to_gamma(Color32::WHITE, 0.45),
+        tint,
+        0.88,
+        Color32::from_rgba_unmultiplied(110, 185, 255, (150.0 + 50.0 * hover) as u8),
         hover,
         press,
         focus,

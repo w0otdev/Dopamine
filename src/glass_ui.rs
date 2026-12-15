@@ -325,7 +325,12 @@ impl CallbackTrait for GlassCallback {
             ],
             pointer_px: [ptr_x, ptr_y, ptr_present, self.spec.hover],
             tint_rgba: [tint[0], tint[1], tint[2], self.spec.alpha],
-            rim_rgba: [rim[0], rim[1], rim[2], self.spec.tint_opacity],
+            rim_rgba: [
+                rim[0] * rim[3],
+                rim[1] * rim[3],
+                rim[2] * rim[3],
+                self.spec.tint_opacity,
+            ],
             backdrop_a: [bg_a[0], bg_a[1], bg_a[2], self.spec.backdrop_split],
             backdrop_b: [bg_b[0], bg_b[1], bg_b[2], (self.spec.mode as u32) as f32],
             focus_rgba: focus,

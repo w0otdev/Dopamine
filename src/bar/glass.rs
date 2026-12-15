@@ -18,6 +18,7 @@ struct BarUniform {
     grid_px: [f32; 4],
     viewport_flags: [f32; 4],
     empty_backing: [f32; 4],
+    empty_dot: [f32; 4],
     bands: [[f32; 4]; 9],
     backings: [[f32; 4]; 9],
 }
@@ -550,6 +551,7 @@ pub(super) struct BarPaintInput<'a> {
     pub bands: [[f32; 4]; 9],
     pub backings: [Color32; 9],
     pub empty_backing: Color32,
+    pub empty_dot: Color32,
     pub radius: f32,
     pub step_px: [f32; 2],
     pub frame_px: [f32; 2],
@@ -569,6 +571,7 @@ struct StorageBarCallback {
     frame_px: [f32; 2],
     step_px: [f32; 2],
     empty_backing: [f32; 4],
+    empty_dot: [f32; 4],
     bands: [[f32; 4]; 9],
     backings: [[f32; 4]; 9],
     dot_pixels: Option<Arc<[u8]>>,
@@ -593,6 +596,7 @@ impl GlassRim {
         });
         let backings = input.backings.map(color_to_linear_unpremul);
         let empty_backing = color_to_linear_unpremul(input.empty_backing);
+        let empty_dot = color_to_linear_unpremul(input.empty_dot);
 
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             callback_rect,
@@ -606,6 +610,7 @@ impl GlassRim {
                 frame_px: input.frame_px,
                 step_px: input.step_px,
                 empty_backing,
+                empty_dot,
                 bands,
                 backings,
                 dot_pixels: input.grid_dirty.then(|| Arc::from(input.dot_pixels)),
@@ -697,6 +702,7 @@ impl CallbackTrait for StorageBarCallback {
                 self.dust.len() as f32,
             ],
             empty_backing: self.empty_backing,
+            empty_dot: self.empty_dot,
             bands: self.bands,
             backings: self.backings,
         };

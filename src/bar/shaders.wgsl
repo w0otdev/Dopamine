@@ -9,6 +9,8 @@ struct BarUniform {
     viewport_flags: vec4<f32>,
     // empty_backing linear RGB + unused
     empty_backing: vec4<f32>,
+    // empty_dot linear RGB + unused
+    empty_dot: vec4<f32>,
     // emitter linear RGB + right_edge_px (relative to frame left)
     bands: array<vec4<f32>, 9>,
     // backing linear RGB + unused
@@ -125,7 +127,28 @@ fn band_backing_at(x: f32) -> vec3<f32> {
     return bar_u.empty_backing.rgb;
 }
 
+fn sample_empty_grid_light(local_px: vec2<f32>) -> vec3<f32> {
+    let frame_w = bar_u.grid_px.x;
+    let frame_h = bar_u.grid_px.y;
+    let step_x = bar_u.grid_px.z;
+    let step_y = bar_u.grid_px.w;
+    let side = max(1.0, floor(min(step_x, step_y) * 0.54 + 0.5));
+    let clamped = clamp(local_px, vec2<f32>(0.0), vec2<f32>(frame_w - 0.01, frame_h - 0.01));
+
+    let col = clamp(i32(floor(clamped.x / step_x)), 0, 102);
+    let row = clamp(i32(floor(clamped.y / step_y)), 0, 21);
+
+    let cell_center = vec2<f32>((f32(col) + 0.5) * step_x, (f32(row) + 0.5) * step_y);
+    let half_side = 0.5 * side;
+    let d_dot = max(abs(clamped.x - cell_center.x), abs(clamped.y - cell_center.y)) - half_side;
+    let in_dot = 1.0 - smoothstep(-0.6, 0.6, d_dot);
+    return mix(bar_u.empty_backing.rgb, bar_u.empty_dot.rgb, in_dot);
+}
+
 fn sample_grid_light(local_px: vec2<f32>) -> vec3<f32> {
+    if local_px.x >= bar_u.geometry_px.z {
+        return sample_empty_grid_light(local_px);
+    }
     let frame_w = bar_u.grid_px.x;
     let frame_h = bar_u.grid_px.y;
     let step_x = bar_u.grid_px.z;
@@ -145,6 +168,19 @@ fn sample_grid_light(local_px: vec2<f32>) -> vec3<f32> {
     let dot_srgb = textureLoad(dot_tex, vec2<i32>(col, row), 0).rgb;
     let dot_lin = linear_from_gamma(dot_srgb);
     return mix(backing, dot_lin, in_dot);
+}
+
+fn diffuse_empty_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
+    let d = vec2<f32>(0.76 * scale, 0.76 * scale);
+    let dy = vec2<f32>(d.x, -d.y);
+    var light = 0.28 * sample_empty_grid_light(hit_local_px);
+    light += 0.18 * (
+        sample_empty_grid_light(hit_local_px + d)
+            + sample_empty_grid_light(hit_local_px - d)
+            + sample_empty_grid_light(hit_local_px + dy)
+            + sample_empty_grid_light(hit_local_px - dy)
+    );
+    return light;
 }
 
 fn diffuse_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
@@ -222,7 +258,7 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
     var distance_to_edge = track_distance;
     var core = 0.0;
     var emissive = 0.0;
-    var corner_cut = 0.0;
+    var outside_filled = 1.0;
     let track_rim = track_distance + half_width;
     // Top-left origin: p.y < 0 is top edge!
     let overhead_rim = 1.0 + 0.45 * smoothstep(-0.2, 0.9, -p.y / max(extent.y, 1.0));
@@ -234,14 +270,12 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
         var filled_normal = vec2<f32>(0.0, 1.0);
         let filled_distance = rounded_distance(filled_pos, filled_extent, radius, &filled_normal);
         emissive = 1.0 - smoothstep(-0.5, 0.5, filled_distance);
+        outside_filled = smoothstep(-0.5, 0.5, filled_distance);
         radiance *= smoothstep(0.0, 3.0 * scale, filled_distance);
         radiance += band_light(x, half_width, filled_distance + half_width, margin, used, &core);
         if filled_distance <= 0.0 {
             outward = filled_normal;
             distance_to_edge = filled_distance;
-        }
-        if free_width > 0.0 && x > used - radius && x <= used {
-            corner_cut = smoothstep(-0.6, 0.6, filled_distance);
         }
     }
 
@@ -265,8 +299,8 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
             diffuse_light(hit_g, scale).g,
             diffuse_light(hit_b, scale).b,
         );
-        if corner_cut > 0.0 {
-            transmitted = mix(transmitted, bar_u.empty_backing.rgb, corner_cut);
+        if free_width > 0.0 && outside_filled > 0.0 {
+            transmitted = mix(transmitted, diffuse_empty_light(hit_g, scale), outside_filled);
         }
         transmitted *= 1.0 - 0.82 * core;
 

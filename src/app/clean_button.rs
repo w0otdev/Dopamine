@@ -5,7 +5,6 @@ use std::f32::consts::PI;
 
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A); // Apple Dark systemOrange
 const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
-const SECONDARY_LABEL: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153);
 const CARD_BACKDROP: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 const FOOTER_BACKDROP: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
 
@@ -70,8 +69,11 @@ pub(super) fn toggle(
     let active = super::motion::control(ui.ctx(), id.with("active"), selected != clicked);
     let painter = ui.painter();
     let alpha = if enabled { 1.0 } else { 0.45 };
-    let active_tint = Color32::from_rgb(0x2C, 0x2C, 0x2E).lerp_to_gamma(AMBER, active * 0.42);
-    let rim = Color32::WHITE.lerp_to_gamma(AMBER, active * 0.65);
+    let quiet_tint = Color32::from_rgb(0x23, 0x23, 0x26)
+        .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover);
+    let active_tint = quiet_tint.lerp_to_gamma(Color32::from_rgb(0x32, 0x26, 0x16), active);
+    let rim = Color32::from_white_alpha((145.0 + 50.0 * hover) as u8)
+        .lerp_to_gamma(Color32::from_rgba_unmultiplied(255, 185, 90, 175), active);
     let focus = if resp.has_focus() {
         if active > 0.5 { AMBER } else { SYSTEM_BLUE }
     } else {
@@ -81,7 +83,7 @@ pub(super) fn toggle(
         ui,
         rect,
         active_tint,
-        0.34 + 0.14 * hover + 0.22 * active,
+        0.78 + 0.10 * active,
         rim,
         hover,
         if down { 1.0 } else { 0.0 },
@@ -89,9 +91,9 @@ pub(super) fn toggle(
         CARD_BACKDROP,
         alpha,
     );
-    let color = SECONDARY_LABEL
+    let color = Color32::from_rgb(0xD1, 0xD1, 0xD6)
         .lerp_to_gamma(Color32::WHITE, hover)
-        .lerp_to_gamma(AMBER, active)
+        .lerp_to_gamma(Color32::from_rgb(0xFF, 0xB3, 0x40), active)
         .gamma_multiply(alpha);
     let center = rect.center() + vec2(0.0, if down { 1.0 } else { 0.0 });
     broom(
@@ -167,15 +169,15 @@ impl Action {
         let rect = Rect::from_center_size(center, bounds.size() * scale);
         let font = bold_font(12.2 * scale);
         if matches!(self, Self::Ready { deep: false, .. }) {
-            let tint = Color32::from_rgb(0x2C, 0x2C, 0x2E)
-                .lerp_to_gamma(Color32::from_rgb(0x3E, 0x40, 0x45), hover);
+            let tint = Color32::from_rgb(0x28, 0x28, 0x2C)
+                .lerp_to_gamma(Color32::from_rgb(0x34, 0x34, 0x39), hover);
             let focus = if focused { SYSTEM_BLUE } else { Color32::TRANSPARENT };
             paint_glass_pill(
                 ui,
                 rect,
                 tint,
-                0.52 + 0.14 * hover,
-                Color32::WHITE,
+                0.78 + 0.08 * hover,
+                Color32::from_white_alpha((165.0 + 45.0 * hover) as u8),
                 hover,
                 press,
                 focus,

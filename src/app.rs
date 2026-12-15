@@ -128,7 +128,7 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
     );
     let alpha = if enabled { 1.0 } else { 0.45 };
     let color = if enabled {
-        SECONDARY_LABEL.lerp_to_gamma(Color32::WHITE, hover)
+        Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(Color32::WHITE, hover)
     } else {
         TERTIARY_LABEL
     };
@@ -137,12 +137,14 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
     } else {
         Color32::TRANSPARENT
     };
+    let tint = Color32::from_rgb(0x23, 0x23, 0x26)
+        .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover);
     clean_button::paint_glass_pill(
         ui,
         rect,
-        Color32::from_rgb(0x28, 0x28, 0x2B),
-        0.36 + 0.14 * hover,
-        Color32::WHITE,
+        tint,
+        0.78,
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
         if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
         focus,
@@ -1051,7 +1053,7 @@ impl eframe::App for DopamineApp {
                 // Keep the action row fixed while disk usage animates.
                 let tweak_rect = last_toolbar_action(card, 96.0);
                 let rescan_rect = Rect::from_min_size(tweak_rect.left_top() - vec2(92.0, 0.0), vec2(82.0, 28.0));
-                let deep_rect = Rect::from_min_size(rescan_rect.left_top() - vec2(114.0, 0.0), vec2(110.0, 28.0));
+                let deep_rect = Rect::from_min_size(rescan_rect.left_top() - vec2(118.0, 0.0), vec2(108.0, 28.0));
                 let can_open = self.clearing.is_none() && self.pending_auto_clear.is_none()
                     && self.page_slide.returning();
                 if tweak_pc::open_button(ui, tweak_rect, can_open) {
@@ -1064,8 +1066,8 @@ impl eframe::App for DopamineApp {
                 let count = self.drives.len();
                 let drive_right = deep_rect.left() - 12.0;
                 let track_pad = 3.0;
-                let seg_w = 24.0;
-                let seg_gap = 4.0;
+                let seg_w = 26.0;
+                let seg_gap = 2.0;
                 let track_w =
                     count as f32 * seg_w + count.saturating_sub(1) as f32 * seg_gap + track_pad * 2.0;
                 let drive_left = drive_right - track_w;
@@ -1087,9 +1089,9 @@ impl eframe::App for DopamineApp {
                     clean_button::paint_glass_pill(
                         ui,
                         track_rect,
-                        Color32::from_rgb(0x20, 0x20, 0x23),
-                        0.45,
-                        Color32::from_white_alpha(180),
+                        Color32::from_rgb(0x1B, 0x1B, 0x1E),
+                        0.88,
+                        Color32::from_white_alpha(45),
                         0.0,
                         0.0,
                         Color32::TRANSPARENT,
@@ -1141,15 +1143,15 @@ impl eframe::App for DopamineApp {
                             GlassSpec {
                                 mode: GlassMode::SegmentedThumb,
                                 corner_radius: thumb_rect.height() * 0.5,
-                                bevel: 4.5,
-                                dispersion: 1.0,
+                                bevel: 4.0,
+                                dispersion: 0.9,
                                 press: 0.0,
-                                hover: 0.35,
-                                tint: Color32::from_rgb(0x48, 0x48, 0x4C),
-                                tint_opacity: 0.45,
-                                rim: Color32::WHITE,
-                                backdrop_a: Color32::from_rgb(0x24, 0x24, 0x28),
-                                backdrop_b: Color32::from_rgb(0x64, 0x64, 0x6C),
+                                hover: 0.20,
+                                tint: Color32::from_rgb(0x34, 0x34, 0x38),
+                                tint_opacity: 0.78,
+                                rim: Color32::from_white_alpha(150),
+                                backdrop_a: Color32::from_rgb(0x1E, 0x1E, 0x22),
+                                backdrop_b: Color32::from_rgb(0x46, 0x46, 0x4C),
                                 backdrop_split: 0.5,
                                 focus: Color32::TRANSPARENT,
                                 alpha: 1.0,
@@ -1352,9 +1354,10 @@ impl eframe::App for DopamineApp {
                         clean_button::paint_glass_pill(
                             ui,
                             open_rect,
-                            Color32::from_rgb(0x2A, 0x2A, 0x2D),
-                            0.42 + 0.14 * f32::from(hot),
-                            Color32::WHITE,
+                            Color32::from_rgb(0x23, 0x23, 0x26)
+                                .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), f32::from(hot)),
+                            0.78,
+                            Color32::from_white_alpha(if hot { 195 } else { 145 }),
                             f32::from(hot),
                             if open_resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
                             if open_resp.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
@@ -1701,9 +1704,10 @@ fn drive_menu(
     clean_button::paint_glass_pill(
         ui,
         rect,
-        Color32::from_rgb(0x28, 0x28, 0x2B),
-        0.38 + 0.16 * f32::from(hot),
-        Color32::WHITE,
+        Color32::from_rgb(0x23, 0x23, 0x26)
+            .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), f32::from(hot)),
+        0.78,
+        Color32::from_white_alpha(if hot { 195 } else { 145 }),
         f32::from(hot),
         if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
         if enabled && response.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
@@ -1763,9 +1767,10 @@ fn close_button(ui: &egui::Ui, window: Rect) {
         clean_button::paint_glass_pill(
             ui,
             draw_rect,
-            Color32::from_rgb(0x2A, 0x2A, 0x2E),
-            if hovered { 0.50 } else { 0.30 },
-            Color32::WHITE,
+            Color32::from_rgb(0x22, 0x22, 0x25)
+                .lerp_to_gamma(Color32::from_rgb(0x30, 0x30, 0x35), f32::from(hovered)),
+            0.80,
+            Color32::from_white_alpha(if hovered { 175 } else { 110 }),
             f32::from(hovered),
             f32::from(down),
             if focused { SYSTEM_BLUE } else { Color32::TRANSPARENT },

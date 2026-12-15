@@ -273,6 +273,7 @@ impl StorageBarState {
                             bands: cached.bands,
                             backings: cached.backings,
                             empty_backing,
+                            empty_dot,
                             radius,
                             step_px: [step_x, step_y],
                             frame_px: [width, height],
@@ -342,9 +343,17 @@ impl StorageBarState {
                 .max(self.light_up[i] / LIGHT_UP_TIME)
                 .max(hover_motion);
             let columns = matrix::dot_columns((start, end));
+            let single_col = (end - start) < 1.0;
             for row in 0..BAR_ROWS {
                 for (local, col) in columns.clone().enumerate() {
                     if col >= BAR_COLS {
+                        continue;
+                    }
+                    let mid = col as f32 + 0.5;
+                    if mid >= used_cols && !(col == 0 && used_cols > 0.0) {
+                        continue;
+                    }
+                    if !single_col && (mid < start || mid >= end) {
                         continue;
                     }
                     let dot = dot_rect(row, col).intersect(block);
@@ -412,6 +421,7 @@ impl StorageBarState {
                 bands,
                 backings,
                 empty_backing,
+                empty_dot,
                 radius,
                 step_px: [step_x, step_y],
                 frame_px: [width, height],

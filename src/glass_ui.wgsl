@@ -144,13 +144,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var out_rgb = vec3<f32>(0.0);
     var out_a = 0.0;
 
-    // Soft optical contact shadow directly below the elevated glass lens.
+    // Soft optical contact shadow directly below elevated glass (subtle on dark recessed tracks).
     if d > -0.5 {
-        let shadow_p = p - vec2<f32>(0.0, (1.2 - 0.5 * press) * scale);
+        let shadow_p = p - vec2<f32>(0.0, (1.1 - 0.45 * press) * scale);
         var shadow_outward = vec2<f32>(0.0, 1.0);
         let sd_shadow = sd_rounded_box(shadow_p, half_ext, radius, &shadow_outward);
-        let shadow_spread = (3.0 - 1.2 * press) * scale;
-        let shadow = (1.0 - smoothstep(-0.5, shadow_spread, sd_shadow)) * (0.28 - 0.12 * press) * master_alpha;
+        let shadow_spread = (2.6 - 1.0 * press) * scale;
+        let rim_strength = max(u.rim_rgba.r, max(u.rim_rgba.g, u.rim_rgba.b));
+        let elev = select(0.14 + 0.10 * rim_strength, 0.24, mode != 0);
+        let shadow = (1.0 - smoothstep(-0.5, shadow_spread, sd_shadow)) * (elev - 0.10 * press) * master_alpha;
         out_a = shadow;
     }
 
@@ -203,36 +205,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Beer-Lambert absorption & optical tinting.
         if mode == 1 {
-            // Switch thumb transitions from translucent porcelain glass at rest to clear refractive droplet on press.
+            // Switch thumb transitions from smooth porcelain glass at rest to clear refractive droplet on press.
             let porcelain = u.tint_rgba.rgb;
-            let clear_droplet = mix(transmitted * 1.18, porcelain, 0.26);
-            let rest_thumb = mix(transmitted * 0.30, porcelain, 0.92);
+            let clear_droplet = mix(transmitted * 1.15, porcelain, 0.24);
+            let rest_thumb = mix(transmitted * 0.22, porcelain, 0.94);
             transmitted = mix(rest_thumb, clear_droplet, press);
         } else {
             let tint_strength = u.rim_rgba.w; // 0..1 optical tint opacity
             let absorption = exp(-thickness * 0.08 * (vec3<f32>(1.0) - u.tint_rgba.rgb));
-            transmitted = mix(transmitted * absorption, u.tint_rgba.rgb, tint_strength);
+            let body_luma_lift = 1.0 + 0.04 * (1.0 - local_uv.y);
+            transmitted = mix(transmitted * absorption, u.tint_rgba.rgb * body_luma_lift, tint_strength);
         }
 
-        // Physical overhead key light + soft lower bounce + live cursor light!
+        // Physical overhead key light + soft lower bounce + live cursor light (true Dark Mode linear scale).
         let key_pos = vec2<f32>(-0.35 * half_ext.x, -half_ext.y - 16.0 * scale);
         let fill_pos = vec2<f32>(0.45 * half_ext.x, half_ext.y + 18.0 * scale);
-        let to_key = vec3<f32>((key_pos.x - p.x) / scale, -(key_pos.y - p.y) / scale, 22.0);
-        let to_fill = vec3<f32>((fill_pos.x - p.x) / scale, -(fill_pos.y - p.y) / scale, 24.0);
-        let to_ptr = vec3<f32>((u.pointer_px.x - pixel.x) / scale, -(u.pointer_px.y - pixel.y) / scale, 34.0);
+        let to_key = vec3<f32>((key_pos.x - p.x) / scale, -(key_pos.y - p.y) / scale, 24.0);
+        let to_fill = vec3<f32>((fill_pos.x - p.x) / scale, -(fill_pos.y - p.y) / scale, 26.0);
+        let to_ptr = vec3<f32>((u.pointer_px.x - pixel.x) / scale, -(u.pointer_px.y - pixel.y) / scale, 36.0);
 
         let fres = fresnel_schlick(normal.z);
-        let spec_key = ggx_reflection(normal, to_key, 0.28) * (3.8 + 1.4 * hover) * (1.0 - 0.35 * press);
-        let spec_fill = ggx_reflection(normal, to_fill, 0.38) * 1.1;
-        let spec_ptr = u.pointer_px.z * ggx_reflection(normal, to_ptr, 0.26) * (3.2 + 1.2 * hover);
+        let spec_key = ggx_reflection(normal, to_key, 0.38) * (0.22 + 0.12 * hover) * (1.0 - 0.35 * press);
+        let spec_fill = ggx_reflection(normal, to_fill, 0.46) * 0.05;
+        let spec_ptr = u.pointer_px.z * ggx_reflection(normal, to_ptr, 0.32) * (0.26 + 0.16 * hover);
 
-        // Directional top-edge Liquid Glass rim highlight.
-        let rim_cov = clamp(0.85 * scale + 0.5 - abs(d + 0.55 * scale), 0.0, 1.0);
-        let overhead_bias = 0.55 + 0.85 * smoothstep(-0.2, 0.85, normal.y);
-        let top_sheen = fres * (0.28 + 0.35 * smoothstep(0.1, 0.85, normal.y));
-        let rim_light = u.rim_rgba.rgb * rim_cov * overhead_bias * (0.55 + 0.35 * hover + 0.45 * press * f32(mode == 1));
+        // Anisotropic Apple iOS 26/27 Dark Mode Liquid Glass hairline rim (~8% side, ~26% sRGB top-left arc).
+        let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);
+        let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
+        let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
+        let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
+        let rim_scale = select(1.0, 0.72 + 1.15 * press, mode == 1);
+        let rim_intensity = (0.006 + 0.040 * top_arc + 0.013 * bot_arc)
+            * (1.0 + 0.45 * hover)
+            * (1.0 - 0.30 * press)
+            * rim_scale;
+        let top_sheen = fres * (0.014 + 0.028 * smoothstep(0.15, 0.9, normal.y));
+        let rim_light = u.rim_rgba.rgb * rim_cov * rim_intensity;
 
-        let glass_linear = transmitted * (1.0 - fres * 0.45)
+        let glass_linear = transmitted * (1.0 - fres * 0.30)
             + vec3<f32>(spec_key + spec_fill + spec_ptr + top_sheen) * u.rim_rgba.rgb
             + rim_light;
 
