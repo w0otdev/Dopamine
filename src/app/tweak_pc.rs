@@ -4,6 +4,7 @@ mod overview;
 mod quick;
 
 use overview::SECTIONS;
+use super::dropdown::dropdown;
 
 use super::{
     bold_font, clean_button, fit_text_with_ellipsis, last_toolbar_action, motion, reg_font,
@@ -290,11 +291,11 @@ impl Page {
             return false;
         }
 
+        // Finish drawing the outgoing page on the frame that starts the slide.
+        let mut return_to_storage = false;
         if self.header(ui, card, time) {
             ui.ctx().request_repaint();
-            if !self.back(time) {
-                return true;
-            }
+            return_to_storage = !self.back(time);
         }
         if self.receiver.is_some() {
             let mut progress_buf = String::new();
@@ -309,7 +310,7 @@ impl Page {
                 None => ("Reading Windows settings…", 0.0),
             };
             controls::loading(ui, card.center(), time, label, fraction);
-            return false;
+            return return_to_storage;
         }
 
         let t = self.reveal.progress(ui.ctx(), time);
@@ -362,7 +363,7 @@ impl Page {
             }
             ui.ctx().request_repaint();
         }
-        false
+        return_to_storage
     }
 
     fn quick_dopamine(&mut self, (keep_bing, keep_office): (bool, bool)) {
@@ -794,21 +795,6 @@ pub(super) fn paint_glass_capsule(
             alpha,
         },
     );
-}
-
-// Thin chevron shared by every dropdown; flips while the menu is open.
-fn combo_chevron(
-    ui: &egui::Ui,
-    r: Rect,
-    _: &egui::style::WidgetVisuals,
-    open: bool,
-) {
-    let c = r.center();
-    let s = if open { -1.0 } else { 1.0 };
-    ui.painter().add(egui::Shape::line(
-        vec![c + vec2(-3.5, -1.8 * s), c + vec2(0., 1.8 * s), c + vec2(3.5, -1.8 * s)],
-        Stroke::new(1.5_f32, muted_ink()),
-    ));
 }
 
 fn apply_glass_widget_visuals(visuals: &mut egui::Visuals, corner_radius: u8) {

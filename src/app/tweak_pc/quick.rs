@@ -85,7 +85,7 @@ fn keep_toggle(ui: &egui::Ui, track: Rect, id: egui::Id, label: &str, keep: bool
         0.,
         0.,
         if focused { BLUE } else { Color32::TRANSPARENT },
-        ui.opacity(),
+        1.0,
     );
     for (center, text, ink) in labels {
         ui.painter().text(center, Align2::CENTER_CENTER, text, sub_bold_font(12.2), ink);

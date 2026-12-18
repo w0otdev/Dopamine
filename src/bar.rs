@@ -12,6 +12,7 @@ const MIN_HIT_WIDTH: f32 = 4.0;
 const HOVER_WIDTH: f32 = 36.0;
 const END_RADIUS: f32 = 14.0;
 const LIGHT_UP_TIME: f32 = 0.42;
+const SCAN_FADE: f32 = 0.48;
 
 pub fn init_glass_resources(
     device: &wgpu::Device,
@@ -64,8 +65,8 @@ pub struct StorageBarState {
     dot_pixels: Vec<u8>,
     cached_state: Option<CachedBarOutput>,
     rng_state: u64,
+    scan_phase: f32,
     scan_tail: f32,
-    was_scanning: bool,
 }
 
 impl Default for StorageBarState {
@@ -81,8 +82,8 @@ impl Default for StorageBarState {
             dot_pixels: Vec::new(),
             cached_state: None,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            scan_phase: 0.0,
             scan_tail: 0.0,
-            was_scanning: false,
         }
     }
 }
@@ -116,14 +117,14 @@ impl StorageBarState {
         self.magnification = magnification;
         let mut animating = false;
 
-        if self.was_scanning && !is_scanning {
-            self.scan_tail = 0.35;
-        }
-        self.was_scanning = is_scanning;
-
-        if self.scan_tail > 0.0 {
+        if is_scanning {
+            self.scan_tail = SCAN_FADE;
+        } else {
             self.scan_tail = (self.scan_tail - dt).max(0.0);
-            animating = true;
+        }
+        if self.scan_tail > 0.0 {
+            // A changing used/free boundary must never move the scan head.
+            self.scan_phase = (self.scan_phase + dt / 2.15).fract();
         }
 
         for i in 0..9 {
@@ -225,10 +226,31 @@ impl StorageBarState {
             None
         };
 
-        let dynamic_anim = is_scanning
-            || self.scan_tail > 0.0
-            || clearing_cat.is_some()
-            || self.dissolving_category().is_some()
+        // The GPU can sweep across the cached grid even before the first scan result.
+        let tail = self.scan_tail / SCAN_FADE;
+        let scan = [
+            self.scan_phase * (BAR_COLS as f32 + 21.0) - 3.0,
+            tail * tail * (3.0 - 2.0 * tail),
+            6.75 * (1.0 - tail) * tail * tail,
+            0.0,
+        ];
+        let mut clean = [[0.0; 4]; 9];
+        let mut brush_count = 0;
+        for cat in matrix::ORDER {
+            let i = cat.index();
+            let (start, end) = spans[i];
+            if end <= start {
+                continue;
+            }
+            let phase = match self.waves[i] {
+                Some(wave) => wave.sweep_phase(),
+                None if clearing_cat == Some(cat) => (time / 1.12).fract() as f32,
+                None => continue,
+            };
+            clean[brush_count] = [start, end, phase, 1.0];
+            brush_count += 1;
+        }
+        let dynamic_anim = self.dissolving_category().is_some()
             || self.light_up.iter().any(|&v| v > 0.0)
             || self
                 .highlights
@@ -264,7 +286,7 @@ impl StorageBarState {
         if !dynamic_anim && self.dot_pixels.len() == BAR_COLS * BAR_ROWS * 4 {
             if let Some(cached) = &self.cached_state {
                 if cached.key == key {
-                    let scene_hash = compute_scene_hash(cached.grid_hash, pointer);
+                    let scene_hash = compute_scene_hash(cached.grid_hash, pointer, scan, &clean);
                     self.glass.paint(
                         ui,
                         glass::BarPaintInput {
@@ -272,6 +294,8 @@ impl StorageBarState {
                             pointer,
                             bands: cached.bands,
                             backings: cached.backings,
+                            scan,
+                            clean,
                             empty_backing,
                             empty_dot,
                             radius,
@@ -302,12 +326,6 @@ impl StorageBarState {
         let mut bands = [[0.0; 4]; 9];
         let mut backings = [empty_backing; 9];
         let time = time as f32;
-        let scan = if is_scanning {
-            1.0
-        } else {
-            self.scan_tail / 0.35
-        };
-        let sweep = (time * 48.0) % (used_cols + 12.0);
         for ((band, backing_slot), cat) in bands.iter_mut().zip(backings.iter_mut()).zip(matrix::ORDER) {
             let i = cat.index();
             let (start, end) = spans[i];
@@ -336,12 +354,11 @@ impl StorageBarState {
             ];
 
             let hover = active_hover_pos.filter(|_| hovered_cat == Some(cat));
-            let clearing = clearing_cat == Some(cat) && self.waves[i].is_none();
             let hover_motion = 4.0 * highlight * (1.0 - highlight);
-            let pulse_amp = scan
-                .max(if clearing || self.waves[i].is_some() { 1.0 } else { 0.0 })
-                .max(self.light_up[i] / LIGHT_UP_TIME)
-                .max(hover_motion);
+            let pulse_amp = (self.light_up[i] / LIGHT_UP_TIME).max(hover_motion);
+            if let Some(wave) = self.waves[i] {
+                self.emit_released_dots(cat, wave, block);
+            }
             let columns = matrix::dot_columns((start, end));
             let single_col = (end - start) < 1.0;
             for row in 0..BAR_ROWS {
@@ -373,25 +390,11 @@ impl StorageBarState {
                         white += glow * 0.42;
                         intensity += glow * 0.38;
                     }
-                    if scan > 0.0 {
-                        let distance = sweep - col as f32;
-                        if (0.0..12.0).contains(&distance) {
-                            let ripple = 0.6 + 0.4 * (time * 9.5 - row as f32 * 0.45).sin();
-                            let curtain = (1.0 - distance / 12.0) * ripple * scan;
-                            white += curtain * 0.82;
-                            intensity += curtain * 0.48;
-                        }
-                    } else if clearing {
-                        let phase = time * 5.5 + row as f32 * 0.55 - col as f32 * 0.32;
-                        let glow = (0.5 + 0.5 * phase.cos()).powi(4);
-                        white += glow * 0.35;
-                        intensity += glow * 0.35;
-                    }
 
                     let light =
                         blend_white(emitter, white).gamma_multiply((intensity * strength).min(1.0));
                     let lit = backing.blend(light);
-                    let color = self.dissolve_dot(cat, row, local, dot, lit, empty_dot);
+                    let color = self.dissolve_dot(cat, row, local, lit, empty_dot);
                     let off = (row * BAR_COLS + col) * 4;
                     self.dot_pixels[off] = color.r();
                     self.dot_pixels[off + 1] = color.g();
@@ -402,7 +405,7 @@ impl StorageBarState {
         }
 
         let grid_hash = hash_bar_state(&key, &self.dot_pixels);
-        let scene_hash = compute_scene_hash(grid_hash, pointer);
+        let scene_hash = compute_scene_hash(grid_hash, pointer, scan, &clean);
         self.cached_state = if dynamic_anim {
             None
         } else {
@@ -420,6 +423,8 @@ impl StorageBarState {
                 pointer,
                 bands,
                 backings,
+                scan,
+                clean,
                 empty_backing,
                 empty_dot,
                 radius,
@@ -450,10 +455,17 @@ fn hash_bar_state(key: &BarGridKey, pixels: &[u8]) -> u64 {
     h.finish().max(1)
 }
 
-fn compute_scene_hash(grid_hash: u64, pointer: Option<Pos2>) -> u64 {
+fn compute_scene_hash(
+    grid_hash: u64,
+    pointer: Option<Pos2>,
+    scan: [f32; 4],
+    clean: &[[f32; 4]; 9],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     grid_hash.hash(&mut h);
+    scan.map(f32::to_bits).hash(&mut h);
+    bytemuck::bytes_of(clean).hash(&mut h);
     pointer.map(|p| [p.x.to_bits(), p.y.to_bits()]).hash(&mut h);
     h.finish().max(1)
 }

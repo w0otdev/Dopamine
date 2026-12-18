@@ -34,7 +34,7 @@ Copyright © 2025–2026 fatDuck (itsfatduck). [Project](https://github.com/itsf
 
 | Library | Use in Dopamine | License |
 | --- | --- | --- |
-| [eframe and egui 0.31.1](https://github.com/emilk/egui) | Native application window, UI, animation and default fonts | MIT or Apache-2.0 |
+| [eframe and egui 0.31.1](https://github.com/emilk/egui) | Native application window, UI and animation | MIT or Apache-2.0 |
 | [glow 0.16.0](https://github.com/grovesNL/glow) | OpenGL rendering through eframe | MIT or Apache-2.0 or Zlib |
 | [raw-window-handle 0.6.2](https://github.com/rust-windowing/raw-window-handle) | Access to the native Windows handle | MIT or Apache-2.0 or Zlib |
 | [walkdir 2.5.1](https://github.com/BurntSushi/walkdir) | Directory traversal | MIT or Unlicense |
@@ -129,6 +129,6 @@ Each link opens the versioned crate source with its manifest and license informa
 
 ## Local fonts and Windows components
 
-[Font loading](../src/main.rs) and [icon rendering](../src/icons.rs) use locally installed Apple SF Pro Rounded and SF Symbols glyphs when available, with Segoe UI and egui fallbacks. [Apple fonts](https://developer.apple.com/fonts/) · [SF Symbols](https://developer.apple.com/sf-symbols/) · [Segoe UI](https://learn.microsoft.com/en-us/typography/font-list/segoe-ui)
+[Font loading](../src/main.rs) and [icon rendering](../src/icons.rs) use the embedded SF Pro Rounded Heavy face for text and symbol glyphs. [Apple fonts](https://developer.apple.com/fonts/) · [SF Symbols](https://developer.apple.com/sf-symbols/)
 
 Windows supplies Windows PowerShell, WMI, Task Scheduler, Service Control Manager and powercfg. Dopamine uses these system components to inspect hardware and apply the selected settings.

@@ -3,10 +3,14 @@ struct BarUniform {
     geometry_px: vec4<f32>,
     // local_x, local_y (top-left origin in viewport), pointer_present, frame_w
     pointer_px: vec4<f32>,
-    // frame_h, step_x, step_y, side_px
+    // frame_w, frame_h, step_x, step_y
     grid_px: vec4<f32>,
     // viewport_w, viewport_h, is_srgb_target, dust_count
     viewport_flags: vec4<f32>,
+    // head in columns, sweep strength, completion pulse, padding
+    scan: vec4<f32>,
+    // left and right in columns, upward brush phase, enabled
+    clean: array<vec4<f32>, 9>,
     // empty_backing linear RGB + unused
     empty_backing: vec4<f32>,
     // empty_dot linear RGB + unused
@@ -15,7 +19,6 @@ struct BarUniform {
     bands: array<vec4<f32>, 9>,
     // backing linear RGB + unused
     backings: array<vec4<f32>, 9>,
-    // dust particles: 2 vec4s per particle, max 64 per draw (in dedicated dust uniform)
 };
 
 struct DustUniform {
@@ -127,21 +130,16 @@ fn band_backing_at(x: f32) -> vec3<f32> {
     return bar_u.empty_backing.rgb;
 }
 
+fn led_coverage(local_px: vec2<f32>) -> f32 {
+    let pitch = bar_u.grid_px.zw;
+    let side = max(1.0, floor(min(pitch.x, pitch.y) * 0.54 + 0.5));
+    let offset = abs(fract(local_px / pitch) - vec2<f32>(0.5)) * pitch;
+    return 1.0 - smoothstep(-0.6, 0.6, max(offset.x, offset.y) - 0.5 * side);
+}
+
 fn sample_empty_grid_light(local_px: vec2<f32>) -> vec3<f32> {
-    let frame_w = bar_u.grid_px.x;
-    let frame_h = bar_u.grid_px.y;
-    let step_x = bar_u.grid_px.z;
-    let step_y = bar_u.grid_px.w;
-    let side = max(1.0, floor(min(step_x, step_y) * 0.54 + 0.5));
-    let clamped = clamp(local_px, vec2<f32>(0.0), vec2<f32>(frame_w - 0.01, frame_h - 0.01));
-
-    let col = clamp(i32(floor(clamped.x / step_x)), 0, 102);
-    let row = clamp(i32(floor(clamped.y / step_y)), 0, 21);
-
-    let cell_center = vec2<f32>((f32(col) + 0.5) * step_x, (f32(row) + 0.5) * step_y);
-    let half_side = 0.5 * side;
-    let d_dot = max(abs(clamped.x - cell_center.x), abs(clamped.y - cell_center.y)) - half_side;
-    let in_dot = 1.0 - smoothstep(-0.6, 0.6, d_dot);
+    let clamped = clamp(local_px, vec2<f32>(0.0), bar_u.grid_px.xy - vec2<f32>(0.01));
+    let in_dot = led_coverage(clamped);
     return mix(bar_u.empty_backing.rgb, bar_u.empty_dot.rgb, in_dot);
 }
 
@@ -149,23 +147,11 @@ fn sample_grid_light(local_px: vec2<f32>) -> vec3<f32> {
     if local_px.x >= bar_u.geometry_px.z {
         return sample_empty_grid_light(local_px);
     }
-    let frame_w = bar_u.grid_px.x;
-    let frame_h = bar_u.grid_px.y;
-    let step_x = bar_u.grid_px.z;
-    let step_y = bar_u.grid_px.w;
-    let side = max(1.0, floor(min(step_x, step_y) * 0.54 + 0.5));
-    let clamped = clamp(local_px, vec2<f32>(0.0), vec2<f32>(frame_w - 0.01, frame_h - 0.01));
-
-    let col = clamp(i32(floor(clamped.x / step_x)), 0, 102);
-    let row = clamp(i32(floor(clamped.y / step_y)), 0, 21);
-
-    let cell_center = vec2<f32>((f32(col) + 0.5) * step_x, (f32(row) + 0.5) * step_y);
-    let half_side = 0.5 * side;
-    let d_dot = max(abs(clamped.x - cell_center.x), abs(clamped.y - cell_center.y)) - half_side;
-    let in_dot = 1.0 - smoothstep(-0.6, 0.6, d_dot);
-
+    let clamped = clamp(local_px, vec2<f32>(0.0), bar_u.grid_px.xy - vec2<f32>(0.01));
+    let cell = vec2<i32>(clamped / bar_u.grid_px.zw);
+    let in_dot = led_coverage(clamped);
     let backing = band_backing_at(clamped.x);
-    let dot_srgb = textureLoad(dot_tex, vec2<i32>(col, row), 0).rgb;
+    let dot_srgb = textureLoad(dot_tex, cell, 0).rgb;
     let dot_lin = linear_from_gamma(dot_srgb);
     return mix(backing, dot_lin, in_dot);
 }
@@ -218,13 +204,58 @@ fn band_light(x: f32, half_width: f32, rim_distance: f32, margin: f32, used: f32
                 let interior = max(0.0, min(hi, b - half_width) - max(lo, a + half_width));
                 stroke = max(rim, 1.0 - interior / weight);
             }
-            light += bar_u.bands[i].rgb * (0.64 * weight * stroke);
+            light += bar_u.bands[i].rgb * (0.92 * weight * stroke);
             *core += weight * stroke;
         }
         if right >= x + 0.5 {
             break;
         }
         left = right;
+    }
+    return light;
+}
+
+fn activity_light(local_px: vec2<f32>, filled: f32) -> vec3<f32> {
+    let scan = bar_u.scan;
+    let cell = local_px / bar_u.grid_px.zw;
+    let y = local_px.y / bar_u.grid_px.y;
+    let led = led_coverage(local_px);
+    if scan.y > 0.0 {
+        // A continuous leading edge excites individual LEDs behind it.
+        let arc = 1.9 * (y - 0.5) * (y - 0.5);
+        let d = scan.x - cell.x - arc;
+        let crest = exp2(-19.0 * d * d);
+        let halo = exp2(-0.63 * d * d);
+        let wake = smoothstep(-0.5, 0.65, d) * exp2(-0.32 * max(d, 0.0));
+        let noise = fract(dot(floor(cell), vec2<f32>(0.75488, 0.56984)));
+        let blue = vec3<f32>(0.10, 0.55, 1.0);
+        let beam = vec3<f32>(0.59, 0.90, 1.0) * crest * 0.68;
+        let trail = blue * (0.075 * halo + led * (0.64 * halo + wake * (0.18 + 0.65 * noise)));
+        let boundary = (local_px.x - bar_u.geometry_px.z) / bar_u.grid_px.z;
+        let finish = scan.z * filled * (0.09 * led + 0.54 * exp2(-0.32 * boundary * boundary));
+        return (beam + trail) * scan.y * (1.0 - 0.28 * filled) + blue * finish;
+    }
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < 9; i++) {
+        let clean = bar_u.clean[i];
+        if clean.w == 0.0 || cell.x < clean.x - 0.85 {
+            break;
+        }
+        if cell.x > clean.y + 0.85 {
+            continue;
+        }
+        let width = clean.y - clean.x;
+        let x = clamp((cell.x - clean.x) / width, 0.0, 1.0);
+        let outside = max(clean.x - cell.x, cell.x - clean.y);
+        let mask = 1.0 - smoothstep(0.0, 0.85, outside);
+        // Match Dissolve::release_time, travelling up from the bottom right.
+        let d = clean.z - (0.88 - 0.76 * y + 0.08 * (0.5 - x));
+        let brush = exp2(-720.0 * d * d);
+        let heat = exp2(-95.0 * d * d);
+        let gold = vec3<f32>(1.0, 0.40, 0.044);
+        let edge = vec3<f32>(1.0, 0.86, 0.52) * brush * (0.44 + led);
+        let fade = smoothstep(0.0, 0.09, min(clean.z, 1.0 - clean.z));
+        light = max(light, mask * fade * (edge + gold * heat * (0.14 + 0.72 * led)));
     }
     return light;
 }
@@ -315,13 +346,11 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
             + top_bevel_sheen;
 
         radiance += coverage * (transmitted * (1.0 - fresnel(normal.z)) + vec3<f32>(specular));
+        if bar_u.scan.y > 0.0 || bar_u.clean[0].w > 0.0 {
+            radiance += coverage * activity_light(local_px, emissive);
+        }
     }
 
-    // Store alpha = max(emissive, coverage) in .a? Wait: bloom bright() needs emissive, composite needs coverage!
-    // Encode: rgb = linear HDR radiance; a = coverage + 2.0 * emissive (since coverage in [0..1], emissive in [0..1]).
-    // Even cleaner: pack emissive cleanly as negative? No, Rgba16Float stores coverage in .a and bloom extracts bright > 0.11!
-    // Since track coverage is 1.0 inside the bar and 0.0 outside, bloom_extract uses smoothstep(0.11, 0.55, peak) directly!
-    // Wait: let's keep .a = max(coverage, min(1.0, emissive)) and track emissive boost for tone mapping via smoothstep.
     return vec4<f32>(radiance, max(coverage, emissive));
 }
 
@@ -345,7 +374,7 @@ fn vs_dust(
     let scale = dust_u.viewport_px.z;
     let centre = dust_u.viewport_px.ww + grain.xy * scale;
     let radius = max(0.65, grain.z * scale * 0.5);
-    let pixel = centre + local * (2.0 * radius);
+    let pixel = centre + local * (3.0 * radius);
     var out: DustVsOut;
     out.pos = vec4<f32>(
         (pixel.x / dust_u.viewport_px.x) * 2.0 - 1.0,
@@ -360,14 +389,15 @@ fn vs_dust(
 
 @fragment
 fn fs_dust(in: DustVsOut) -> @location(0) vec4<f32> {
-    let power = exp(-6.0 * dot(in.local, in.local));
+    let r2 = dot(in.local, in.local);
+    let power = 0.86 * exp(-14.0 * r2) + 0.14 * exp(-4.5 * r2);
     return vec4<f32>(in.emission * power, power);
 }
 
 fn bright_sample(at: vec2<f32>) -> vec3<f32> {
     let source = textureSampleLevel(scene_tex, bloom_sampler, at, 0.0);
     let peak = max(source.r, max(source.g, source.b));
-    return source.rgb * min(source.a, 1.0) * smoothstep(0.11, 0.55, peak);
+    return source.rgb * min(source.a, 1.0) * smoothstep(0.085, 0.46, peak);
 }
 
 @fragment
@@ -411,9 +441,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let is_srgb_target = bloom_u.params.w > 0.5;
 
     let source = textureSampleLevel(scene_tex, bloom_sampler, in.uv, 0.0);
-    let glow = 0.34 * scatter(in.uv, 2.0, scale)
-        + 0.22 * scatter(in.uv, 4.5, scale)
-        + 0.14 * scatter(in.uv, 10.0, scale);
+    let near_glow = scatter(in.uv, 2.0, scale);
+    let haze = 0.32 * scatter(in.uv, 5.0, scale)
+        + 0.24 * scatter(in.uv, 13.0, scale);
+    // Keep the LED gaps dark while letting the outer halo spill past the glass.
+    let glow = 0.42 * near_glow + haze * mix(1.65, 0.85, min(source.a, 1.0));
     let edge = min(in.uv, vec2<f32>(1.0) - in.uv) * size;
     let edge_fade = smoothstep(0.0, 6.0 * scale, min(edge.x, edge.y));
     let glow_masked = glow * edge_fade;
@@ -424,7 +456,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     light = mix(light, mapped, min(1.0, source.a));
 
     let glow_energy = max(glow_masked.r, max(glow_masked.g, glow_masked.b));
-    let alpha = clamp(max(source.a, smoothstep(0.0, 0.08, glow_energy) * 0.92), 0.0, 1.0);
+    let alpha = clamp(max(source.a, 1.0 - exp(-15.0 * glow_energy)), 0.0, 1.0);
     if alpha <= 0.001 {
         return vec4<f32>(0.0);
     }

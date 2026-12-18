@@ -1,5 +1,5 @@
 use super::{
-    apply_glass_widget_visuals, bold_font, combo_chevron, fit_text_with_ellipsis, motion, muted_ink,
+    bold_font, dropdown, fit_text_with_ellipsis, motion, muted_ink,
     reg_font, sub_bold_font, system_fill, tertiary_fill,
     tertiary_label, AMBER, BLUE, RED, WHITE,
 };
@@ -81,35 +81,12 @@ pub(super) fn switch(ui: &Ui, id: egui::Id, center: Pos2, on: bool, hovered: boo
     );
 }
 
-fn choice(ui: &mut Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option<usize>) {
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id)
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.spacing_mut().interact_size.y = rect.height();
-    apply_glass_widget_visuals(child.visuals_mut(), 12);
-
+fn choice(ui: &Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option<usize>) {
     let label = selected.map_or("Mixed", |i| row.options[i]);
-    egui::ComboBox::from_id_salt("option")
-        .width(rect.width())
-        .icon(|ui, r, v, open, _| combo_chevron(ui, r, v, open))
-        .selected_text(
-            egui::RichText::new(label)
-                .font(sub_bold_font(12.2))
-                .color(if row.selected.is_some() { BLUE } else { WHITE }),
-        )
-        .truncate()
-        .show_ui(&mut child, |ui| {
-            for (i, option) in row.options.iter().enumerate() {
-                if ui.selectable_label(Some(i) == selected, *option).clicked() {
-                    row.selected = (Some(i) != row.active()).then_some(Pick::Set(i));
-                }
-            }
-        });
+    if let Some(i) = dropdown(ui, rect, id.with("option"), label, row.options, selected, true) {
+        row.selected = (Some(i) != row.active()).then_some(Pick::Set(i));
+    }
 }
-
 pub(super) fn setting(
     ui: &mut Ui,
     rect: Rect,
@@ -234,7 +211,7 @@ pub(super) fn setting(
     if dropdown {
         choice(
             ui,
-            Rect::from_min_size(pos2(right - 120., y - 12.), vec2(120., 24.)),
+            Rect::from_min_size(pos2(right - 132., y - 14.), vec2(132., 28.)),
             id,
             row,
             display,

@@ -1,5 +1,7 @@
 mod clean_button;
+mod dropdown;
 mod footer;
+mod legal;
 mod motion;
 mod tweak_pc;
 
@@ -364,6 +366,7 @@ pub struct DopamineApp {
     drive_tabs: motion::Slide,
     page_slide: motion::Slide,
     footer: footer::Footer,
+    legal_page: Option<legal::Page>,
     tweak_page: Option<tweak_pc::Page>,
     bar: StorageBarState,
     rx: Receiver<WorkerEvent>,
@@ -432,6 +435,7 @@ impl DopamineApp {
             drive_tabs: motion::Slide::snappy(drive_index),
             page_slide: motion::Slide::new(usize::from(tweaks.is_some())),
             footer: footer::Footer::default(),
+            legal_page: None,
             tweak_page: tweaks.map(tweak_pc::Page::new),
             bar: StorageBarState::default(),
             rx,
@@ -846,7 +850,7 @@ impl eframe::App for DopamineApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.legal_page.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());
             } else if let Some(page) = &mut self.tweak_page {
@@ -1053,8 +1057,8 @@ impl eframe::App for DopamineApp {
                 let can_switch = storage_active && self.clearing.is_none();
                 if count > 1 && (count > 4 || drive_left < left_x + used_w + cap_w + 15.0) {
                     let rect = Rect::from_center_size(
-                        pos2(drive_right - 27.0, deep_rect.center().y),
-                        vec2(54.0, 28.0),
+                        pos2(drive_right - 31.0, deep_rect.center().y),
+                        vec2(62.0, 28.0),
                     );
                     if let Some(drive) = drive_menu(ui, rect, &self.drives, &self.selected_drive, can_switch) {
                         self.switch_drive(drive);
@@ -1474,6 +1478,9 @@ impl eframe::App for DopamineApp {
                 let clean_clicked = self.footer.show(
                     ui, storage_footer, row, dt, time, self.rescan_angle,
                 );
+                if storage_active {
+                    legal::links(ui, storage_footer, &mut self.legal_page);
+                }
                 if clean_clicked && storage_active {
                     if let Some(cat) = self.pinned_cat {
                         self.start_clear(cat);
@@ -1486,6 +1493,12 @@ impl eframe::App for DopamineApp {
                 }
                 close_button(ui, window);
             });
+
+        if let Some(page) = self.legal_page {
+            if page.show(ctx) {
+                self.legal_page = None;
+            }
+        }
 
         if self.close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1667,57 +1680,19 @@ fn drive_menu(
     selected: &str,
     enabled: bool,
 ) -> Option<String> {
-    let id = ui.id().with("drive_menu");
-    let popup = id.with("choices");
-    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Select drive"));
-    let hot = enabled && (response.hovered() || response.has_focus());
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if enabled && response.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup));
-    }
-    let painter = ui.painter();
-    let ink = if enabled { Color32::WHITE } else { TERTIARY_LABEL };
-    clean_button::paint_glass_pill(
+    let labels: Vec<&str> = drives.iter().map(|d| d.trim_end_matches('\\')).collect();
+    let current = drives.iter().position(|d| d.eq_ignore_ascii_case(selected));
+    dropdown::dropdown(
         ui,
         rect,
-        Color32::from_rgb(0x23, 0x23, 0x26)
-            .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), f32::from(hot)),
-        0.78,
-        Color32::from_white_alpha(if hot { 195 } else { 145 }),
-        f32::from(hot),
-        if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
-        if enabled && response.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
-        CARD_BG,
-        if enabled { 1.0 } else { 0.45 },
-    );
-    painter.text(rect.center() - vec2(7.0, 0.0), Align2::CENTER_CENTER,
-        selected.trim_end_matches('\\'), bold_font(12.0), ink);
-    let tip = rect.center() + vec2(12.0, 2.0);
-    painter.add(egui::Shape::line(
-        vec![tip - vec2(3.0, 3.0), tip, tip + vec2(3.0, -3.0)],
-        Stroke::new(1.5_f32, ink),
-    ));
-    if !enabled {
-        return None;
-    }
-    let mut choice = None;
-    egui::popup_below_widget(ui, popup, &response, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        ui.set_min_width(76.0);
-        egui::ScrollArea::vertical().max_height(208.0).show(ui, |ui| {
-            for drive in drives {
-                let active = drive.eq_ignore_ascii_case(selected);
-                if ui.selectable_label(active, drive.trim_end_matches('\\')).clicked() && !active {
-                    choice = Some(drive.clone());
-                }
-            }
-        });
-    });
-    choice
+        ui.id().with("drive_menu"),
+        selected.trim_end_matches('\\'),
+        &labels,
+        current,
+        enabled,
+    )
+    .map(|index| drives[index].clone())
 }
-
 fn close_rect(window: Rect) -> Rect {
     // Align the glyph's right edge with the content below it.
     let center = window.right_top() + vec2(-PAD_X - 5.0, 35.0);

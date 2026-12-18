@@ -163,19 +163,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let shadow_spread = (2.6 - 1.0 * press) * scale;
         let rim_strength = max(u.rim_rgba.r, max(u.rim_rgba.g, u.rim_rgba.b));
         let elev = select(0.14 + 0.10 * rim_strength, 0.24, mode != 0);
-        let shadow = (1.0 - smoothstep(-0.5, shadow_spread, sd_shadow)) * (elev - 0.10 * press) * master_alpha;
+        let shadow = (1.0 - smoothstep(-0.5, shadow_spread, sd_shadow)) * (elev - 0.10 * press);
         out_a = shadow;
     }
 
     // Focus ring halo when focused.
     if u.focus_rgba.w > 0.01 {
         let ring_d = abs(d + 0.75 * scale);
-        let ring_cov = clamp(0.85 * scale + 0.5 - ring_d, 0.0, 1.0) * u.focus_rgba.w * master_alpha;
+        let ring_cov = clamp(0.85 * scale + 0.5 - ring_d, 0.0, 1.0) * u.focus_rgba.w;
         out_rgb = mix(out_rgb, u.focus_rgba.rgb, ring_cov);
         out_a = max(out_a, ring_cov);
     }
 
-    let coverage = (1.0 - smoothstep(-0.55, 0.55, d)) * master_alpha;
+    let coverage = 1.0 - smoothstep(-0.55, 0.55, d);
     if coverage > 0.001 {
         // Curved Liquid Glass lens normal across the perimeter bevel.
         let slope = clamp(1.0 + d / bevel, 0.0, 1.0);
@@ -262,5 +262,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let final_rgb = select(out_rgb, gamma_from_linear_rgb(out_rgb), !is_srgb_target);
-    return vec4<f32>(final_rgb * out_a, out_a);
+    // Fade the complete control once, including its rim and shadow.
+    return vec4<f32>(final_rgb * out_a, out_a) * master_alpha;
 }

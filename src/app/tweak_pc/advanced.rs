@@ -1,5 +1,5 @@
 use super::{
-    apply_glass_widget_visuals, back_button, bold_font, button, combo_chevron, fit_text_with_ellipsis,
+    apply_glass_widget_visuals, back_button, bold_font, button, dropdown, fit_text_with_ellipsis,
     last_toolbar_action, motion, muted_ink, paint_glass_capsule,
     primary_button, refresh_button, reg_font, sub_bold_font,
     tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
@@ -539,18 +539,18 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
                 .trailing_fill(true),
         );
     } else {
-        egui::ComboBox::from_id_salt(setting.label)
-            .selected_text(setting.display(values.draft))
-            .width(control.width())
-            .icon(|ui, r, v, open, _| combo_chevron(ui, r, v, open))
-            .truncate()
-            .show_ui(&mut child, |ui| {
-                for (index, label) in setting.choices.iter().enumerate() {
-                    ui.selectable_value(&mut values.draft, index as u32, *label);
-                }
-            })
-            .response
-            .on_hover_text(setting.display(values.draft));
+        let current = setting.display(values.draft);
+        if let Some(index) = dropdown(
+            &child,
+            control,
+            child.id().with("power_choice"),
+            &current,
+            setting.choices,
+            Some(values.draft as usize),
+            true,
+        ) {
+            values.draft = index as u32;
+        }
     }
     let reset = Rect::from_center_size(pos2(right - 34.0, y), vec2(68.0, 26.0));
     if values.changed() {

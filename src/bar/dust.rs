@@ -3,7 +3,7 @@ use crate::icons::category_color;
 use crate::model::Category;
 use eframe::egui::{pos2, vec2, Color32, Rect};
 
-const COLLAPSE: f32 = 0.18;
+const COLLAPSE: f32 = 0.24;
 const MAX_PARTICLES: usize = 1200;
 
 fn ease(t: f32) -> f32 {
@@ -44,7 +44,7 @@ impl Dissolve {
             columns_lost,
             elapsed: -delay,
             previous: -delay,
-            duration: 0.34 + (cells as f32).sqrt().min(18.0) * 0.028,
+            duration: 0.48 + (cells as f32).sqrt().min(18.0) * 0.024,
         }
     }
 
@@ -56,29 +56,37 @@ impl Dissolve {
         self.from - (self.from - self.to) * fraction as f64
     }
 
+    pub(super) fn sweep_phase(self) -> f32 {
+        (self.elapsed / self.duration).clamp(0.0, 1.0)
+    }
+
     // Follow the local LED coordinates, even as earlier segments close up.
     fn release_time(self, row: usize, col: usize, seed: usize) -> Option<f32> {
         let distance = self.width.checked_sub(col + 1)?;
-        let rank = distance * BAR_ROWS + (row + 3 * distance) % BAR_ROWS;
+        // Scatter small releases across the height, even if only four dots detach.
+        let rank = distance * BAR_ROWS + (row * 5 + 3 * distance) % BAR_ROWS;
         if rank >= self.cells {
             return None;
         }
-        let jitter = lattice_hash(col as i32, row as i32, seed as u32);
-        let order = (rank as f32 + jitter * 0.85) / self.cells as f32;
-        Some(0.08 + order * (self.duration - 0.15))
+        // Follow the rising brush in the glass shader, with a slight stagger.
+        let x = (col as f32 + 0.5) / self.width as f32;
+        let y = (row as f32 + 0.5) / BAR_ROWS as f32;
+        let jitter = lattice_hash(col as i32, row as i32, seed as u32) - 0.5;
+        Some((0.88 - 0.76 * y + 0.08 * (0.5 - x) + 0.05 * jitter) * self.duration)
     }
 
     pub(super) fn edge_strength(self) -> f32 {
-        if self.columns_lost == 0 {
-            1.0
-        } else {
-            1.0 - ease(self.elapsed / self.duration)
-        }
+        let remaining = (self.to / self.from).sqrt() as f32;
+        let restore = if self.to > 0.0 { self.collapse() } else { 0.0 };
+        let dim = ease(self.sweep_phase()) * (1.0 - restore);
+        1.0 - (1.0 - remaining) * dim
     }
 }
 
 impl StorageBarState {
     pub fn reset_cleanup(&mut self) {
+        self.scan_phase = 0.0;
+        self.scan_tail = 0.0;
         self.magnification = [0.0; 9];
         self.light_up = [0.0; 9];
         self.waves = [None; 9];
@@ -89,8 +97,6 @@ impl StorageBarState {
     pub fn begin_cleanup(&mut self, initial: [u64; 9]) {
         self.reset_cleanup();
         self.display_bytes = initial.map(|n| n as f64);
-        self.scan_tail = 0.0;
-        self.was_scanning = false;
     }
 
     pub fn visible_bytes(&self, cat: Category) -> f64 {
@@ -162,12 +168,44 @@ impl StorageBarState {
         }
     }
 
-    pub(super) fn dissolve_dot(
+    // Emit in panel space. A narrow category can fall entirely between LED centres.
+    pub(super) fn emit_released_dots(
         &mut self,
+        cat: Category,
+        wave: Dissolve,
+        block: Rect,
+    ) {
+        if wave.elapsed <= 0.0 || wave.previous >= wave.duration {
+            return;
+        }
+        let row_height = block.height() / BAR_ROWS as f32;
+        let fragments = if wave.cells > 140 { 2 } else { 5 };
+        let active_columns = wave.cells.div_ceil(BAR_ROWS);
+        for col in wave.width - active_columns..wave.width {
+            let x = block.left() + block.width() * (col as f32 + 0.5) / wave.width as f32;
+            for row in 0..BAR_ROWS {
+                let Some(release) = wave.release_time(row, col, cat.index()) else {
+                    continue;
+                };
+                if wave.previous < release && release <= wave.elapsed {
+                    let top = block.top() + (row as f32 + 0.25) * row_height;
+                    self.spawn_edge_sparks(
+                        x,
+                        top,
+                        top + row_height * 0.5,
+                        category_color(cat),
+                        fragments,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn dissolve_dot(
+        &self,
         cat: Category,
         row: usize,
         col: usize,
-        dot: Rect,
         lit: Color32,
         empty: Color32,
     ) -> Color32 {
@@ -181,17 +219,6 @@ impl StorageBarState {
         if age < 0.0 {
             let heat = ease(1.0 + age / 0.09);
             return lit.blend(blend_white(category_color(cat), 0.6).gamma_multiply(heat));
-        }
-        // Cross each release time once, independent of repaint rate.
-        if wave.previous < release {
-            let fragments = if wave.cells > 140 { 2 } else { 5 };
-            self.spawn_edge_sparks(
-                dot.center().x,
-                dot.top(),
-                dot.bottom(),
-                category_color(cat),
-                fragments,
-            );
         }
         let restore = if wave.columns_lost == 0 {
             wave.collapse()
@@ -218,11 +245,11 @@ impl StorageBarState {
                 y_top + self.next_rand() * (y_bot - y_top),
             );
             let vel = vec2(
-                14.0 + 68.0 * self.next_rand(),
-                -9.0 - 54.0 * self.next_rand(),
+                20.0 + 92.0 * self.next_rand(),
+                -20.0 - 65.0 * self.next_rand(),
             );
-            let max_life = 0.42 + 0.52 * self.next_rand();
-            let size = 0.85 + 1.55 * self.next_rand();
+            let max_life = 0.46 + 0.46 * self.next_rand();
+            let size = 1.2 + 1.65 * self.next_rand();
             let phase = self.next_rand() * std::f32::consts::TAU;
             self.particles.push(SparkParticle {
                 pos,

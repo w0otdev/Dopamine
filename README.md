@@ -21,7 +21,7 @@
 
 ## Run
 
-Requires Windows 10/11 and Rust (MSVC toolchain); `SF Pro Rounded` fonts are optional for native SF Symbols typography.
+Building requires Windows 10/11 and Rust (MSVC toolchain). The executable embeds SF Pro Rounded Heavy from `assets/SF-Pro-Rounded-Heavy.otf`.
 
 ```powershell
 .\r.ps1           # build & run (debug)

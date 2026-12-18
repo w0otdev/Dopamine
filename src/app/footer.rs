@@ -134,8 +134,9 @@ impl Footer {
         };
 
         // Pressing the message keeps the card's existing deselect/drag behavior.
+        let message_y = center_y - 10.0;
         let message_rect =
-            Rect::from_min_max(pos2(left, center_y - 16.0), pos2(text_end, center_y + 16.0));
+            Rect::from_min_max(pos2(left, message_y - 10.0), pos2(text_end, message_y + 10.0));
         let message_down = !leaving
             && ui.input(|i| {
                 i.pointer.primary_down()
@@ -147,7 +148,7 @@ impl Footer {
             .ctx()
             .animate_bool_with_time(ui.id().with("footer_message_press"), message_down, 0.09)
             .max(self.press);
-        let y = center_y + offset + message_press;
+        let y = message_y + offset + message_press;
         let painter = ui.painter();
         let mut text_x = left;
         let icon_center = pos2(left + 8.0, y);

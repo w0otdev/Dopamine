@@ -377,7 +377,9 @@ impl CallbackTrait for GlassCallback {
     }
 }
 
-pub fn paint_glass(ui: &egui::Ui, rect: Rect, spec: GlassSpec) {
+pub fn paint_glass(ui: &egui::Ui, rect: Rect, mut spec: GlassSpec) {
+    // egui fades its shapes, but custom GPU callbacks must inherit the layer opacity explicitly.
+    spec.alpha *= ui.opacity();
     if spec.alpha <= 0.002 || !rect.is_positive() {
         return;
     }
