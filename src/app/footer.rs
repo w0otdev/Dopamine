@@ -208,6 +208,17 @@ impl DopamineApp {
                 button: Some(clean_button::Action::Cleaning),
             };
         }
+        if let Some((scope, _)) = self.clear_armed {
+            return Row {
+                icon: scope.map_or(Icon::None, Icon::Category),
+                message: "Caches and build folders are deleted for good. Click Confirm.".into(),
+                color: Color32::from_rgb(0xFF, 0x9F, 0x0A), // systemOrange
+                button: Some(clean_button::Action::Ready {
+                    label: "Confirm".into(),
+                    deep: self.deep_mode,
+                }),
+            };
+        }
         if let Some(cat) = self.pinned_cat {
             let icon = Icon::Category(cat);
             if self.is_cat_clearable(cat) {

@@ -156,7 +156,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Performance,
         "Faster key repeat",
         "Use the shortest keyboard delay and fastest repeat rate.",
-        Safe,
+        Moderate,
         "Sign out",
         vec![
             string(r"HKCU\Control Panel\Keyboard", "KeyboardDelay", "0"),
@@ -166,8 +166,8 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
     rows.push(Row::new(
         Performance,
         "Turn off accessibility shortcuts",
-        "Disable the hotkeys for Sticky, Filter and Toggle Keys.",
-        Safe,
+        "Disable the hotkeys for Sticky, Filter and Toggle Keys. Also turns those features off.",
+        Moderate,
         "Sign out",
         vec![
             string(
@@ -340,7 +340,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
                     vec![Value::Absent],
                 ),
                 disable("DiagTrack"),
-                disable("dmwappushservice"),
+                // dmwappushservice stays: Intune/MDM push depends on it.
                 disable("DcpSvc"),
                 disable("diagnosticshub.standardcollector.service"),
                 task(TASKS[0]),
@@ -540,7 +540,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Privacy,
         "Disable location tracking",
         "Block location access, map downloads and automatic map updates.",
-        Moderate,
+        High,
         "Restart Windows",
         {
             let mut items = vec![
@@ -578,7 +578,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Privacy,
         "Disable sensor services",
         "Stops sensor access, including auto-rotation and ambient light detection.",
-        Moderate,
+        High,
         "Restart Windows",
         vec![
             dword(
@@ -729,7 +729,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Privacy,
         "Turn off Find my device",
         "Removes the ability to locate a lost device through your account.",
-        Moderate,
+        High,
         "",
         vec![dword(
             r"HKLM\SOFTWARE\Policies\Microsoft\FindMyDevice",
@@ -753,7 +753,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Privacy,
         "Prevent automatic encryption",
         "Skip automatic device encryption on setup. Existing drives stay encrypted.",
-        Moderate,
+        High,
         "",
         vec![dword(
             r"HKLM\SYSTEM\CurrentControlSet\Control\BitLocker",
@@ -964,7 +964,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
             Power,
             "Keep USB hubs awake",
             "Prevent Windows from suspending connected root hubs.",
-            Safe,
+            Moderate,
             "",
             machine
                 .hubs
@@ -1019,7 +1019,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Services,
         "Disable legacy services",
         "Restrict Fax, Retail Demo, Remote Registry and other legacy components.",
-        Safe,
+        Moderate,
         "Restart Windows",
         vec![
             disable("Fax"),

@@ -340,6 +340,8 @@ pub struct DopamineApp {
     deep_mode: bool,
     is_elevated: bool,
     pending_auto_clear: Option<ClearScope>,
+    /// First click on a clean button arms it: (pinned category, time); a second click within 5 s runs it.
+    clear_armed: Option<(Option<Category>, f64)>,
     close_requested: bool,
     snapshot: DiskSnapshot,
     live_categories: [CategoryStats; 9],
@@ -409,6 +411,7 @@ impl DopamineApp {
             deep_mode,
             is_elevated,
             pending_auto_clear,
+            clear_armed: None,
             close_requested: false,
             snapshot: DiskSnapshot::default(),
             live_categories: std::array::from_fn(|_| CategoryStats::default()),
@@ -461,6 +464,7 @@ impl DopamineApp {
         self.is_scanning = true;
         self.pinned_cat = None;
         self.pending_auto_clear = None;
+        self.clear_armed = None;
         self.last_freed_bytes = None;
         self.last_cleared_registry = 0;
         self.last_dism_cleaned = false;
@@ -624,12 +628,10 @@ impl DopamineApp {
                     self.snapshot = snapshot;
                     self.is_scanning = false;
                     self.status_path.clear();
-                    if let Some(scope) = self.pending_auto_clear.take() {
-                        if self.is_elevated || !self.scope_needs_admin(scope) {
-                            match scope {
-                                ClearScope::All => self.start_clear_all(),
-                                ClearScope::Single(cat) => self.start_clear(cat),
-                            }
+                    // `--clear` only preselects the category; deleting still needs the user's confirm.
+                    if let Some(ClearScope::Single(cat)) = self.pending_auto_clear.take() {
+                        if self.is_cat_clearable(cat) {
+                            self.pinned_cat = Some(cat);
                         }
                     }
                 }
@@ -665,11 +667,20 @@ impl DopamineApp {
                     self.last_freed_bytes = Some(bytes_freed);
                     self.last_cleared_registry = registry_cleared;
                     self.last_dism_cleaned = dism_cleaned;
+                    // Only lock a category once the clear really did something, so a run
+                    // blocked by in-use files can be retried.
+                    let did_work = |c: Category| {
+                        freed_by_cat[c.index()] > 0
+                            || (c == Category::Caches && registry_cleared > 0)
+                            || (c == Category::Installers && dism_cleaned)
+                    };
                     if let Some(cat) = category {
-                        self.cleared_cats_this_scan[cat.index()] = true;
+                        if did_work(cat) {
+                            self.cleared_cats_this_scan[cat.index()] = true;
+                        }
                     } else {
                         for c in Category::ALL {
-                            if self.is_cat_clearable(c) {
+                            if self.is_cat_clearable(c) && did_work(c) {
                                 self.cleared_cats_this_scan[c.index()] = true;
                             }
                         }
@@ -845,9 +856,8 @@ impl eframe::App for DopamineApp {
         }
 
         let time = ctx.input(|i| i.time);
-        if self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing)
-            && ctx.input(|input| input.viewport().close_requested())
-        {
+        let busy = self.clearing.is_some() || self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing);
+        if busy && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         if self.legal_page.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1474,6 +1484,14 @@ impl eframe::App for DopamineApp {
                     paint_category(&painter, hit_rect, cat, &tabs, draw_row);
                 }
 
+                if self.clear_armed.is_some_and(|(scope, at)| {
+                    scope != self.pinned_cat || time - at > 5.0 || self.clearing.is_some()
+                }) {
+                    self.clear_armed = None;
+                }
+                if self.clear_armed.is_some() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
                 let row = self.footer_row(freed);
                 let clean_clicked = self.footer.show(
                     ui, storage_footer, row, dt, time, self.rescan_angle,
@@ -1482,10 +1500,15 @@ impl eframe::App for DopamineApp {
                     legal::links(ui, storage_footer, &mut self.legal_page);
                 }
                 if clean_clicked && storage_active {
-                    if let Some(cat) = self.pinned_cat {
-                        self.start_clear(cat);
+                    let scope = self.pinned_cat;
+                    if self.clear_armed.is_some_and(|(armed, _)| armed == scope) {
+                        self.clear_armed = None;
+                        match scope {
+                            Some(cat) => self.start_clear(cat),
+                            None => self.start_clear_all(),
+                        }
                     } else {
-                        self.start_clear_all();
+                        self.clear_armed = Some((scope, time));
                     }
                 }
                 if page_t > 0.0 {

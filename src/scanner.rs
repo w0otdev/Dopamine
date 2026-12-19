@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU32};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,24 +12,32 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
-use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, RemoveDirectoryW,
-    SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    CreateFileW, FileBasicInfo, FileDispositionInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFinalPathNameByHandleW, GetLogicalDrives, SetFileInformationByHandle, DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Memory::{
     GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
-use windows_sys::Win32::UI::Shell::{
-    IsUserAnAdmin, SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteW, SHERB_NOCONFIRMATION,
-    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::Shell::{
+    IsUserAnAdmin, SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
 
 /// Releases freed heap blocks and trims the process working set back to Windows.
 pub fn trim_working_set() {
@@ -240,6 +249,175 @@ pub fn is_process_elevated() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Returns the TOKEN_USER buffer of a process (u64 storage keeps it pointer-aligned).
+fn token_user(process: HANDLE) -> Option<Vec<u64>> {
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let _token = OwnedHandle(token);
+    let mut buf = vec![0u64; 64];
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len)
+    };
+    (ok != 0).then_some(buf)
+}
+
+/// True when UAC was approved with another account's credentials. HKCU and
+/// %LOCALAPPDATA% would then belong to that admin, not the signed-in user.
+pub fn elevated_as_different_user() -> bool {
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(shell, &mut pid) };
+    if pid == 0 {
+        return false;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let _process = OwnedHandle(process);
+    let (Some(shell_user), Some(own_user)) = (token_user(process), token_user(unsafe { GetCurrentProcess() })) else {
+        return false;
+    };
+    unsafe {
+        EqualSid(
+            (*shell_user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            (*own_user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        ) == 0
+    }
+}
+
+/// True when an open handle still resolves to `expected` (a `\\?\` path without NUL).
+/// A folder swapped for a junction after it was listed resolves somewhere else.
+fn handle_resolves_to(handle: HANDLE, expected: &[u16]) -> bool {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return false;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            break;
+        }
+        buf.resize(n + 1, 0);
+    }
+    let plain = |w: &[u16]| String::from_utf16_lossy(w).trim_start_matches(r"\\?\").to_lowercase();
+    plain(&buf) == plain(expected)
+}
+
+/// Deletes a file or an empty folder through a handle that does not follow reparse
+/// points, and only if the path was not redirected since it was listed. This keeps an
+/// elevated clean inside user-writable folders (Temp, caches) from being steered into
+/// system folders by a junction swap. `wide` is a NUL-terminated `\\?\` path.
+fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
+    let path = wide.strip_suffix(&[0]).unwrap_or(wide);
+    let access = DELETE | FILE_READ_ATTRIBUTES | if clear_readonly { FILE_WRITE_ATTRIBUTES } else { 0 };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let _guard = OwnedHandle(handle);
+    if !handle_resolves_to(handle, path) {
+        return false;
+    }
+    unsafe {
+        if clear_readonly {
+            let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+            basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            SetFileInformationByHandle(
+                handle,
+                FileBasicInfo,
+                (&basic as *const FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            );
+        }
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) != 0
+    }
+}
+
+/// Sends a duplicate to the Recycle Bin, but only if the copy that is kept still exists
+/// with identical content (the user may have moved or edited it since the scan).
+fn recycle_verified_duplicate(path: &Path, original: &Path) -> bool {
+    if normalize_key(path) == normalize_key(original) {
+        return false;
+    }
+    let (Ok(dup), Ok(orig)) = (fs::symlink_metadata(path), fs::symlink_metadata(original)) else {
+        return false;
+    };
+    if !dup.is_file()
+        || !orig.is_file()
+        || dup.len() != orig.len()
+        || is_reparse_or_cloud_only(dup.file_attributes())
+        || is_reparse_or_cloud_only(orig.file_attributes())
+    {
+        return false;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let (Some(a), Some(b)) = (full_file_hash(path, &mut buf), full_file_hash(original, &mut buf)) else {
+        return false;
+    };
+    if a != b {
+        return false;
+    }
+    // shortcut: the shell moves by path after this check, so a swap in that instant is not caught;
+    // duplicates only come from the user's own folders. Switch to a handle-based move if that changes.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        // WANTNUKEWARNING: ask instead of silently erasing files too big for the bin.
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    rc == 0 && op.fAnyOperationsAborted == 0 && !path.exists()
+}
+
+/// Current time as a Windows FILETIME (100 ns ticks since 1601).
+fn filetime_now() -> u64 {
+    const UNIX_TO_FILETIME: u64 = 116_444_736_000_000_000;
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_nanos() / 100) as u64 + UNIX_TO_FILETIME)
+}
+
+/// Temp files written in the last day may belong to an installer that is still running.
+const TEMP_KEEP_TICKS: u64 = 24 * 3600 * 10_000_000;
+
 pub fn relaunch_as_admin(hwnd: HWND, drive_root: &str, clear_arg: Option<&str>) -> bool {
     let trimmed = drive_root.trim();
     let Some(letter) = trimmed.as_bytes().first().filter(|b| b.is_ascii_alphabetic()) else {
@@ -255,8 +433,6 @@ pub fn relaunch_as_admin(hwnd: HWND, drive_root: &str, clear_arg: Option<&str>) 
 }
 
 pub fn launch_elevated(hwnd: HWND, params: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -326,12 +502,9 @@ fn normalize_key(path: &Path) -> String {
 fn normalize_str_key_into(s: &str, out: &mut String) {
     out.clear();
     out.reserve(s.len());
-    for b in s.bytes() {
-        out.push(if b == b'/' {
-            '\\'
-        } else {
-            (b as char).to_ascii_lowercase()
-        });
+    // Per-char (not per-byte) so non-ASCII paths match normalize_key.
+    for c in s.chars() {
+        out.push(if c == '/' { '\\' } else { c.to_ascii_lowercase() });
     }
     while out.ends_with('\\') {
         out.pop();
@@ -342,8 +515,9 @@ pub fn shorten_path_str(s: &str, user_profile: Option<&Path>) -> String {
     if let Some(up) = user_profile {
         let up_s = up.to_string_lossy();
         let up_norm = up_s.trim_end_matches(['\\', '/']);
-        if s.len() >= up_norm.len()
-            && s[..up_norm.len()].eq_ignore_ascii_case(up_norm)
+        if s.as_bytes()
+            .get(..up_norm.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(up_norm.as_bytes()))
             && (s.len() == up_norm.len()
                 || matches!(s.as_bytes()[up_norm.len()], b'\\' | b'/'))
         {
@@ -535,15 +709,12 @@ pub fn discover_safe_cache_roots(
             .join("Windows")
             .join("WER")
             .join("ReportQueue"),
-        user_profile.join(".cache"),
         user_profile.join(".thumbnails"),
         PathBuf::from(format!("{drive_root}Windows\\Temp")),
         PathBuf::from(format!("{drive_root}Windows\\Logs")),
         PathBuf::from(format!("{drive_root}Windows\\Panther")),
-        PathBuf::from(format!("{drive_root}Windows\\Prefetch")),
         PathBuf::from(format!("{drive_root}Windows\\Minidump")),
         PathBuf::from(format!("{drive_root}Windows\\LiveKernelReports")),
-        PathBuf::from(format!("{drive_root}Windows\\SoftwareDistribution\\Download")),
         PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportArchive")),
         PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportQueue")),
         PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\Temp")),
@@ -791,7 +962,6 @@ pub fn discover_clearable_dev_cache_roots(
         user_profile.join(".gradle").join("wrapper").join("dists"),
         user_profile.join(".gradle").join("daemon"),
         user_profile.join(".nuget").join("packages"),
-        user_profile.join(".m2").join("repository"),
         user_profile.join(".npm").join("_cacache"),
         user_profile.join(".conda").join("pkgs"),
         user_profile.join("go").join("pkg").join("mod").join("cache"),
@@ -823,7 +993,6 @@ pub fn discover_clearable_dev_cache_roots(
         local_appdata.join("torch"),
         local_appdata.join("Ollama").join("updates"),
         user_profile.join(".gemini").join("cache"),
-        user_profile.join(".gemini").join("tmp"),
         user_profile.join(".gemini").join("logs"),
         user_profile.join(".codex").join("cache"),
         user_profile.join(".codex").join(".tmp"),
@@ -1205,7 +1374,7 @@ pub fn is_verified_build_subdir(name_lower: &str, markers: u8) -> bool {
         "node_modules" | ".next" | ".nuxt" | ".svelte-kit" | ".turbo" | ".vite"
         | ".parcel-cache" | "dist" => (markers & MARKER_PACKAGE_JSON) != 0,
         ".gradle" | "build" => (markers & MARKER_GRADLE_OR_CMAKE) != 0,
-        ".venv" | "venv" => (markers & MARKER_PYTHON) != 0,
+        // Virtual environments are kept: they can hold packages that are hard to reinstall.
         "__pycache__" => true,
         "obj" => (markers & MARKER_DOTNET) != 0,
         _ => false,
@@ -1477,7 +1646,8 @@ fn scan_single_dir(
                         bucket_cat: task.bucket_cat,
                         flags: pack_dir_flags(
                             collect_dups && !is_dev_sub,
-                            in_downloads && !is_dev_sub,
+                            // Installers are only offered from the Downloads root, never subfolders.
+                            false,
                             track_markers && !is_dev_sub,
                         ),
                     });
@@ -1548,7 +1718,14 @@ fn scan_single_dir(
                             scratch
                                 .local_installers
                                 .push((len, scratch.child_path.clone()));
-                        } else if collect_dups && len >= MIN_DUP_BYTES {
+                        // Duplicate dll/exe/source files are usually vendored per project; never offer them.
+                        } else if collect_dups
+                            && len >= MIN_DUP_BYTES
+                            && !matches!(
+                                cat,
+                                Category::Apps | Category::Developer | Category::SystemData
+                            )
+                        {
                             scratch
                                 .local_dups
                                 .push((len, scratch.child_path.clone(), cat));
@@ -1773,6 +1950,7 @@ pub fn find_duplicate_files(mut candidates: Vec<(u64, String, Category)>) -> Vec
                                 f_end += 1;
                             }
                             if f_end - f_start >= 2 {
+                                let original = PathBuf::from(&candidates[full_stage[f_start].2].1);
                                 for &(_, _, idx) in &full_stage[f_start + 1..f_end] {
                                     let path_str = std::mem::take(&mut candidates[idx].1);
                                     let cat = candidates[idx].2;
@@ -1785,7 +1963,10 @@ pub fn find_duplicate_files(mut candidates: Vec<(u64, String, Category)>) -> Vec
                                         category: cat,
                                         bytes: len,
                                         requires_admin: false,
-                                        target: CleanTarget::SingleFile(p),
+                                        target: CleanTarget::Duplicate {
+                                            path: p,
+                                            original: original.clone(),
+                                        },
                                     });
                                 }
                             }
@@ -2086,7 +2267,13 @@ pub fn run_scan_sync(
                 let is_valid_dir = p.is_dir()
                     && fs::symlink_metadata(&p)
                         .map(|m| !is_reparse_or_cloud_only(m.file_attributes()))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    // A recently touched folder may still hold a staged upgrade.
+                    && fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(30 * 24 * 3600));
                 if is_valid_dir {
                     let cb_idx = clean_buckets.len();
                     clean_buckets.push(CleanBucket {
@@ -2863,16 +3050,13 @@ pub fn run_scan_sync(
         .unwrap_or_default();
     drop(shared);
     let dup_items = find_duplicate_files(dup_raw);
-    let mut dup_bytes = 0u64;
     for mut item in dup_items {
         item.requires_admin = false;
-        dup_bytes = dup_bytes.saturating_add(item.bytes);
+        // Credit the clearable bytes to the category the clear will actually select.
+        let slot = &mut categories[item.category.index()].clearable_bytes;
+        *slot = slot.saturating_add(item.bytes);
         clean_items.push(item);
     }
-    categories[Category::Documents.index()].clearable_bytes = categories
-        [Category::Documents.index()]
-    .clearable_bytes
-    .saturating_add(dup_bytes);
 
     if final_trash > 0 {
         clean_items.push(CleanItem {
@@ -2977,6 +3161,8 @@ enum ClearTask {
         path: Box<str>,
         cat: Category,
         depth: u16,
+        /// Files written after this FILETIME are left alone (fresh temp files).
+        keep_after: Option<u64>,
     },
     SingleFile {
         id: Box<str>,
@@ -3050,6 +3236,7 @@ fn delete_single_dir(
     dir_path: &str,
     cat: Category,
     depth: u16,
+    keep_after: Option<u64>,
     shared: &ClearShared,
     cancel: &AtomicBool,
     scratch: &mut ClearScratch,
@@ -3113,6 +3300,7 @@ fn delete_single_dir(
                     path: Box::from(scratch.child_path.as_str()),
                     cat,
                     depth: child_depth,
+                    keep_after,
                 });
 
                 scratch.wide_path.truncate(prefix_len);
@@ -3122,19 +3310,18 @@ fn delete_single_dir(
                     .local_prune
                     .push((child_depth, scratch.wide_path.clone()));
             } else {
+                let written = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                    | find_data.ftLastWriteTime.dwLowDateTime as u64;
                 scratch.wide_path.truncate(prefix_len);
                 scratch.wide_path.extend_from_slice(name_u16);
                 scratch.wide_path.push(0);
 
-                if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-                    unsafe {
-                        SetFileAttributesW(
-                            scratch.wide_path.as_ptr(),
-                            attrs & !FILE_ATTRIBUTE_READONLY,
-                        );
-                    }
-                }
-                if unsafe { DeleteFileW(scratch.wide_path.as_ptr()) } != 0 {
+                if keep_after.is_none_or(|cutoff| written < cutoff)
+                    && delete_path_checked(
+                        &scratch.wide_path,
+                        (attrs & FILE_ATTRIBUTE_READONLY) != 0,
+                    )
+                {
                     let len = ((find_data.nFileSizeHigh as u64) << 32)
                         | (find_data.nFileSizeLow as u64);
                     local_freed = local_freed.saturating_add(len);
@@ -3193,11 +3380,12 @@ pub fn run_clear_selected_sync(
 ) -> ClearSummary {
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let mut initial_tasks = Vec::with_capacity(items.len());
-    let mut dir_item_ids = Vec::new();
+    let mut dir_item_ids: Vec<(String, Category)> = Vec::new();
     let mut initial_prune: Vec<(u16, Vec<u16>)> = Vec::new();
     let mut recycle_item: Option<(String, u64)> = None;
     let mut reg_items: Vec<(String, CleanTarget)> = Vec::new();
     let mut dism_item: Option<String> = None;
+    let mut dup_items: Vec<(String, PathBuf, PathBuf, Category, u64)> = Vec::new();
 
     for item in items {
         if item.category == Category::SystemData {
@@ -3221,17 +3409,26 @@ pub fn run_clear_selected_sync(
                     }
                 }
             }
+            CleanTarget::Duplicate { path, original } => {
+                if !contains_auth_or_session_path(&path) {
+                    dup_items.push((item.id, path, original, item.category, item.bytes));
+                }
+            }
             CleanTarget::CacheDir(root) => {
                 if contains_auth_or_session_path(&root) || is_browser_cache_in_use(&root) {
                     continue;
                 }
                 if let Ok(meta) = fs::symlink_metadata(&root) {
                     if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
-                        dir_item_ids.push(item.id);
+                        let is_temp = root
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("temp"));
+                        dir_item_ids.push((item.id, item.category));
                         initial_tasks.push(ClearTask::Dir {
                             path: root.to_string_lossy().into_owned().into_boxed_str(),
                             cat: item.category,
                             depth: 0,
+                            keep_after: is_temp.then(|| filetime_now().saturating_sub(TEMP_KEEP_TICKS)),
                         });
                     }
                 }
@@ -3246,11 +3443,12 @@ pub fn run_clear_selected_sync(
                         let mut root_wide = Vec::new();
                         build_extended_file_path(&root_str, &mut root_wide);
                         initial_prune.push((1, root_wide));
-                        dir_item_ids.push(item.id);
+                        dir_item_ids.push((item.id, item.category));
                         initial_tasks.push(ClearTask::Dir {
                             path: root_str.into_boxed_str(),
                             cat: item.category,
                             depth: 1,
+                            keep_after: None,
                         });
                     }
                 }
@@ -3275,7 +3473,7 @@ pub fn run_clear_selected_sync(
         active_cat_idx: AtomicUsize::new(Category::Caches.index()),
         latest_path: Mutex::new(String::new()),
         last_path_ms: AtomicU64::new(0),
-        cleared_ids: Mutex::new(dir_item_ids),
+        cleared_ids: Mutex::new(Vec::new()),
         prune_dirs: Mutex::new(initial_prune),
         queue: Mutex::new(ClearQueue {
             tasks: initial_tasks,
@@ -3358,8 +3556,11 @@ pub fn run_clear_selected_sync(
                         .active_cat_idx
                         .store(Category::Trash.index(), Ordering::Relaxed);
                 }
-                if let Ok(mut g) = shared.cleared_ids.lock() {
-                    g.push(trash_id);
+                // Keep the item when the bin was not touched (API failed or user aborted).
+                if rem_b < initial_trash_b || rem_b == 0 {
+                    if let Ok(mut g) = shared.cleared_ids.lock() {
+                        g.push(trash_id);
+                    }
                 }
             });
         }
@@ -3391,8 +3592,10 @@ pub fn run_clear_selected_sync(
                         };
 
                         match task {
-                            ClearTask::Dir { path, cat, depth } => {
-                                delete_single_dir(&path, cat, depth, shared, cancel, &mut scratch);
+                            ClearTask::Dir { path, cat, depth, keep_after } => {
+                                delete_single_dir(
+                                    &path, cat, depth, keep_after, shared, cancel, &mut scratch,
+                                );
                             }
                             ClearTask::SingleFile {
                                 id,
@@ -3402,12 +3605,7 @@ pub fn run_clear_selected_sync(
                                 readonly,
                             } => {
                                 build_extended_file_path(&path, &mut scratch.wide_path);
-                                if readonly {
-                                    unsafe {
-                                        SetFileAttributesW(scratch.wide_path.as_ptr(), 0x80);
-                                    }
-                                }
-                                if unsafe { DeleteFileW(scratch.wide_path.as_ptr()) } != 0 {
+                                if delete_path_checked(&scratch.wide_path, readonly) {
                                     shared.freed_by_cat[cat.index()]
                                         .fetch_add(bytes, Ordering::Relaxed);
                                     shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
@@ -3497,21 +3695,30 @@ pub fn run_clear_selected_sync(
                         for chunk in slice.chunks(chunk_sz) {
                             s.spawn(move || {
                                 for (_, wpath) in chunk {
-                                    unsafe {
-                                        RemoveDirectoryW(wpath.as_ptr());
-                                    }
+                                    delete_path_checked(wpath, false);
                                 }
                             });
                         }
                     });
                 } else {
                     for (_, wpath) in slice {
-                        unsafe {
-                            RemoveDirectoryW(wpath.as_ptr());
-                        }
+                        delete_path_checked(wpath, false);
                     }
                 }
                 start = end;
+            }
+        }
+    }
+
+    // After the bin was emptied, so a Clear all cannot purge the duplicates it just recycled.
+    if !cancel.load(Ordering::Relaxed) {
+        for (id, path, original, cat, bytes) in dup_items {
+            if recycle_verified_duplicate(&path, &original) {
+                shared.freed_by_cat[cat.index()].fetch_add(bytes, Ordering::Relaxed);
+                shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
+                if let Ok(mut g) = shared.cleared_ids.lock() {
+                    g.push(id);
+                }
             }
         }
     }
@@ -3540,9 +3747,8 @@ pub fn run_clear_selected_sync(
                     .spawn()
                 {
                     loop {
+                        // Killing DISM mid-servicing can damage the component store; let it finish.
                         if cancel.load(Ordering::Relaxed) {
-                            let _ = child.kill();
-                            let _ = child.wait();
                             break;
                         }
                         match child.try_wait() {
@@ -3586,6 +3792,18 @@ pub fn run_clear_selected_sync(
     let mut freed_by_cat = [0u64; 9];
     for i in 0..9 {
         freed_by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
+    }
+    // A directory item only counts as cleared when its category really freed bytes;
+    // otherwise (all locked / cancelled) it stays listed so it can be retried.
+    if !cancel.load(Ordering::Relaxed) {
+        if let Ok(mut g) = shared.cleared_ids.lock() {
+            g.extend(
+                dir_item_ids
+                    .into_iter()
+                    .filter(|(_, cat)| freed_by_cat[cat.index()] > 0)
+                    .map(|(id, _)| id),
+            );
+        }
     }
     let bytes_freed = shared.total_freed.load(Ordering::Relaxed);
     let mut cleared_item_ids = shared
@@ -3649,6 +3867,17 @@ pub fn spawn_clear_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ascii_paths_do_not_panic_and_keys_match() {
+        let profile = Path::new(r"C:\Users\Việt");
+        assert_eq!(shorten_path_str(r"C:\Users\Việt\a", Some(profile)), r"~\a");
+        assert_eq!(shorten_path_str(r"D:\Phim Việt\x", Some(profile)), r"D:\Phim Việt\x");
+        let p = Path::new(r"C:\Users\Việt\App/Data\");
+        let mut key = String::new();
+        normalize_str_key_into(&p.to_string_lossy(), &mut key);
+        assert_eq!(key, normalize_key(p));
+    }
 
     #[test]
     fn reparse_and_cloud_attributes_detected() {
@@ -3754,7 +3983,7 @@ mod tests {
         let dups = find_duplicate_files(candidates);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].category, Category::Documents);
-        assert!(matches!(&dups[0].target, CleanTarget::SingleFile(p) if p.ends_with("copy.bin")));
+        assert!(matches!(&dups[0].target, CleanTarget::Duplicate { path, original } if path.ends_with("copy.bin") && original.ends_with("orig.bin")));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3954,7 +4183,7 @@ mod tests {
         assert!(!is_verified_build_subdir("node_modules", 0));
         assert!(!is_verified_build_subdir("node_modules", MARKER_PACKAGE_JSON | MARKER_ASAR));
         assert!(is_verified_build_subdir(".gradle", MARKER_GRADLE_OR_CMAKE));
-        assert!(is_verified_build_subdir(".venv", MARKER_PYTHON));
+        assert!(!is_verified_build_subdir(".venv", MARKER_PYTHON));
         assert!(is_verified_build_subdir("obj", MARKER_DOTNET));
         assert!(is_app_bundle_path(r"D:\Antigravity IDE\resources\app"));
         assert!(is_app_bundle_path(r"D:\CrosshairX\resources\app.asar.unpacked"));
@@ -4135,5 +4364,54 @@ mod tests {
         assert_ne!(fnv1a_128_step(seed, &a), fnv1a_128_step(seed, &c));
         assert_ne!(fnv1a_128_step(seed, &b), fnv1a_128_step(seed, &c));
         assert_ne!(fnv1a_128_step(seed, &[0u8; 4]), fnv1a_128_step(seed, &[0u8; 8]));
+    }
+
+    #[test]
+    fn checked_delete_refuses_paths_redirected_through_a_junction() {
+        let base = std::env::temp_dir().join(format!("dopamine_junction_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let victim = real.join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let link = base.join("link");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut wide = Vec::new();
+        build_extended_file_path(&link.join("victim.txt").to_string_lossy(), &mut wide);
+        assert!(!delete_path_checked(&wide, false), "delete through a junction must be refused");
+        assert!(victim.is_file());
+
+        build_extended_file_path(&victim.to_string_lossy(), &mut wide);
+        assert!(delete_path_checked(&wide, false));
+        assert!(!victim.exists());
+
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_is_kept_when_original_is_gone_or_changed() {
+        let base = std::env::temp_dir().join(format!("dopamine_dupverify_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let original = base.join("orig.bin");
+        let copy = base.join("copy.bin");
+        fs::write(&copy, b"same bytes").unwrap();
+
+        assert!(!recycle_verified_duplicate(&copy, &original), "missing original");
+        fs::write(&original, b"diff bytes").unwrap();
+        assert!(!recycle_verified_duplicate(&copy, &original), "changed original");
+        assert!(!recycle_verified_duplicate(&copy, &copy), "same path");
+        assert!(copy.is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

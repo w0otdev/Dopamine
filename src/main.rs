@@ -41,7 +41,16 @@ fn load_app_icon() -> egui::IconData {
     }
 }
 
+fn show_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+    let text = registry::to_wide_null(message);
+    let title = registry::to_wide_null("Dopamine");
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}
+
 fn main() -> eframe::Result<()> {
+    // Release builds abort on panic with no console; say so instead of vanishing.
+    std::panic::set_hook(Box::new(|info| show_error(&format!("Dopamine stopped unexpectedly.\n\n{info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = app::parse_launch_args(&args);
     if !scanner::is_process_elevated() {
@@ -51,13 +60,21 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if scanner::elevated_as_different_user() {
+        show_error(
+            "Dopamine was approved with a different Windows account, so it would clean that \
+             account's files and registry instead of yours.\n\nSign in with an administrator \
+             account and run Dopamine again.",
+        );
+        return Ok(());
+    }
 
     let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
         present_mode: wgpu::PresentMode::Fifo,
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
             eframe::egui_wgpu::WgpuSetupCreateNew {
                 instance_descriptor: wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::VULKAN,
+                    backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
                     ..Default::default()
                 },
                 power_preference: wgpu::PowerPreference::LowPower,
@@ -87,7 +104,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Dopamine",
         options,
         Box::new(|cc| {
@@ -119,7 +136,11 @@ fn main() -> eframe::Result<()> {
             apply_native_rounded_frame(hwnd, 16.0, ppp);
             Ok(Box::new(DopamineApp::new(hwnd, launch)))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        show_error(&format!("Dopamine could not open its window.\n\n{error}"));
+    }
+    result
 }
 
 #[cfg(test)]

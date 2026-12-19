@@ -146,6 +146,8 @@ impl Page {
         self.removing = false;
         self.notice = None;
         std::thread::spawn(move || {
+            // Best effort: System Restore may be off, and each change still has its own backup.
+            let restore_point = (batch.is_some() || !apps.is_empty()).then(tweaks::create_restore_point);
             let mut notice = batch.map(|batch| {
                 let restarts = batch.restarts.join(" · ");
                 match batch.apply(|done, total| {
@@ -162,6 +164,11 @@ impl Page {
                 notice = Some(match debloat::remove(&apps) {
                     Ok(count) => (format!("Removed {count} apps. {saved}"), GREEN),
                     Err(error) => (format!("App removal failed: {error}. {saved}"), AMBER),
+                });
+            }
+            if matches!(restore_point, Some(Err(_))) {
+                notice = notice.map(|(text, color)| {
+                    (format!("{text} No restore point (System Restore is off)."), color)
                 });
             }
             let _ = sender.send(Update::Ready(tweaks::load(), notice));

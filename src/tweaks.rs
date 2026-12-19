@@ -153,7 +153,7 @@ impl Binding {
             (Pick::Undo, Some(backup), _) => backup.original.clone(),
             // Set outside Dopamine, so no saved original: fall back to the Windows
             // default (value removed / task enabled). The edit itself saves a backup.
-            (Pick::Undo, None, Target::Registry(..)) => Value::Absent,
+            (Pick::Undo, None, Target::Registry(path, _)) if !is_policy(path) => Value::Absent,
             (Pick::Undo, None, Target::Task(_)) => Value::Number(1),
             (Pick::Undo, None, _) => return None,
             (Pick::Set(index), ..) => self.choices.get(index)?.clone(),
@@ -247,7 +247,8 @@ impl Row {
         self.blocked.is_none()
             && self.bindings.iter().all(|binding| {
                 binding.backup.is_some()
-                    || matches!(binding.target, Target::Registry(..) | Target::Task(_))
+                    || matches!(&binding.target, Target::Registry(path, _) if !is_policy(path))
+                    || matches!(binding.target, Target::Task(_))
             })
     }
 
@@ -275,6 +276,24 @@ impl Row {
         }
         text
     }
+}
+
+/// A policy value Dopamine did not write may come from Group Policy or an IT admin, so
+/// "undo" must not delete it.
+fn is_policy(path: &str) -> bool {
+    path.to_ascii_lowercase().contains(r"\policies\")
+}
+
+/// Asks System Restore for a checkpoint before Windows settings change. Fails when
+/// System Restore is off; Windows silently skips it if one was made in the last 24 h.
+pub fn create_restore_point() -> io::Result<String> {
+    system::run(system::system_command(r"WindowsPowerShell\v1.0\powershell.exe").args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Checkpoint-Computer -Description 'Dopamine' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop",
+    ]))
 }
 
 pub fn load() -> Vec<Row> {
@@ -308,7 +327,10 @@ pub fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
         };
         let bing = row.bindings.iter().any(|binding| {
             let label = binding.target.label();
-            label.contains("Bing") || label.contains("WebSearch") || label.contains("SearchUseWeb")
+            label.contains("Bing")
+                || label.contains("WebSearch")
+                || label.contains("SearchUseWeb")
+                || label.contains("DisableSearchBoxSuggestions")
         });
         if !low_risk
             || row.selected.is_some()
@@ -431,6 +453,13 @@ mod tests {
         binding.current = Value::Number(1);
         assert_eq!(binding.edit(Pick::Undo).map(|e| e.desired), Some(Value::Absent));
         binding.target = Target::Service("svc");
+        assert!(binding.edit(Pick::Undo).is_none());
+    }
+
+    #[test]
+    fn policy_value_set_outside_dopamine_is_not_deleted_on_undo() {
+        let mut binding = Binding::registry(r"HKLM\SOFTWARE\Policies\Microsoft\Test", "X", vec![Value::Number(1)]);
+        binding.current = Value::Number(1);
         assert!(binding.edit(Pick::Undo).is_none());
     }
 }

@@ -385,7 +385,8 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         vec![numbers(
             SEARCH,
             "SearchboxTaskbarMode",
-            if win11 { &[0, 1, 2, 3] } else { &[0, 1, 2] },
+            // Windows 11 stores icon + label as 3 and the search box as 2.
+            if win11 { &[0, 1, 3, 2] } else { &[0, 1, 2] },
             if win11 { 3 } else { 2 },
         )],
     ));

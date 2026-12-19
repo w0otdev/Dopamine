@@ -259,6 +259,11 @@ pub enum CleanTarget {
     CacheDir(PathBuf),
     BuildDir(PathBuf),
     SingleFile(PathBuf),
+    /// An extra copy; `original` is the kept copy, re-verified before the duplicate is recycled.
+    Duplicate {
+        path: PathBuf,
+        original: PathBuf,
+    },
     RecycleBin,
     RegistryValue {
         subkey: String,

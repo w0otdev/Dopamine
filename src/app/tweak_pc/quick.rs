@@ -148,7 +148,7 @@ pub(super) fn dialog(ctx: &egui::Context, keep: &mut (bool, bool), t: f32) -> Op
             ui.painter().text(
                 pos2(rect.left(), confirm.center().y),
                 Align2::LEFT_CENTER,
-                "Undo in Backups",
+                "App removal can't be undone",
                 reg_font(11.5),
                 muted_ink(),
             );

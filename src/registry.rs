@@ -100,7 +100,12 @@ pub fn extract_executable_path(raw: &str) -> Option<String> {
                 return None;
             }
         } else {
-            trimmed.split(',').next().unwrap_or(trimmed).trim()
+            let first = trimmed.split(',').next().unwrap_or(trimmed).trim();
+            // Unquoted "script.cmd /arg": the split is ambiguous, so refuse unless the whole thing exists.
+            if first.contains(char::is_whitespace) && !Path::new(first).exists() {
+                return None;
+            }
+            first
         }
     };
 
@@ -160,7 +165,11 @@ pub fn is_safe_abandoned_local_path(raw_path: &str, mounted_fixed_drives: &[Stri
         }
     }
 
-    !Path::new(&expanded).exists()
+    // Only a definite NotFound counts as abandoned; access errors must keep the entry.
+    matches!(
+        std::fs::symlink_metadata(&expanded),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 fn open_hkcu_key(subkey: &str, access: u32) -> Option<RegKeyHandle> {
@@ -406,7 +415,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
     for sub_name in enum_reg_subkeys_hkcu(SUBKEY_APP_PATHS) {
         let full = format!(r"{SUBKEY_APP_PATHS}\{sub_name}");
         if let Some(def) = read_reg_string_hkcu(&full, None) {
-            let candidate = extract_executable_path(&def).unwrap_or(def);
+            let Some(candidate) = extract_executable_path(&def) else {
+                continue;
+            };
             if is_safe_abandoned_local_path(&candidate, mounted_fixed_drives) {
                 let id = format!("regkey:{}::{}", SUBKEY_APP_PATHS.to_ascii_lowercase(), sub_name.to_ascii_lowercase());
                 if seen_ids.insert(id.clone()) {
@@ -446,9 +457,10 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
             }
         }
         if let Some(ust) = uninstall_str {
-            if let Some(exe) = extract_executable_path(&ust) {
-                refs.push(exe);
-            }
+            let Some(exe) = extract_executable_path(&ust) else {
+                continue; // cannot tell where the uninstaller is, so keep the entry
+            };
+            refs.push(exe);
         }
         if !refs.is_empty()
             && refs
