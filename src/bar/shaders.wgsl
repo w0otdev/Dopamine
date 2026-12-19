@@ -115,7 +115,11 @@ fn rounded_distance(p: vec2<f32>, extent: vec2<f32>, radius: f32, outward: ptr<f
     return len + min(max(q.x, q.y), 0.0) - r;
 }
 
-fn band_backing_at(x: f32) -> vec3<f32> {
+fn band_backing_at(sample_x: f32) -> vec3<f32> {
+    if sample_x >= bar_u.geometry_px.z {
+        return bar_u.empty_backing.rgb;
+    }
+    let x = clamp(sample_x, 0.0, bar_u.grid_px.x - 0.01);
     var left = 0.0;
     for (var i = 0; i < 9; i++) {
         let right = bar_u.bands[i].w;
@@ -143,16 +147,17 @@ fn sample_empty_grid_light(local_px: vec2<f32>) -> vec3<f32> {
     return mix(bar_u.empty_backing.rgb, bar_u.empty_dot.rgb, in_dot);
 }
 
-fn sample_grid_light(local_px: vec2<f32>) -> vec3<f32> {
-    if local_px.x >= bar_u.geometry_px.z {
-        return sample_empty_grid_light(local_px);
-    }
+fn sample_grid_light(local_px: vec2<f32>, backing: vec3<f32>) -> vec3<f32> {
     let clamped = clamp(local_px, vec2<f32>(0.0), bar_u.grid_px.xy - vec2<f32>(0.01));
-    let cell = vec2<i32>(clamped / bar_u.grid_px.zw);
     let in_dot = led_coverage(clamped);
-    let backing = band_backing_at(clamped.x);
-    let dot_srgb = textureLoad(dot_tex, cell, 0).rgb;
-    let dot_lin = linear_from_gamma(dot_srgb);
+    if in_dot == 0.0 {
+        return backing;
+    }
+    var dot_lin = bar_u.empty_dot.rgb;
+    if local_px.x < bar_u.geometry_px.z {
+        let cell = vec2<i32>(clamped / bar_u.grid_px.zw);
+        dot_lin = linear_from_gamma(textureLoad(dot_tex, cell, 0).rgb);
+    }
     return mix(backing, dot_lin, in_dot);
 }
 
@@ -172,12 +177,16 @@ fn diffuse_empty_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
 fn diffuse_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
     let d = vec2<f32>(0.76 * scale, 0.76 * scale);
     let dy = vec2<f32>(d.x, -d.y);
-    var light = 0.28 * sample_grid_light(hit_local_px);
+    // The diagonal pairs share x coordinates, even across a category boundary.
+    let center = band_backing_at(hit_local_px.x);
+    let right = band_backing_at(hit_local_px.x + d.x);
+    let left = band_backing_at(hit_local_px.x - d.x);
+    var light = 0.28 * sample_grid_light(hit_local_px, center);
     light += 0.18 * (
-        sample_grid_light(hit_local_px + d)
-            + sample_grid_light(hit_local_px - d)
-            + sample_grid_light(hit_local_px + dy)
-            + sample_grid_light(hit_local_px - dy)
+        sample_grid_light(hit_local_px + d, right)
+            + sample_grid_light(hit_local_px - d, left)
+            + sample_grid_light(hit_local_px + dy, right)
+            + sample_grid_light(hit_local_px - dy, left)
     );
     let peak = max(light.r, max(light.g, light.b));
     return light * (1.0 + 0.65 * smoothstep(0.18, 0.85, peak));
@@ -300,8 +309,8 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
         let filled_pos = vec2<f32>(x - filled_extent.x, p.y);
         var filled_normal = vec2<f32>(0.0, 1.0);
         let filled_distance = rounded_distance(filled_pos, filled_extent, radius, &filled_normal);
-        emissive = 1.0 - smoothstep(-0.5, 0.5, filled_distance);
         outside_filled = smoothstep(-0.5, 0.5, filled_distance);
+        emissive = 1.0 - outside_filled;
         radiance *= smoothstep(0.0, 3.0 * scale, filled_distance);
         radiance += band_light(x, half_width, filled_distance + half_width, margin, used, &core);
         if filled_distance <= 0.0 {
@@ -316,36 +325,51 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
         let slope = clamp(1.0 + distance_to_edge / bevel, 0.0, 1.0);
         let normal = vec3<f32>(outward.x * slope, -outward.y * slope, sqrt(max(0.0, 1.0 - slope * slope)));
 
-        // Snell's Law refraction with RGB chromatic dispersion across the curved lens edge.
-        let ray_r = refract(-VIEW, normal, 1.0 / (IOR - 0.020 * slope));
-        let ray_g = refract(-VIEW, normal, 1.0 / IOR);
-        let ray_b = refract(-VIEW, normal, 1.0 / (IOR + 0.020 * slope));
-        let path_g = (1.25 + 0.65 * normal.z) * scale / max(-ray_g.z, 0.15);
-        let hit_r = local_px + vec2<f32>(ray_r.x, -ray_r.y) * path_g;
-        let hit_g = local_px + vec2<f32>(ray_g.x, -ray_g.y) * path_g;
-        let hit_b = local_px + vec2<f32>(ray_b.x, -ray_b.y) * path_g;
+        // At normal incidence all three rays hit the same LED coordinates.
+        var hit_g = local_px;
+        var path_g = 0.0;
+        if slope > 0.0 {
+            let ray_g = refract(-VIEW, normal, 1.0 / IOR);
+            path_g = (1.25 + 0.65 * normal.z) * scale / max(-ray_g.z, 0.15);
+            hit_g += vec2<f32>(ray_g.x, -ray_g.y) * path_g;
+        }
 
-        var transmitted = vec3<f32>(
-            diffuse_light(hit_r, scale).r,
-            diffuse_light(hit_g, scale).g,
-            diffuse_light(hit_b, scale).b,
-        );
-        if free_width > 0.0 && outside_filled > 0.0 {
-            transmitted = mix(transmitted, diffuse_empty_light(hit_g, scale), outside_filled);
+        var transmitted = vec3<f32>(0.0);
+        if free_width > 0.0 && outside_filled == 1.0 {
+            transmitted = diffuse_empty_light(hit_g, scale);
+        } else {
+            transmitted = diffuse_light(hit_g, scale);
+            if slope > 0.0 {
+                // Preserve chromatic dispersion on the curved bevel.
+                let ray_r = refract(-VIEW, normal, 1.0 / (IOR - 0.020 * slope));
+                let ray_b = refract(-VIEW, normal, 1.0 / (IOR + 0.020 * slope));
+                let hit_r = local_px + vec2<f32>(ray_r.x, -ray_r.y) * path_g;
+                let hit_b = local_px + vec2<f32>(ray_b.x, -ray_b.y) * path_g;
+                transmitted.r = diffuse_light(hit_r, scale).r;
+                transmitted.b = diffuse_light(hit_b, scale).b;
+            }
+            if free_width > 0.0 && outside_filled > 0.0 {
+                transmitted = mix(transmitted, diffuse_empty_light(hit_g, scale), outside_filled);
+            }
         }
         transmitted *= 1.0 - 0.82 * core;
 
         let light_pos = vec2<f32>(-1.0, 1.0) * (extent + vec2<f32>(12.0 * scale));
         let key = vec3<f32>((light_pos.x - p.x) / scale, (light_pos.y + p.y) / scale, 18.0);
         let fill = vec3<f32>((-light_pos.x - p.x) / scale, (-light_pos.y + p.y) / scale, 18.0);
-        let to_ptr = vec3<f32>((bar_u.pointer_px.x - pixel.x) / scale, -(bar_u.pointer_px.y - pixel.y) / scale, 42.0);
-        let top_bevel_sheen = 0.06 * fresnel(normal.z) * smoothstep(0.0, 0.85, normal.y);
+        var cursor_light = 0.0;
+        if bar_u.pointer_px.z > 0.0 {
+            let to_ptr = vec3<f32>((bar_u.pointer_px.x - pixel.x) / scale, -(bar_u.pointer_px.y - pixel.y) / scale, 42.0);
+            cursor_light = 4.0 * reflection(normal, to_ptr, 0.30);
+        }
+        let fres = fresnel(normal.z);
+        let top_bevel_sheen = 0.06 * fres * smoothstep(0.0, 0.85, normal.y);
         let specular = 6.4 * reflection(normal, key, 0.30)
             + 2.2 * reflection(normal, fill, 0.42)
-            + 4.0 * bar_u.pointer_px.z * reflection(normal, to_ptr, 0.30)
+            + cursor_light
             + top_bevel_sheen;
 
-        radiance += coverage * (transmitted * (1.0 - fresnel(normal.z)) + vec3<f32>(specular));
+        radiance += coverage * (transmitted * (1.0 - fres) + vec3<f32>(specular));
         if bar_u.scan.y > 0.0 || bar_u.clean[0].w > 0.0 {
             radiance += coverage * activity_light(local_px, emissive);
         }

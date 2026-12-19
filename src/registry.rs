@@ -1,7 +1,8 @@
 use crate::model::{Category, CleanItem, CleanTarget};
 use std::collections::HashSet;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -238,14 +239,16 @@ fn enum_reg_values_hkcu_inner(subkey: &str, read_strings: bool) -> Vec<(String, 
                 },
             )
         };
-        if status == ERROR_NO_MORE_ITEMS {
+        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
             break;
         }
         idx += 1;
-        if status != ERROR_SUCCESS {
+        if status == ERROR_MORE_DATA {
             continue;
         }
-        let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let Ok(name) = String::from_utf16(&name_buf[..name_len as usize]) else {
+            continue;
+        };
         let val_str = if read_strings && (reg_type == 1 || reg_type == 2) {
             decode_utf16_le_z(&data_buf[..(data_len as usize).min(data_buf.len())])
         } else {
@@ -278,14 +281,15 @@ fn enum_reg_subkeys_hkcu(subkey: &str) -> Vec<String> {
                 std::ptr::null_mut(),
             )
         };
-        if status == ERROR_NO_MORE_ITEMS {
+        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
             break;
         }
         idx += 1;
-        if status != ERROR_SUCCESS {
-            continue;
+        if status == ERROR_SUCCESS {
+            if let Ok(name) = String::from_utf16(&name_buf[..name_len as usize]) {
+                out.push(name);
+            }
         }
-        out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
     }
     out
 }
@@ -374,8 +378,12 @@ fn push_abandoned_reg_value(
     }
 }
 
-pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool) -> Vec<CleanItem> {
-    if mounted_fixed_drives.is_empty() {
+pub fn scan_abandoned_registry(
+    mounted_fixed_drives: &[String],
+    deep_mode: bool,
+    cancel: &AtomicBool,
+) -> Vec<CleanItem> {
+    if mounted_fixed_drives.is_empty() || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
 
@@ -384,6 +392,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 1. MuiCache
     for (val_name, _, _) in enum_reg_values_hkcu_inner(SUBKEY_MUICACHE, false) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if val_name.eq_ignore_ascii_case("LangID") {
             continue;
         }
@@ -396,6 +407,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
     // 2. Compatibility Assistant Store & 3. AppCompatFlags\Layers
     for subkey in [SUBKEY_COMPAT_STORE, SUBKEY_COMPAT_LAYERS] {
         for (val_name, _, _) in enum_reg_values_hkcu_inner(subkey, false) {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
                 push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
             }
@@ -404,6 +418,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 4. HKCU Run (dead startup entries pointing to deleted exes)
     for (val_name, _, val_data) in enum_reg_values_hkcu(SUBKEY_RUN) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if let Some(exe) = extract_executable_path(&val_data) {
             if is_safe_abandoned_local_path(&exe, mounted_fixed_drives) {
                 push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_RUN, val_name);
@@ -413,6 +430,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 5. HKCU App Paths
     for sub_name in enum_reg_subkeys_hkcu(SUBKEY_APP_PATHS) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let full = format!(r"{SUBKEY_APP_PATHS}\{sub_name}");
         if let Some(def) = read_reg_string_hkcu(&full, None) {
             let Some(candidate) = extract_executable_path(&def) else {
@@ -438,6 +458,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 6. HKCU Uninstall (non-MSI entries with all referenced paths missing)
     for sub_name in enum_reg_subkeys_hkcu(SUBKEY_UNINSTALL) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if sub_name.starts_with('{') {
             continue;
         }
@@ -485,6 +508,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
 
     // 7. HKCU Classes\Applications
     for sub_name in enum_reg_subkeys_hkcu(SUBKEY_CLASSES_APPS) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let cmd_sub = format!(r"{SUBKEY_CLASSES_APPS}\{sub_name}\shell\open\command");
         if let Some(cmd) = read_reg_string_hkcu(&cmd_sub, None) {
             if let Some(exe) = extract_executable_path(&cmd) {
@@ -510,6 +536,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
     if deep_mode {
         // 8. Compatibility Assistant Persisted
         for (val_name, _, _) in enum_reg_values_hkcu_inner(SUBKEY_COMPAT_PERSISTED, false) {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             if is_safe_abandoned_local_path(&val_name, mounted_fixed_drives) {
                 push_abandoned_reg_value(&mut items, &mut seen_ids, SUBKEY_COMPAT_PERSISTED, val_name);
             }
@@ -522,6 +551,9 @@ pub fn scan_abandoned_registry(mounted_fixed_drives: &[String], deep_mode: bool)
             SUBKEY_FEATURE_JUMP,
         ] {
             for (val_name, _, _) in enum_reg_values_hkcu_inner(subkey, false) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
                 if is_deep_abandoned_feature_usage_value(&val_name, mounted_fixed_drives) {
                     push_abandoned_reg_value(&mut items, &mut seen_ids, subkey, val_name);
                 }

@@ -144,6 +144,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if mode == 3 {
         // Frame: only the pill's hairline rim (same anisotropic arc), nothing inside.
         let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);
+        if rim_cov == 0.0 {
+            return vec4<f32>(0.0);
+        }
         let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
         let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
         let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
@@ -233,12 +236,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let fill_pos = vec2<f32>(0.45 * half_ext.x, half_ext.y + 18.0 * scale);
         let to_key = vec3<f32>((key_pos.x - p.x) / scale, -(key_pos.y - p.y) / scale, 24.0);
         let to_fill = vec3<f32>((fill_pos.x - p.x) / scale, -(fill_pos.y - p.y) / scale, 26.0);
-        let to_ptr = vec3<f32>((u.pointer_px.x - pixel.x) / scale, -(u.pointer_px.y - pixel.y) / scale, 36.0);
 
         let fres = fresnel_schlick(normal.z);
         let spec_key = ggx_reflection(normal, to_key, 0.38) * (0.22 + 0.12 * hover) * (1.0 - 0.35 * press);
         let spec_fill = ggx_reflection(normal, to_fill, 0.46) * 0.05;
-        let spec_ptr = u.pointer_px.z * ggx_reflection(normal, to_ptr, 0.32) * (0.26 + 0.16 * hover);
+        var spec_ptr = 0.0;
+        if u.pointer_px.z > 0.0 {
+            let to_ptr = vec3<f32>((u.pointer_px.x - pixel.x) / scale, -(u.pointer_px.y - pixel.y) / scale, 36.0);
+            spec_ptr = ggx_reflection(normal, to_ptr, 0.32) * (0.26 + 0.16 * hover);
+        }
 
         // Anisotropic Apple iOS 26/27 Dark Mode Liquid Glass hairline rim (~8% side, ~26% sRGB top-left arc).
         let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);

@@ -10,6 +10,8 @@ mod windows;
 use restore::{Backup, Edit};
 use std::collections::HashMap;
 use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use system::{Machine, Target};
 use windows::{ChangeGuard, Value};
 
@@ -170,7 +172,15 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preset {
+    Suggestions,
+    Extended,
+    Manual,
+}
+
 pub struct Row {
+    preset: Preset,
     pub group: Group,
     pub title: String,
     pub detail: &'static str,
@@ -193,6 +203,7 @@ impl Row {
     ) -> Self {
         Self {
             group,
+            preset: Preset::Extended,
             title: title.into(),
             detail,
             risk,
@@ -202,6 +213,11 @@ impl Row {
             selected: None,
             bindings,
         }
+    }
+
+    fn preset(mut self, preset: Preset) -> Self {
+        self.preset = preset;
+        self
     }
 
     fn requires(mut self, supported: bool, reason: &str) -> Self {
@@ -256,6 +272,16 @@ impl Row {
         self.bindings.iter().any(|binding| binding.target.admin())
     }
 
+    fn edits(&self, pick: Pick) -> impl Iterator<Item = Edit> + '_ {
+        // A partially changed row can contain values originally set by the
+        // user. Restore only recorded values when a backup exists.
+        let saved_only = pick == Pick::Undo && self.restorable();
+        self.bindings
+            .iter()
+            .filter(move |binding| !saved_only || binding.backup.is_some())
+            .filter_map(move |binding| binding.edit(pick))
+    }
+
     pub fn details(&self) -> String {
         use std::fmt::Write;
         let mut text = format!("{}\n{}", self.title, self.detail);
@@ -267,8 +293,12 @@ impl Row {
             return text;
         }
         let default_pick = (self.options.len() == 1).then_some(Pick::Set(0));
+        let saved_only = self.selected == Some(Pick::Undo) && self.restorable();
         for item in &self.bindings {
             let _ = write!(text, "\n{}  ·  {}", item.target.label(), item.current.display());
+            if saved_only && item.backup.is_none() {
+                continue;
+            }
             let pick = self.selected.or(default_pick);
             if let Some(edit) = pick.and_then(|pick| item.edit(pick)) {
                 let _ = write!(text, " → {}", edit.desired.display());
@@ -296,68 +326,124 @@ pub fn create_restore_point() -> io::Result<String> {
     ]))
 }
 
-pub fn load() -> Vec<Row> {
-    let machine = Machine::scan(catalog::TASKS);
-    let mut rows = catalog::optimize(&machine);
-    rows.extend(customize::preferences(&machine));
+/// Share the expensive Windows device inventory between nearby visits. The
+/// worker holds the lock during discovery so a fast Back → Tweak PC cannot
+/// spawn two concurrent PowerShell scans. UI code only clones the Arc.
+#[derive(Clone, Default)]
+pub struct DeviceCache {
+    latest: Arc<Mutex<Option<(Instant, Arc<Machine>)>>>,
+}
+
+impl DeviceCache {
+    fn machine(&self, refresh: bool) -> Arc<Machine> {
+        let mut latest = self.latest.lock().unwrap_or_else(|error| error.into_inner());
+        if !refresh {
+            if let Some((created, machine)) = &*latest {
+                if created.elapsed() < Duration::from_secs(30) {
+                    return Arc::clone(machine);
+                }
+            }
+        }
+
+        let machine = Arc::new(Machine::scan(catalog::TASKS));
+        *latest = Some((Instant::now(), Arc::clone(&machine)));
+        machine
+    }
+
+    pub fn load(&self, refresh: bool) -> Vec<Row> {
+        let machine = self.machine(refresh);
+        let mut rows = catalog::optimize(&machine);
+        rows.extend(customize::preferences(&machine));
+        // Always read live registry values, power settings and saved originals.
+        for row in &mut rows {
+            row.load(&machine);
+        }
+        rows.extend(legacy::backups());
+        rows
+    }
+}
+
+/// These rows depend solely on the current user's registry values. Re-read
+/// them after the quick action without another hardware and scheduled-task scan.
+pub fn load_suggestions() -> Vec<Row> {
+    let machine = Machine::default();
+    let mut rows = vec![catalog::promoted_content(), catalog::suggested_apps()];
     for row in &mut rows {
         row.load(&machine);
     }
-    rows.extend(legacy::backups());
     rows
 }
 
-/// Quick Dopamine: selects every low-risk tweak that is not on yet (Moderate only for
-/// privacy and AI), skipping rows whose targets overlap an earlier pick. With
-/// `keep_bing`, rows that turn off Bing web search are left alone.
-pub fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
-    let mut targets: HashMap<String, Value> = HashMap::new();
-    for row in rows.iter() {
-        let Some(pick) = row.selected else { continue };
-        for edit in row.bindings.iter().filter_map(|binding| binding.edit(pick)) {
-            targets.insert(edit.target.label().to_lowercase(), edit.desired);
+/// The one-click action only uses the two per-user suggestion settings. Its
+/// inverse is available when Dopamine has matching, verified originals.
+pub fn suggestion_action(rows: &[Row]) -> Option<Pick> {
+    let mut restore = false;
+    for row in rows.iter().filter(|row| row.preset == Preset::Suggestions) {
+        if row.blocked.is_some() || row.selected.is_some() || row.admin() {
+            continue;
         }
+        if row.active().is_none() {
+            return Some(Pick::Set(0));
+        }
+        restore |= row.restorable();
     }
-    let mut added = 0;
-    for row in rows.iter_mut() {
+    restore.then_some(Pick::Undo)
+}
+
+/// Manual selections reserve their targets without joining the suggested
+/// changes. Discovery only inspects bindings; build actual edits on confirmation.
+pub fn suggested_indices(rows: &[Row], keep_bing: bool) -> Vec<usize> {
+    let mut reserved = std::collections::HashSet::new();
+    for row in rows.iter().filter(|row| row.selected.is_some()) {
+        reserved.extend(row.bindings.iter().map(|binding| binding.target.label().to_lowercase()));
+    }
+    let mut indices = Vec::new();
+    let mut keys = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
         let low_risk = match row.risk {
             Risk::Safe => true,
             Risk::Moderate => matches!(row.group, Group::Privacy | Group::Ai),
             Risk::High | Risk::Preference => false,
         };
-        let bing = row.bindings.iter().any(|binding| {
-            let label = binding.target.label();
-            label.contains("Bing")
-                || label.contains("WebSearch")
-                || label.contains("SearchUseWeb")
-                || label.contains("DisableSearchBoxSuggestions")
-        });
         if !low_risk
+            || row.preset == Preset::Manual
             || row.selected.is_some()
             || row.blocked.is_some()
             || row.group == Group::Legacy
             || row.options.len() != 1
             || row.active().is_some()
-            || (keep_bing && bing)
         {
             continue;
         }
-        let edits: Vec<Edit> = row.bindings.iter().filter_map(|b| b.edit(Pick::Set(0))).collect();
-        let clash = edits.iter().any(|edit| {
-            targets
-                .get(&edit.target.label().to_lowercase())
-                .is_some_and(|value| *value != edit.desired)
+        keys.clear();
+        let overlaps = row.bindings.iter().any(|binding| {
+            let key = binding.target.label().to_lowercase();
+            if reserved.contains(&key)
+                || (keep_bing && ["bing", "websearch", "searchuseweb", "disablesearchboxsuggestions"]
+                    .iter().any(|keyword| key.contains(*keyword)))
+            {
+                return true;
+            }
+            if binding.choices.first().is_some_and(|value| *value != binding.current) {
+                keys.push(key);
+            }
+            false
         });
-        if edits.is_empty() || clash {
-            continue;
+        if !overlaps && !keys.is_empty() {
+            reserved.extend(keys.drain(..));
+            indices.push(index);
         }
-        for edit in edits {
-            targets.insert(edit.target.label().to_lowercase(), edit.desired);
-        }
-        row.selected = Some(Pick::Set(0));
-        added += 1;
     }
-    added
+    indices
+}
+
+#[cfg(test)]
+fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
+    let indices = suggested_indices(rows, keep_bing);
+    for &index in &indices {
+        rows[index].selected = Some(Pick::Set(0));
+    }
+    indices.len()
 }
 
 pub struct Batch {
@@ -366,16 +452,45 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub fn changes_devices_or_tasks(&self) -> bool {
+        self.edits.iter().any(|edit| matches!(edit.target, Target::Hub(_) | Target::Task(_)))
+    }
+
     pub fn prepare(rows: &[Row]) -> io::Result<Self> {
+        Self::from_picks(rows.iter().filter_map(|row| Some((row, row.selected?))))
+    }
+
+    pub fn suggestions(rows: &[Row], pick: Pick) -> io::Result<Self> {
+        let candidates = rows.iter().filter(|row| {
+            row.preset == Preset::Suggestions
+                && row.selected.is_none()
+                && row.blocked.is_none()
+                && !row.admin()
+                && match pick {
+                    Pick::Undo => row.restorable(),
+                    Pick::Set(_) => row.active().is_none(),
+                }
+        });
+        Self::from_picks(candidates.map(|row| (row, pick)))
+    }
+
+    pub fn extended(rows: &[Row], selected: &[usize]) -> io::Result<Self> {
+        let available = suggested_indices(rows, true);
+        if selected.iter().any(|index| available.binary_search(index).is_err()) {
+            return Err(io::Error::other("Settings changed. Review your choices again."));
+        }
+        Self::from_picks(selected.iter().map(|&index| (&rows[index], Pick::Set(0))))
+    }
+
+    fn from_picks<'a>(picks: impl IntoIterator<Item = (&'a Row, Pick)>) -> io::Result<Self> {
         let mut edits = Vec::new();
         let mut targets = HashMap::new();
         let mut restarts = Vec::new();
-        for row in rows {
-            let Some(pick) = row.selected else { continue };
+        for (row, pick) in picks {
             if let Some(reason) = &row.blocked {
                 return Err(io::Error::other(reason.clone()));
             }
-            for edit in row.bindings.iter().filter_map(|binding| binding.edit(pick)) {
+            for edit in row.edits(pick) {
                 if let Some(previous) =
                     targets.insert(edit.target.label().to_lowercase(), edit.desired.clone())
                 {

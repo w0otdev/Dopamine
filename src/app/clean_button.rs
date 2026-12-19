@@ -68,7 +68,8 @@ pub(super) fn toggle(
     let hover = super::motion::control(ui.ctx(), id.with("hover"), hot);
     let active = super::motion::control(ui.ctx(), id.with("active"), selected != clicked);
     let painter = ui.painter();
-    let alpha = if enabled { 1.0 } else { 0.45 };
+    let alpha = 0.45 + 0.55 * super::motion::control(ui.ctx(), id.with("enabled"), enabled);
+    let press = super::motion::control(ui.ctx(), id.with("press"), down);
     let quiet_tint = Color32::from_rgb(0x23, 0x23, 0x26)
         .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover);
     let active_tint = quiet_tint.lerp_to_gamma(Color32::from_rgb(0x32, 0x26, 0x16), active);
@@ -86,7 +87,7 @@ pub(super) fn toggle(
         0.78 + 0.10 * active,
         rim,
         hover,
-        if down { 1.0 } else { 0.0 },
+        press,
         focus,
         CARD_BACKDROP,
         alpha,
@@ -95,7 +96,7 @@ pub(super) fn toggle(
         .lerp_to_gamma(Color32::WHITE, hover)
         .lerp_to_gamma(Color32::from_rgb(0xFF, 0xB3, 0x40), active)
         .gamma_multiply(alpha);
-    let center = rect.center() + vec2(0.0, if down { 1.0 } else { 0.0 });
+    let center = rect.center() + vec2(0.0, press);
     broom(
         ui,
         id,
@@ -126,6 +127,7 @@ pub(super) fn toggle(
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum Action {
     Ready { label: String, deep: bool },
+    Quick,
     Cleaning,
 }
 
@@ -140,6 +142,7 @@ impl Action {
     pub(super) fn label(&self) -> &str {
         match self {
             Self::Ready { label, .. } => label,
+            Self::Quick => "Quick clean",
             Self::Cleaning => "Cleaning",
         }
     }
@@ -147,7 +150,7 @@ impl Action {
     pub(super) fn width(&self, ui: &egui::Ui) -> f32 {
         let padding = match self {
             Self::Cleaning => 68.0,
-            Self::Ready { deep: true, .. } => 54.0,
+            Self::Quick | Self::Ready { deep: true, .. } => 54.0,
             Self::Ready { deep: false, .. } => 30.0,
         };
         let text = ui
@@ -240,6 +243,7 @@ fn broom(
     ink: Color32,
     fill: Color32,
 ) {
+    let moving = moving && super::motion::animations_enabled();
     let intensity = super::motion::control(ui.ctx(), id.with("motion"), moving);
     let phase = ui.input(|i| (i.time / 1.12).fract() as f32);
     if moving {

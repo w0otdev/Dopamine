@@ -3,17 +3,19 @@ mod dropdown;
 mod footer;
 mod legal;
 mod motion;
+mod review;
+mod sheet;
+mod subtitle;
 mod tweak_pc;
 
 use crate::bar::StorageBarState;
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::icons::{
-    category_color, draw_category_icon, draw_category_icon_tinted, draw_check_icon,
-    draw_close_icon, draw_open_arrow_icon, draw_rescan_icon,
+    category_color, draw_category_icon, draw_category_icon_tinted, draw_close_icon, draw_rescan_icon,
 };
 use crate::model::{
-    format_capacity, format_count, format_gb, Category, CategoryStats, CleanItem, CleanTarget,
-    DiskSnapshot, WorkerEvent, CLEAR_CACHE_THRESHOLD,
+    format_capacity, format_count, format_gb, Category, CleanGroup, ClearSelection, DiskSnapshot, WorkerEvent,
+    CLEAR_CACHE_THRESHOLD,
 };
 use crate::scanner::{
     is_process_elevated, list_fixed_drives, relaunch_as_admin, spawn_clear_selected, spawn_scan,
@@ -22,8 +24,6 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, pos2,
     vec2,
 };
-use std::collections::HashSet;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock};
@@ -111,12 +111,14 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
         response.id.with("hover"),
         enabled && (response.hovered() || response.has_focus()),
     );
-    let alpha = if enabled { 1.0 } else { 0.45 };
-    let color = if enabled {
-        Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(Color32::WHITE, hover)
-    } else {
-        TERTIARY_LABEL
-    };
+    let active = motion::control(ui.ctx(), response.id.with("enabled"), enabled);
+    let press = motion::control(
+        ui.ctx(), response.id.with("press"), enabled && response.is_pointer_button_down_on(),
+    );
+    let alpha = 0.45 + 0.55 * active;
+    let color = TERTIARY_LABEL
+        .lerp_to_gamma(Color32::from_rgb(0xD1, 0xD1, 0xD6), active)
+        .lerp_to_gamma(Color32::WHITE, hover);
     let focus = if enabled && response.has_focus() {
         SYSTEM_BLUE
     } else {
@@ -131,7 +133,7 @@ fn refresh_action(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool, angle: 
         0.78,
         Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
         hover,
-        if enabled && response.is_pointer_button_down_on() { 1.0 } else { 0.0 },
+        press,
         focus,
         CARD_BG,
         alpha,
@@ -323,13 +325,35 @@ fn clear_scope_arg(scope: ClearScope) -> &'static str {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SubtitleKey {
-    Scanning,
-    Clearing(ClearScope),
-    Category(Category),
-    Freed,
-    Idle,
+
+struct CleanupResult {
+    message: String,
+    complete: bool,
+}
+
+impl CleanupResult {
+    fn new(freed: u64, recycled: u64, registry: u64, windows: bool, partial: bool) -> Self {
+        let mut parts = Vec::with_capacity(5);
+        if freed > 0 {
+            parts.push(format!("{} freed", format_gb(freed)));
+        }
+        if recycled > 0 {
+            parts.push(format!("{} moved to Trash", format_gb(recycled)));
+        }
+        if registry > 0 {
+            parts.push(format!("{} registry entries removed", format_count(registry)));
+        }
+        if windows {
+            parts.push("WinSxS cleaned".into());
+        }
+        let complete = !parts.is_empty() && !partial;
+        if parts.is_empty() {
+            parts.push("Nothing cleared. Close open apps or rescan.".into());
+        } else if partial {
+            parts.push("Some items skipped".into());
+        }
+        Self { message: parts.join("  ·  "), complete }
+    }
 }
 
 pub struct DopamineApp {
@@ -340,36 +364,34 @@ pub struct DopamineApp {
     deep_mode: bool,
     is_elevated: bool,
     pending_auto_clear: Option<ClearScope>,
-    /// First click on a clean button arms it: (pinned category, time); a second click within 5 s runs it.
-    clear_armed: Option<(Option<Category>, f64)>,
+    review: sheet::Sheet<review::Review>,
     close_requested: bool,
     snapshot: DiskSnapshot,
-    live_categories: [CategoryStats; 9],
+    scanning_bytes: [u64; 9],
     scanned_total: u64,
     display_used_f: f64,
     display_free_f: f64,
     is_scanning: bool,
-    clearing: Option<ClearScope>,
+    clearing: Option<&'static str>,
     clearing_active_cat: Option<Category>,
     clearing_initial_used: u64,
     clearing_initial_cats: [u64; 9],
-    cleared_cats_this_scan: [bool; 9],
-    last_freed_bytes: Option<u64>,
-    last_cleared_registry: u64,
-    last_dism_cleaned: bool,
+    trash_protected: bool,
+    reported_freed: u64,
+    last_cleanup: Option<CleanupResult>,
     status_path: String,
     hovered_bar: Option<Category>,
     hovered_legend: Option<Category>,
     pinned_cat: Option<Category>,
     rescan_spin_vel: f32,
-    sub_key: SubtitleKey,
-    subtitle: motion::Transition,
+    subtitle: subtitle::Subtitle,
     category_tabs: motion::Categories,
     drive_tabs: motion::Slide,
     page_slide: motion::Slide,
     footer: footer::Footer,
-    legal_page: Option<legal::Page>,
+    legal_page: sheet::Sheet<legal::Page>,
     tweak_page: Option<tweak_pc::Page>,
+    devices: crate::tweaks::DeviceCache,
     bar: StorageBarState,
     rx: Receiver<WorkerEvent>,
     tx: mpsc::Sender<WorkerEvent>,
@@ -390,6 +412,7 @@ impl DopamineApp {
         let deep_mode = launch.deep_mode;
         let drive_index = drives.iter().position(|d| d == &selected_drive).unwrap_or(0);
         let is_elevated = is_process_elevated();
+        let devices = crate::tweaks::DeviceCache::default();
         let tweaks = launch.tweaks;
         let pending_auto_clear = launch
             .auto_clear
@@ -411,10 +434,10 @@ impl DopamineApp {
             deep_mode,
             is_elevated,
             pending_auto_clear,
-            clear_armed: None,
+            review: sheet::Sheet::default(),
             close_requested: false,
             snapshot: DiskSnapshot::default(),
-            live_categories: std::array::from_fn(|_| CategoryStats::default()),
+            scanning_bytes: [0; 9],
             scanned_total: 0,
             display_used_f: 0.0,
             display_free_f: 0.0,
@@ -423,23 +446,22 @@ impl DopamineApp {
             clearing_active_cat: None,
             clearing_initial_used: 0,
             clearing_initial_cats: [0; 9],
-            cleared_cats_this_scan: [false; 9],
-            last_freed_bytes: None,
-            last_cleared_registry: 0,
-            last_dism_cleaned: false,
+            trash_protected: false,
+            reported_freed: 0,
+            last_cleanup: None,
             status_path: String::new(),
             hovered_bar: None,
             hovered_legend: None,
             pinned_cat: None,
             rescan_spin_vel: 5.8,
-            sub_key: SubtitleKey::Scanning,
-            subtitle: motion::Transition::default(),
+            subtitle: subtitle::Subtitle::default(),
             category_tabs: motion::Categories::default(),
             drive_tabs: motion::Slide::snappy(drive_index),
             page_slide: motion::Slide::new(usize::from(tweaks.is_some())),
             footer: footer::Footer::default(),
-            legal_page: None,
-            tweak_page: tweaks.map(tweak_pc::Page::new),
+            legal_page: sheet::Sheet::default(),
+            tweak_page: tweaks.map(|pending| tweak_pc::Page::new(pending, devices.clone())),
+            devices,
             bar: StorageBarState::default(),
             rx,
             tx,
@@ -464,15 +486,13 @@ impl DopamineApp {
         self.is_scanning = true;
         self.pinned_cat = None;
         self.pending_auto_clear = None;
-        self.clear_armed = None;
-        self.last_freed_bytes = None;
-        self.last_cleared_registry = 0;
-        self.last_dism_cleaned = false;
-        self.cleared_cats_this_scan = [false; 9];
+        self.last_cleanup = None;
+        self.reported_freed = 0;
+        self.trash_protected = false;
         self.status_path.clear();
         self.scanned_total = 0;
         self.rescan_spin_vel = 6.2;
-        self.live_categories = std::array::from_fn(|_| CategoryStats::default());
+        self.scanning_bytes = [0; 9];
         spawn_scan(
             self.selected_drive.clone(),
             self.deep_mode,
@@ -493,110 +513,79 @@ impl DopamineApp {
         self.start_rescan();
     }
 
-    fn begin_clear(&mut self, scope: ClearScope, active_cat: Category, items: Vec<CleanItem>) {
+    fn start_clear(&mut self, selection: ClearSelection) {
+        if self.is_scanning || self.clearing.is_some() || self.tweak_page.is_some() {
+            return;
+        }
+        let (label, active_cat) = match &selection {
+            ClearSelection::BrowserCaches => {
+                if self.snapshot.browser_cache_bytes < CLEAR_CACHE_THRESHOLD
+                    || !self.is_cat_clearable(Category::SocialBrowser)
+                {
+                    return;
+                }
+                ("Clearing browser cache", Category::SocialBrowser)
+            }
+            ClearSelection::Reviewed(groups) => {
+                let Some(first) = groups.first().map(|group| group.category()) else {
+                    return;
+                };
+                let mut scope = ClearScope::Single(first);
+                let mut needs_admin = false;
+                for &group in groups {
+                    let cat = group.category();
+                    if !self.snapshot.groups.contains_key(&group) || !self.is_cat_clearable(cat) {
+                        return;
+                    }
+                    if first != cat {
+                        scope = ClearScope::All;
+                    }
+                    needs_admin |= self.scope_needs_admin(ClearScope::Single(cat));
+                }
+                if needs_admin {
+                    if relaunch_as_admin(
+                        self.hwnd,
+                        &self.selected_drive,
+                        Some(clear_scope_arg(scope)),
+                    ) {
+                        self.close_requested = true;
+                    }
+                    return;
+                }
+                let label = match groups.as_slice() {
+                    [CleanGroup::Trash] => "Emptying the Recycle Bin",
+                    [CleanGroup::Registry] => "Cleaning registry entries",
+                    [CleanGroup::Windows] => "Cleaning Windows components",
+                    _ if groups.iter().all(|group| group.recycles()) => "Moving files to Trash",
+                    _ => "Clearing selected items",
+                };
+                (label, first)
+            }
+        };
+
+        // Move the potentially large path list to the worker. Only the small
+        // per-category display snapshot is needed while the animation runs.
+        let clean_items = std::mem::take(&mut self.snapshot.clean_items);
+        let snapshot = DiskSnapshot {
+            clean_items,
+            ..self.snapshot.clone()
+        };
         self.worker_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.worker_cancel = cancel.clone();
-        self.clearing = Some(scope);
+        self.clearing = Some(label);
         self.clearing_active_cat = Some(active_cat);
         self.pinned_cat = None;
         self.clearing_initial_used = self.snapshot.used_bytes;
         for i in 0..9 {
             self.clearing_initial_cats[i] = self.snapshot.categories[i].bytes;
         }
-        self.last_freed_bytes = None;
-        self.last_cleared_registry = 0;
-        self.last_dism_cleaned = false;
+        self.reported_freed = 0;
+        self.last_cleanup = None;
         self.status_path.clear();
 
         self.bar.begin_cleanup(self.clearing_initial_cats);
-        let drive = self.snapshot.drive_root.clone();
-        let finished_cat = match scope {
-            ClearScope::Single(c) => Some(c),
-            ClearScope::All => None,
-        };
-        spawn_clear_selected(finished_cat, items, drive, self.tx.clone(), cancel);
-    }
-
-    fn start_clear(&mut self, category: Category) {
-        if self.is_scanning || self.clearing.is_some() || category == Category::SystemData {
-            return;
-        }
-        let mut items: Vec<CleanItem> = self
-            .snapshot
-            .clean_items
-            .iter()
-            .filter(|it| it.category == category)
-            .cloned()
-            .collect();
-
-        if items.is_empty()
-            && category == Category::Trash
-            && self.snapshot.categories[Category::Trash.index()].bytes > 0
-        {
-            items.push(CleanItem {
-                id: "trash:bin".to_string(),
-                category: Category::Trash,
-                bytes: self.snapshot.categories[Category::Trash.index()].bytes,
-                requires_admin: false,
-                target: CleanTarget::RecycleBin,
-            });
-        }
-        if items.is_empty() {
-            return;
-        }
-        let scope = ClearScope::Single(category);
-        if self.deep_mode && !self.is_elevated && items.iter().any(|it| it.requires_admin) {
-            if relaunch_as_admin(
-                self.hwnd,
-                &self.selected_drive,
-                Some(clear_scope_arg(scope)),
-            ) {
-                self.close_requested = true;
-            }
-            return;
-        }
-        self.begin_clear(scope, category, items);
-    }
-
-    fn start_clear_all(&mut self) {
-        if self.is_scanning || self.clearing.is_some() {
-            return;
-        }
-        let mut items: Vec<CleanItem> = self
-            .snapshot
-            .clean_items
-            .iter()
-            .filter(|it| self.is_cat_clearable(it.category))
-            .cloned()
-            .collect();
-
-        let has_recycle = items
-            .iter()
-            .any(|it| matches!(it.target, CleanTarget::RecycleBin));
-        if !has_recycle && self.is_cat_clearable(Category::Trash) {
-            items.push(CleanItem {
-                id: "trash:bin".to_string(),
-                category: Category::Trash,
-                bytes: self.snapshot.categories[Category::Trash.index()].bytes,
-                requires_admin: false,
-                target: CleanTarget::RecycleBin,
-            });
-        }
-        let Some(first_cat) = items.first().map(|it| it.category) else {
-            return;
-        };
-        if self.deep_mode && !self.is_elevated && items.iter().any(|it| it.requires_admin) {
-            if relaunch_as_admin(
-                self.hwnd,
-                &self.selected_drive,
-                Some(clear_scope_arg(ClearScope::All)),
-            ) {
-                self.close_requested = true;
-            }
-            return;
-        }
-        self.begin_clear(ClearScope::All, first_cat, items);
+        spawn_clear_selected(selection, snapshot, self.tx.clone(), cancel);
     }
 
     fn drain_events(&mut self) {
@@ -615,17 +604,16 @@ impl DopamineApp {
                 }
                 WorkerEvent::ScanProgress {
                     current_path,
-                    categories,
+                    bytes_by_cat,
                     scanned_total,
                 } => {
                     self.status_path = current_path;
-                    self.live_categories = categories;
+                    self.scanning_bytes = bytes_by_cat;
                     self.scanned_total = scanned_total;
                 }
                 WorkerEvent::ScanFinished { snapshot } => {
-                    self.live_categories = snapshot.categories.clone();
                     self.scanned_total = snapshot.used_bytes;
-                    self.snapshot = snapshot;
+                    self.snapshot = *snapshot;
                     self.is_scanning = false;
                     self.status_path.clear();
                     // `--clear` only preselects the category; deleting still needs the user's confirm.
@@ -643,111 +631,41 @@ impl DopamineApp {
                 } => {
                     self.status_path = current_path;
                     self.clearing_active_cat = Some(active_cat);
+                    self.reported_freed = bytes_freed;
                     self.snapshot.used_bytes =
                         self.clearing_initial_used.saturating_sub(bytes_freed);
                     for i in 0..9 {
                         self.snapshot.categories[i].bytes =
                             self.clearing_initial_cats[i].saturating_sub(freed_by_cat[i]);
                     }
-                    self.live_categories = self.snapshot.categories.clone();
                 }
                 WorkerEvent::ClearFinished {
-                    category,
                     bytes_freed,
-                    freed_by_cat,
-                    cleared_item_ids,
-                    remaining_items,
+                    bytes_recycled,
+                    partial,
+                    snapshot,
                     registry_cleared,
                     dism_cleaned,
-                    disk_used,
-                    disk_free,
                 } => {
                     // Keep the cleaning controls active until the last LEDs have detached.
                     self.status_path.clear();
-                    self.last_freed_bytes = Some(bytes_freed);
-                    self.last_cleared_registry = registry_cleared;
-                    self.last_dism_cleaned = dism_cleaned;
-                    // Only lock a category once the clear really did something, so a run
-                    // blocked by in-use files can be retried.
-                    let did_work = |c: Category| {
-                        freed_by_cat[c.index()] > 0
-                            || (c == Category::Caches && registry_cleared > 0)
-                            || (c == Category::Installers && dism_cleaned)
-                    };
-                    if let Some(cat) = category {
-                        if did_work(cat) {
-                            self.cleared_cats_this_scan[cat.index()] = true;
-                        }
-                    } else {
-                        for c in Category::ALL {
-                            if self.is_cat_clearable(c) && did_work(c) {
-                                self.cleared_cats_this_scan[c.index()] = true;
-                            }
-                        }
-                    }
-
-                    if disk_used > 0 {
-                        self.snapshot.used_bytes = disk_used;
-                        self.snapshot.free_bytes = disk_free;
-                    } else {
-                        self.snapshot.used_bytes =
-                            self.clearing_initial_used.saturating_sub(bytes_freed);
-                        self.snapshot.free_bytes =
-                            self.snapshot.free_bytes.saturating_add(bytes_freed);
-                    }
-                    for i in 0..9 {
-                        self.snapshot.categories[i].bytes =
-                            self.clearing_initial_cats[i].saturating_sub(freed_by_cat[i]);
-                    }
-                    self.snapshot.categories[Category::Trash.index()].file_count = remaining_items;
-
-                    if !cleared_item_ids.is_empty() {
-                        let removed: HashSet<String> = cleared_item_ids.into_iter().collect();
-                        self.snapshot
-                            .clean_items
-                            .retain(|it| !removed.contains(&it.id));
-                    }
-
-                    for i in 0..9 {
-                        let cat = Category::ALL[i];
-                        let rem: u64 = self
-                            .snapshot
-                            .clean_items
-                            .iter()
-                            .filter(|it| it.category == cat)
-                            .map(|it| it.bytes)
-                            .sum();
-                        self.snapshot.categories[i].clearable_bytes = rem;
-                    }
-                    self.snapshot.categories[Category::Caches.index()].registry_count = self
-                        .snapshot
-                        .clean_items
-                        .iter()
-                        .filter(|it| {
-                            matches!(
-                                it.target,
-                                CleanTarget::RegistryValue { .. }
-                                    | CleanTarget::RegistrySubkey { .. }
-                            )
-                        })
-                        .count() as u64;
-                    self.snapshot.has_dism_cleanup = self
-                        .snapshot
-                        .clean_items
-                        .iter()
-                        .any(|it| matches!(it.target, CleanTarget::DismComponentCleanup));
-                    self.live_categories = self.snapshot.categories.clone();
+                    self.reported_freed = bytes_freed;
+                    self.last_cleanup = Some(CleanupResult::new(
+                        bytes_freed, bytes_recycled, registry_cleared, dism_cleaned, partial,
+                    ));
+                    self.trash_protected |= bytes_recycled > 0;
+                    self.snapshot = *snapshot;
                 }
             }
         }
     }
 
     fn current_target_bytes(&self) -> [u64; 9] {
-        let mut arr = [0u64; 9];
-        for i in 0..9 {
-            arr[i] = self.live_categories[i].bytes;
+        if self.is_scanning {
+            self.scanning_bytes
+        } else {
+            std::array::from_fn(|i| self.snapshot.categories[i].bytes)
         }
-        arr
     }
 
     fn hovered_category(&self) -> Option<Category> {
@@ -763,18 +681,13 @@ impl DopamineApp {
     }
 
     fn is_cat_clearable(&self, cat: Category) -> bool {
-        if self.cleared_cats_this_scan[cat.index()] || cat == Category::SystemData || cat == Category::Apps {
-            return false;
-        }
-        let cb = self.snapshot.categories[cat.index()].clearable_bytes;
-        if cat == Category::Trash {
-            self.snapshot.categories[cat.index()].bytes > 0
-        } else if cat == Category::Caches {
-            cb >= CLEAR_CACHE_THRESHOLD || self.snapshot.categories[cat.index()].registry_count > 0
-        } else if cat == Category::Installers {
-            cb >= CLEAR_CACHE_THRESHOLD || (self.deep_mode && self.snapshot.has_dism_cleanup)
-        } else {
-            cb >= CLEAR_CACHE_THRESHOLD
+        let stats = &self.snapshot.categories[cat.index()];
+        match cat {
+            Category::SystemData | Category::Apps => false,
+            Category::Trash => !self.trash_protected && self.snapshot.groups.contains_key(&CleanGroup::Trash),
+            Category::Caches if stats.registry_count > 0 => true,
+            Category::Installers if self.snapshot.groups.contains_key(&CleanGroup::Windows) => true,
+            _ => stats.clearable_bytes >= CLEAR_CACHE_THRESHOLD,
         }
     }
 
@@ -783,16 +696,10 @@ impl DopamineApp {
             return false;
         }
         match scope {
-            ClearScope::All => self
-                .snapshot
-                .clean_items
-                .iter()
-                .any(|it| it.requires_admin && self.is_cat_clearable(it.category)),
-            ClearScope::Single(cat) => self
-                .snapshot
-                .clean_items
-                .iter()
-                .any(|it| it.category == cat && it.requires_admin),
+            ClearScope::All => Category::ALL.into_iter().any(|cat| {
+                self.snapshot.requires_admin[cat.index()] && self.is_cat_clearable(cat)
+            }),
+            ClearScope::Single(cat) => self.snapshot.requires_admin[cat.index()],
         }
     }
 
@@ -835,6 +742,8 @@ impl eframe::App for DopamineApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let time = ctx.input(|i| i.time);
+        motion::begin_frame(time);
         if !self.hwnd.is_null() {
             let mut rc = RECT {
                 left: 0,
@@ -855,21 +764,23 @@ impl eframe::App for DopamineApp {
             }
         }
 
-        let time = ctx.input(|i| i.time);
         let busy = self.clearing.is_some() || self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing);
         if busy && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if self.legal_page.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let sheet_visible = self.legal_page.visible()
+            || self.review.visible()
+            || self.tweak_page.as_ref().is_some_and(tweak_pc::Page::options_visible);
+        if !sheet_visible && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());
             } else if let Some(page) = &mut self.tweak_page {
-                if !page.back(time) {
+                if !page.back() {
                     self.page_slide.position(ctx, time, 0);
                 }
             } else if self.pinned_cat.is_some() {
                 self.pinned_cat = None;
-            } else {
+            } else if !busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
@@ -896,13 +807,15 @@ impl eframe::App for DopamineApp {
         if self.clearing.is_some() {
             self.bar
                 .animate_cleanup(&target_bytes, self.snapshot.total_bytes, dt);
-            if self.last_freed_bytes.is_some() && self.bar.dissolving_category().is_none() {
+            if self.last_cleanup.is_some() && self.bar.dissolving_category().is_none() {
                 self.clearing = None;
                 self.clearing_active_cat = None;
             }
         }
         let freed = if self.clearing.is_some() {
-            self.bar.released_bytes(&self.clearing_initial_cats)
+            // Moving files to Trash releases LEDs in their source category
+            // but cannot increase the disk-space counter.
+            self.bar.released_bytes(&self.clearing_initial_cats).min(self.reported_freed as f64)
         } else {
             0.0
         };
@@ -990,28 +903,26 @@ impl eframe::App for DopamineApp {
                 );
 
                 let bg_drag = ui.interact(card, ui.id().with("card_drag"), Sense::click_and_drag());
-                if bg_drag.drag_started_by(egui::PointerButton::Primary) {
+                if !sheet_visible && bg_drag.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                } else if bg_drag.clicked() && self.pinned_cat.is_some() {
+                } else if !sheet_visible && bg_drag.clicked() && self.pinned_cat.is_some() {
                     self.pinned_cat = None;
                 }
 
                 if page_t >= 1.0 {
                     self.show_tweaks(ui, card, footer_rect, page_t, time);
-                    if !self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing) {
-                        close_button(ui, card);
-                    }
+                    let writing = self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing);
+                    close_button(ui, card, !writing && !sheet_visible);
                     return;
                 }
 
                 // --- HEADER LINE 1 ---
-                let storage_active = self.tweak_page.is_none();
+                let storage_active = self.tweak_page.is_none() && !sheet_visible;
                 let slide = vec2(-6.0 * page_t, 0.0);
                 let window = card;
                 let card = card.translate(slide);
                 let storage_footer = footer_rect.translate(slide);
                 let left_x = card.left() + PAD_X;
-                let right_x = card.right() - PAD_X;
                 let used_text = format_gb(self.display_used_f.round().max(0.0) as u64);
                 let cap_text = format!(" of {} used", format_capacity(self.snapshot.total_bytes));
                 let used_font = bold_font(24.0);
@@ -1047,12 +958,14 @@ impl eframe::App for DopamineApp {
                 let tweak_rect = last_toolbar_action(card, 96.0);
                 let rescan_rect = Rect::from_min_size(tweak_rect.left_top() - vec2(92.0, 0.0), vec2(82.0, 28.0));
                 let deep_rect = Rect::from_min_size(rescan_rect.left_top() - vec2(118.0, 0.0), vec2(108.0, 28.0));
-                let can_open = self.clearing.is_none() && self.pending_auto_clear.is_none()
-                    && self.page_slide.returning();
+                let can_open = !sheet_visible && self.clearing.is_none()
+                    && self.pending_auto_clear.is_none() && self.page_slide.returning();
                 if tweak_pc::open_button(ui, tweak_rect, can_open) {
                     self.hovered_bar = None;
                     self.hovered_legend = None;
-                    self.tweak_page.get_or_insert_with(|| tweak_pc::Page::new(String::new()));
+                    self.tweak_page.get_or_insert_with(|| {
+                        tweak_pc::Page::new(String::new(), self.devices.clone())
+                    });
                     self.page_slide.position(ctx, time, 1);
                 }
 
@@ -1064,7 +977,7 @@ impl eframe::App for DopamineApp {
                 let track_w =
                     count as f32 * seg_w + count.saturating_sub(1) as f32 * seg_gap + track_pad * 2.0;
                 let drive_left = drive_right - track_w;
-                let can_switch = storage_active && self.clearing.is_none();
+                let can_switch = storage_active && self.tweak_page.is_none() && self.clearing.is_none();
                 if count > 1 && (count > 4 || drive_left < left_x + used_w + cap_w + 15.0) {
                     let rect = Rect::from_center_size(
                         pos2(drive_right - 31.0, deep_rect.center().y),
@@ -1072,7 +985,6 @@ impl eframe::App for DopamineApp {
                     );
                     if let Some(drive) = drive_menu(ui, rect, &self.drives, &self.selected_drive, can_switch) {
                         self.switch_drive(drive);
-                        self.subtitle.start(time);
                     }
                 } else if count > 1 {
                     let track_rect = Rect::from_min_size(
@@ -1101,33 +1013,32 @@ impl eframe::App for DopamineApp {
                     let mut selected = self.drives.iter()
                         .position(|d| d.eq_ignore_ascii_case(&self.selected_drive))
                         .unwrap_or(0);
-                    let mut hovered_drive = None;
-                    for index in 0..count {
+                    let mut drive_hover = [0.0; 4];
+                    for (index, hover) in drive_hover.iter_mut().take(count).enumerate() {
                         let response = ui.interact(
                             tab_rect(index as f32),
                             ui.id().with(("drv_pill", index)),
                             if can_switch { Sense::click() } else { Sense::hover() },
                         );
-                        if can_switch && index != selected {
-                            if response.hovered() {
-                                hovered_drive = Some(index);
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if response.clicked() {
-                                selected = index;
-                                self.switch_drive(self.drives[index].clone());
-                                self.subtitle.start(time);
-                            }
+                        let enabled = can_switch && index != selected;
+                        let hot = enabled && (response.hovered() || response.has_focus());
+                        *hover = motion::control(ctx, response.id.with("hover"), hot);
+                        if hot {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if enabled && response.clicked() {
+                            selected = index;
+                            self.switch_drive(self.drives[index].clone());
+                        }
+                        if *hover > 0.0 {
+                            painter.rect_filled(
+                                tab_rect(index as f32),
+                                CornerRadius::same(11),
+                                Color32::from_white_alpha((14.0 * *hover) as u8),
+                            );
                         }
                     }
                     let position = self.drive_tabs.position(ctx, time, selected);
-                    if let Some(index) = hovered_drive {
-                        painter.rect_filled(
-                            tab_rect(index as f32),
-                            CornerRadius::same(11),
-                            Color32::from_white_alpha(14),
-                        );
-                    }
                     if position < count as f32 {
                         let thumb_rect = tab_rect(position);
                         paint_glass(
@@ -1152,11 +1063,9 @@ impl eframe::App for DopamineApp {
                         );
                     }
                     for (index, drive) in self.drives.iter().enumerate() {
-                        let base = if hovered_drive == Some(index) {
-                            Color32::from_rgb(0xD8, 0xDA, 0xDF)
-                        } else {
-                            SECONDARY_LABEL
-                        };
+                        let base = SECONDARY_LABEL.lerp_to_gamma(
+                            Color32::from_rgb(0xD8, 0xDA, 0xDF), drive_hover[index],
+                        );
                         let proximity = (1.0 - (position - index as f32).abs()).max(0.0);
                         let color = base.lerp_to_gamma(Color32::WHITE, proximity);
                         painter.text(
@@ -1173,14 +1082,13 @@ impl eframe::App for DopamineApp {
                     deep_rect,
                     self.deep_mode,
                     self.is_scanning,
-                    storage_active && self.clearing.is_none(),
+                    can_switch,
                 ) {
                     self.deep_mode = !self.deep_mode;
                     self.start_rescan();
                 }
 
-                let rescan_enabled = storage_active && self.clearing.is_none();
-                if refresh_action(ui, rescan_rect, "Rescan", rescan_enabled, self.rescan_angle) {
+                if refresh_action(ui, rescan_rect, "Rescan", can_switch, self.rescan_angle) {
                     self.start_rescan();
                 }
 
@@ -1195,9 +1103,9 @@ impl eframe::App for DopamineApp {
                     self.clearing_bar_cat(),
                     time,
                 );
-                self.hovered_bar = hbar.filter(|_| self.tweak_page.is_none());
+                self.hovered_bar = hbar.filter(|_| can_switch);
                 if let Some(c) = cbar {
-                    if storage_active && !self.is_scanning && self.clearing.is_none() {
+                    if can_switch && !self.is_scanning {
                         self.pinned_cat = if self.pinned_cat == Some(c) { None } else { Some(c) };
                     }
                 }
@@ -1206,7 +1114,7 @@ impl eframe::App for DopamineApp {
                 let legend_rect = |idx: usize| category_rect(bar_rect, idx);
                 let col_w = legend_rect(0).width() - 16.0;
                 self.hovered_legend = None;
-                if self.tweak_page.is_none() && !self.is_scanning && self.clearing.is_none() {
+                if can_switch && !self.is_scanning {
                     for (idx, cat) in Category::ALL.into_iter().enumerate() {
                         let resp = ui.interact(legend_rect(idx), ui.id().with(("legend", idx)), Sense::click());
                         if resp.hovered() {
@@ -1219,229 +1127,11 @@ impl eframe::App for DopamineApp {
                     }
                 }
                 let hovered = self.hovered_category();
-                let active_focus = self.active_focus();
                 if self.category_tabs.retarget(time, tabs, hovered, self.pinned_cat) {
                     ctx.request_repaint();
                 }
 
-                let next_sub_key = if self.is_scanning {
-                    SubtitleKey::Scanning
-                } else if let Some(c) = self.clearing {
-                    SubtitleKey::Clearing(c)
-                } else if let Some(c) = active_focus {
-                    SubtitleKey::Category(c)
-                } else if self.last_freed_bytes.is_some() {
-                    SubtitleKey::Freed
-                } else {
-                    SubtitleKey::Idle
-                };
-                if next_sub_key != self.sub_key {
-                    self.sub_key = next_sub_key;
-                    self.subtitle.start(time);
-                }
-                let sub_ease = self.subtitle.progress(ctx, time);
-                let sub_y_offset = (1.0 - sub_ease) * 3.0;
-
-                // --- HEADER LINE 2: Contextual Subtitle ---
-                let sub_y = card.top() + 56.0 + sub_y_offset;
-                let max_sub_x = right_x;
-                if self.is_scanning {
-                    self.paint_two_tone_subtitle(
-                        ui,
-                        pos2(left_x, sub_y),
-                        max_sub_x,
-                        if self.deep_mode { "Deep scanning" } else { "Calculating" },
-                        &self.status_path,
-                        sub_ease,
-                    );
-                } else if let Some(scope) = self.clearing {
-                    let lead = match scope {
-                        ClearScope::All if self.deep_mode => "Deep cleaning",
-                        ClearScope::All => "Clearing all junk",
-                        ClearScope::Single(Category::Caches) => "Clearing caches",
-                        ClearScope::Single(Category::SocialBrowser) => "Clearing browser caches",
-                        ClearScope::Single(Category::Installers) => "Clearing installers",
-                        ClearScope::Single(Category::Developer) => "Clearing dev caches",
-                        ClearScope::Single(Category::Media) => "Clearing media caches",
-                        ClearScope::Single(Category::Documents) => "Clearing duplicates",
-                        ClearScope::Single(Category::Trash) => "Emptying the Trash",
-                        ClearScope::Single(_) => "Cleaning",
-                    };
-                    self.paint_two_tone_subtitle(
-                        ui,
-                        pos2(left_x, sub_y),
-                        max_sub_x,
-                        lead,
-                        &self.status_path,
-                        sub_ease,
-                    );
-                } else if let Some(cat) = active_focus {
-                    let stats = &self.live_categories[cat.index()];
-                    let sub_cy = sub_y + 7.5;
-                    let icon_r = Rect::from_center_size(pos2(left_x + 7.5, sub_cy), vec2(15.0, 15.0));
-                    draw_category_icon(painter, icon_r, cat, sub_ease);
-                    let mut x = left_x + 22.0;
-
-                    let name_g = ui.fonts(|f| {
-                        f.layout_no_wrap(
-                            cat.label().to_string(),
-                            bold_font(12.5),
-                            Color32::WHITE.gamma_multiply(sub_ease),
-                        )
-                    });
-                    let nw = name_g.size().x;
-                    painter.galley(pos2(x, sub_y), name_g, Color32::WHITE);
-                    x += nw + 8.0;
-
-                    let size_g = ui.fonts(|f| {
-                        f.layout_no_wrap(
-                            format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
-                            reg_font(12.3),
-                            SECONDARY_LABEL.gamma_multiply(sub_ease),
-                        )
-                    });
-                    let sw = size_g.size().x;
-                    painter.galley(pos2(x, sub_y), size_g, Color32::WHITE);
-                    x += sw + 9.0;
-
-                    if cat == Category::SystemData {
-                        let badge_w = paint_immutable_badge(
-                            painter,
-                            pos2(x, sub_cy),
-                            sub_ease,
-                            9.5,
-                            false,
-                        );
-                        x += badge_w + 9.0;
-                    }
-
-                    // Only Trash (single Recycle Bin) shows Open -> never show Open on multi-component groups
-                    let show_open = cat == Category::Trash && self.pinned_cat == Some(cat);
-                    let open_reserve = if show_open { 68.0 } else { 0.0 };
-                    let detail = stats.detail_summary(cat);
-                    let avail_w = (max_sub_x - open_reserve - x).max(20.0);
-                    let clipped = fit_text_with_ellipsis(ui, &detail, reg_font(12.0), avail_w);
-                    painter.text(
-                        pos2(x, sub_y + 0.5),
-                        Align2::LEFT_TOP,
-                        clipped,
-                        reg_font(12.0),
-                        SECONDARY_LABEL.gamma_multiply(sub_ease),
-                    );
-
-                    if show_open {
-                        let open_rect = Rect::from_min_size(
-                            pos2(max_sub_x - 62.0, sub_cy - 11.0),
-                            vec2(62.0, 22.0),
-                        );
-                        let open_alpha = sub_ease.min(tabs.pinned[cat.index()]);
-                        let open_resp = ui.interact(
-                            open_rect,
-                            ui.id().with("open_trash_btn"),
-                            if storage_active && open_alpha >= 0.5 { Sense::click() } else { Sense::hover() },
-                        );
-                        let hot = open_resp.hovered() || open_resp.has_focus();
-                        if open_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        clean_button::paint_glass_pill(
-                            ui,
-                            open_rect,
-                            Color32::from_rgb(0x23, 0x23, 0x26)
-                                .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), f32::from(hot)),
-                            0.78,
-                            Color32::from_white_alpha(if hot { 195 } else { 145 }),
-                            f32::from(hot),
-                            if open_resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
-                            if open_resp.has_focus() { SYSTEM_BLUE } else { Color32::TRANSPARENT },
-                            CARD_BG,
-                            open_alpha,
-                        );
-                        let open_col = if hot {
-                            Color32::WHITE
-                        } else {
-                            SECONDARY_LABEL
-                        }.gamma_multiply(open_alpha);
-                        painter.text(
-                            pos2(open_rect.left() + 9.0, open_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            "Open",
-                            bold_font(11.0),
-                            open_col,
-                        );
-                        draw_open_arrow_icon(
-                            painter,
-                            pos2(open_rect.right() - 11.5, open_rect.center().y),
-                            9.5,
-                            open_col,
-                        );
-                        if storage_active && open_resp.clicked() {
-                            let _ = Command::new("explorer.exe")
-                                .arg("shell:RecycleBinFolder")
-                                .spawn();
-                        }
-                    }
-                } else if let Some(freed) = self.last_freed_bytes {
-                    draw_check_icon(
-                        painter,
-                        pos2(left_x + 7.0, sub_y + 7.5),
-                        13.0,
-                        SYSTEM_GREEN.gamma_multiply(sub_ease),
-                    );
-                    let freed_text = match (freed > 0, self.last_cleared_registry > 0, self.last_dism_cleaned) {
-                        (true, true, true) => format!(
-                            "Freed {}, {} registry & WinSxS.",
-                            format_gb(freed),
-                            format_count(self.last_cleared_registry)
-                        ),
-                        (true, true, false) => format!(
-                            "Freed {} & {} registry entries.",
-                            format_gb(freed),
-                            format_count(self.last_cleared_registry)
-                        ),
-                        (true, false, true) => format!("Freed {} & WinSxS.", format_gb(freed)),
-                        (false, true, true) => format!(
-                            "Cleaned {} registry & WinSxS.",
-                            format_count(self.last_cleared_registry)
-                        ),
-                        (false, true, false) => format!(
-                            "Cleaned {} registry entries.",
-                            format_count(self.last_cleared_registry)
-                        ),
-                        (false, false, true) => "Cleaned WinSxS component store.".to_string(),
-                        _ => format!("Freed {}.", format_gb(freed)),
-                    };
-                    let freed_g = ui.fonts(|f| {
-                        f.layout_no_wrap(
-                            freed_text,
-                            bold_font(12.5),
-                            Color32::WHITE.gamma_multiply(sub_ease),
-                        )
-                    });
-                    let fw = freed_g.size().x;
-                    painter.galley(pos2(left_x + 20.0, sub_y), freed_g, Color32::WHITE);
-                    painter.text(
-                        pos2(left_x + 20.0 + fw + 7.0, sub_y),
-                        Align2::LEFT_TOP,
-                        format!(
-                            "{} available",
-                            format_gb(self.display_free_f.round().max(0.0) as u64)
-                        ),
-                        reg_font(12.5),
-                        SECONDARY_LABEL.gamma_multiply(sub_ease),
-                    );
-                } else {
-                    painter.text(
-                        pos2(left_x, sub_y),
-                        Align2::LEFT_TOP,
-                        format!(
-                            "{} available",
-                            format_gb(self.display_free_f.round().max(0.0) as u64)
-                        ),
-                        reg_font(12.5),
-                        SECONDARY_LABEL.gamma_multiply(sub_ease),
-                    );
-                }
+                self.show_subtitle(ui, card, time, can_switch, &tabs);
 
                 // Keep the ink and the opaque selection on the same moving edge.
                 for (idx, cat) in Category::ALL.into_iter().enumerate() {
@@ -1458,11 +1148,11 @@ impl eframe::App for DopamineApp {
                         .lerp_to_gamma(Color32::WHITE, highlight)
                         .gamma_multiply(focus)
                         .blend(category_color(cat).gamma_multiply(self.bar.release_strength(cat)));
-                    let name = painter.layout_no_wrap(cat.label().to_owned(), bold_font(12.2), name_col);
+                    let name = painter.layout_no_wrap(cat.label().to_owned(), bold_font(12.2), Color32::WHITE);
                     let size = painter.layout_no_wrap(
                         format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64),
                         reg_font(12.0),
-                        size_col,
+                        Color32::WHITE,
                     );
                     let name_pos = pos2(x + 22.0, center_y - name.size().y * 0.5);
                     let size_pos = pos2(x + col_w - size.size().x, center_y - size.size().y * 0.5);
@@ -1474,8 +1164,8 @@ impl eframe::App for DopamineApp {
                             p.galley_with_override_text_color(size_pos, size.clone(), SELECTED_INK);
                         } else {
                             draw_category_icon(p, icon_r, cat, focus);
-                            p.galley(name_pos, name.clone(), Color32::WHITE);
-                            p.galley(size_pos, size.clone(), Color32::WHITE);
+                            p.galley_with_override_text_color(name_pos, name.clone(), name_col);
+                            p.galley_with_override_text_color(size_pos, size.clone(), size_col);
                         }
                         if cat == Category::SystemData && size_pos.x - name_end >= 56.0 {
                             paint_immutable_badge(p, pos2(name_end + 6.0, center_y), focus, 8.8, solid);
@@ -1484,43 +1174,37 @@ impl eframe::App for DopamineApp {
                     paint_category(&painter, hit_rect, cat, &tabs, draw_row);
                 }
 
-                if self.clear_armed.is_some_and(|(scope, at)| {
-                    scope != self.pinned_cat || time - at > 5.0 || self.clearing.is_some()
-                }) {
-                    self.clear_armed = None;
-                }
-                if self.clear_armed.is_some() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                }
                 let row = self.footer_row(freed);
-                let clean_clicked = self.footer.show(
-                    ui, storage_footer, row, dt, time, self.rescan_angle,
+                let command = self.footer.show(
+                    ui, storage_footer, row, dt, time, self.rescan_angle, can_switch,
                 );
-                if storage_active {
-                    legal::links(ui, storage_footer, &mut self.legal_page);
-                }
-                if clean_clicked && storage_active {
-                    let scope = self.pinned_cat;
-                    if self.clear_armed.is_some_and(|(armed, _)| armed == scope) {
-                        self.clear_armed = None;
-                        match scope {
-                            Some(cat) => self.start_clear(cat),
-                            None => self.start_clear_all(),
+                legal::links(ui, storage_footer, &mut self.legal_page, can_switch);
+                if can_switch && !self.legal_page.visible() && !self.is_scanning {
+                    match command {
+                        Some(footer::Command::Review) => {
+                            let review = review::Review::new(self);
+                            self.review.present(review);
                         }
-                    } else {
-                        self.clear_armed = Some((scope, time));
+                        Some(footer::Command::Quick) if self.pinned_cat.is_none() => {
+                            self.start_clear(ClearSelection::BrowserCaches);
+                        }
+                        _ => {}
                     }
                 }
                 if page_t > 0.0 {
                     self.show_tweaks(ui, window, footer_rect, page_t, time);
                 }
-                close_button(ui, window);
+                close_button(ui, window, self.clearing.is_none() && !sheet_visible);
             });
 
-        if let Some(page) = self.legal_page {
-            if page.show(ctx) {
-                self.legal_page = None;
-            }
+        self.legal_page.show(ctx, egui::Id::new("legal"), legal::Page::show, |_| ());
+        if let Some(selection) = self.review.show(
+            ctx,
+            egui::Id::new("cleanup_review"),
+            review::Review::show,
+            |review| review.selection(),
+        ) {
+            self.start_clear(selection);
         }
 
         if self.close_requested {
@@ -1551,7 +1235,7 @@ impl DopamineApp {
         let Some(page) = &mut self.tweak_page else {
             return;
         };
-        // Composite over the rendered storage layer so the OpenGL bloom, text
+        // Composite over the rendered storage layer so the matrix bloom, text
         // and footer all travel and fade together. The window frame stays fixed.
         if t < 1.0 {
             let painter = ui.painter();
@@ -1572,128 +1256,57 @@ impl DopamineApp {
         }
         let mut layer = ui.new_child(egui::UiBuilder::new().id_salt("tweak_page").max_rect(card));
         let offset = vec2(12.0 * (1.0 - t), 0.0);
-        if self.page_slide.returning() || t < 0.5 {
-            layer.disable();
-        }
-        layer.set_opacity(t * t);
-        if page.show(&mut layer, card.translate(offset), footer.translate(offset)) {
+        let interactive = !self.page_slide.returning() && t >= 0.9;
+        layer.multiply_opacity(t * t);
+        if page.show(&mut layer, card.translate(offset), footer.translate(offset), interactive) {
             self.page_slide.position(ui.ctx(), time, 0);
         }
     }
 
     fn category_clear_copy(&self, cat: Category) -> (String, &'static str) {
-        let cb = if cat == Category::Trash {
-            self.snapshot.categories[cat.index()].bytes
-        } else {
-            self.snapshot.categories[cat.index()].clearable_bytes
-        };
-        let reg = self.snapshot.categories[cat.index()].registry_count;
+        let stats = &self.snapshot.categories[cat.index()];
+        let size = format_gb(stats.clearable_bytes);
+        let groups = &self.snapshot.groups;
         match cat {
-            Category::Caches => {
-                if cb >= CLEAR_CACHE_THRESHOLD && reg > 0 {
-                    (
-                        format!(
-                            "Caches ({}) & {} abandoned registry entries can be cleared.",
-                            format_gb(cb),
-                            format_count(reg)
-                        ),
-                        "Clear caches",
-                    )
-                } else if reg > 0 {
-                    (
-                        format!(
-                            "{} abandoned registry entries found. Safe to clean.",
-                            format_count(reg)
-                        ),
-                        "Clean registry",
-                    )
+            Category::Caches if stats.registry_count > 0 => {
+                let entries = format_count(stats.registry_count);
+                if stats.clearable_bytes > 0 {
+                    (format!("{size} of caches and {entries} registry entries to review."), "Review caches")
                 } else {
-                    (
-                        format!("Caches are using {}. Apps rebuild them when needed.", format_gb(cb)),
-                        "Clear caches",
-                    )
+                    (format!("{entries} registry entries to review."), "Review registry")
                 }
             }
+            Category::Caches => (format!("Caches and temporary files use {size}."), "Review caches"),
             Category::SocialBrowser => (
-                format!("Browser & social caches use {}. Logins stay untouched.", format_gb(cb)),
-                "Clear browser caches",
+                format!("Browser and social app caches use {size}."), "Review caches",
             ),
-            Category::Installers => {
-                if self.deep_mode && self.snapshot.has_dism_cleanup {
-                    if cb >= CLEAR_CACHE_THRESHOLD {
-                        (
-                            format!(
-                                "Installers ({}) & WinSxS component store can be cleaned.",
-                                format_gb(cb)
-                            ),
-                            "Clear installers",
-                        )
-                    } else {
-                        (
-                            "WinSxS component store can be cleaned safely.".to_string(),
-                            "Clean WinSxS",
-                        )
-                    }
+            Category::Installers if groups.contains_key(&CleanGroup::Downloads) => (
+                format!("{size} to review, including installers in Downloads."), "Review installers",
+            ),
+            Category::Installers if groups.contains_key(&CleanGroup::Windows) => {
+                if stats.clearable_bytes > 0 {
+                    (format!("{size} of updates and old Windows components to review."), "Review updates")
                 } else {
-                    (
-                        format!("Installers & app updaters use {}. Safe to remove.", format_gb(cb)),
-                        "Clear installers",
-                    )
+                    ("Old Windows components can be cleaned with DISM.".into(), "Review WinSxS")
                 }
             }
+            Category::Installers => (format!("Update packages use {size}."), "Review updates"),
             Category::Developer => (
-                format!("Dev caches & build artifacts use {}.", format_gb(cb)),
-                "Clear dev caches",
+                format!("Developer caches and build folders use {size}."), "Review folders",
             ),
-            Category::Media => (
-                format!("Media & app caches use {}. Apps rebuild them.", format_gb(cb)),
-                "Clear media caches",
-            ),
-            Category::Documents => (
-                format!("{} of duplicate files found. Originals stay safe.", format_gb(cb)),
-                "Clear duplicates",
-            ),
-            Category::Trash => (
-                format!("The Trash is holding {} of deleted items.", format_gb(cb)),
-                "Empty Trash",
-            ),
-            _ => (String::new(), "Clean"),
+            Category::Media | Category::Documents if groups.contains_key(&CleanGroup::Duplicates(cat)) => {
+                if groups.contains_key(&CleanGroup::Files(cat)) {
+                    (format!("{size} of media caches and duplicates to review."), "Review media")
+                } else {
+                    (format!("{size} of duplicate files can move to Trash."), "Review duplicates")
+                }
+            }
+            Category::Media => (format!("Media app caches use {size}."), "Review media"),
+            Category::Trash => (format!("The Recycle Bin holds {size}."), "Review Trash"),
+            _ => (format!("{size} to review."), "Review"),
         }
     }
 
-    fn paint_two_tone_subtitle(
-        &self,
-        ui: &egui::Ui,
-        pos: Pos2,
-        max_x: f32,
-        lead: &str,
-        detail: &str,
-        alpha: f32,
-    ) {
-        let painter = ui.painter();
-        let lead_g = ui.fonts(|f| {
-            f.layout_no_wrap(
-                lead.to_string(),
-                bold_font(12.5),
-                Color32::from_rgb(0xC8, 0xCA, 0xCF).gamma_multiply(alpha),
-            )
-        });
-        let lw = lead_g.size().x;
-        painter.galley(pos, lead_g, Color32::WHITE);
-
-        if !detail.is_empty() {
-            let x = pos.x + lw + 9.0;
-            let avail = (max_x - x).max(20.0);
-            let clipped = fit_text_with_ellipsis(ui, detail, reg_font(12.2), avail);
-            painter.text(
-                pos2(x, pos.y + 0.3),
-                Align2::LEFT_TOP,
-                clipped,
-                reg_font(12.2),
-                SECONDARY_LABEL.gamma_multiply(alpha),
-            );
-        }
-    }
 }
 
 fn drive_menu(
@@ -1727,42 +1340,37 @@ fn last_toolbar_action(card: Rect, width: f32) -> Rect {
     Rect::from_min_size(close.left_top() - vec2(width + 12.0, 0.0), vec2(width, close.height()))
 }
 
-fn close_button(ui: &egui::Ui, window: Rect) {
+fn close_button(ui: &egui::Ui, window: Rect, enabled: bool) {
     let rect = close_rect(window);
-    let response = ui.interact(rect, ui.id().with("close_btn"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
-    let hovered = response.hovered();
-    let focused = response.has_focus();
-    if hovered || focused || ui.rect_contains_pointer(window) {
-        let painter = ui.painter();
-        let down = response.is_pointer_button_down_on();
-        let draw_rect = if down {
-            Rect::from_center_size(rect.center(), rect.size() * 0.94)
-        } else {
-            rect
-        };
+    let id = ui.id().with("close_btn");
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, id, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Close"));
+    let hovered = enabled && response.hovered();
+    let focused = enabled && response.has_focus();
+    let shown = enabled && (hovered || focused || ui.rect_contains_pointer(window));
+    let alpha = motion::control(ui.ctx(), id.with("visible"), shown);
+    let hover = motion::control(ui.ctx(), id.with("hover"), hovered || focused);
+    let press = motion::control(ui.ctx(), id.with("press"), enabled && response.is_pointer_button_down_on());
+    if alpha > 0.0 {
+        let draw = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.06 * press));
         clean_button::paint_glass_pill(
             ui,
-            draw_rect,
+            draw,
             Color32::from_rgb(0x22, 0x22, 0x25)
-                .lerp_to_gamma(Color32::from_rgb(0x30, 0x30, 0x35), f32::from(hovered)),
+                .lerp_to_gamma(Color32::from_rgb(0x30, 0x30, 0x35), hover),
             0.80,
-            Color32::from_white_alpha(if hovered { 175 } else { 110 }),
-            f32::from(hovered),
-            f32::from(down),
+            Color32::from_white_alpha((110.0 + 65.0 * hover) as u8),
+            hover,
+            press,
             if focused { SYSTEM_BLUE } else { Color32::TRANSPARENT },
             CARD_BG,
-            1.0,
+            alpha,
         );
-        let color = if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            Color32::WHITE
-        } else {
-            SECONDARY_LABEL
-        };
-        draw_close_icon(painter, draw_rect.center(), 10.5, color);
+        let color = SECONDARY_LABEL.lerp_to_gamma(Color32::WHITE, hover).gamma_multiply(alpha);
+        draw_close_icon(ui.painter(), draw.center(), 10.5, color);
     }
-    if response.clicked() {
+    if enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
@@ -1779,7 +1387,7 @@ fn paint_immutable_badge(
     } else {
         SYSTEM_RED.lerp_to_gamma(Color32::WHITE, 0.35).gamma_multiply(alpha)
     };
-    let g = painter.layout_no_wrap("Immutable".to_string(), bold_font(font_size), text_col);
+    let g = painter.layout_no_wrap("Immutable".to_string(), bold_font(font_size), Color32::WHITE);
     let w = g.size().x + 10.0;
     let h = (g.size().y + 4.0).max(16.0);
     let r = Rect::from_min_size(pos2(left_center.x, left_center.y - h * 0.5), vec2(w, h));
@@ -1793,97 +1401,35 @@ fn paint_immutable_badge(
             egui::StrokeKind::Inside,
         );
     }
-    painter.galley(
+    painter.galley_with_override_text_color(
         pos2(r.left() + 5.0, r.center().y - g.size().y * 0.5),
         g,
-        Color32::WHITE,
+        text_col,
     );
     w
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+/// Lay out once, including Unicode truncation. Keep animated color out of
+/// egui's layout cache key so a fade reuses the same glyph positions.
+fn paint_line(
+    painter: &egui::Painter,
+    position: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> (Rect, bool) {
+    if text.is_empty() || max_width <= 0.0 {
+        return (Rect::from_min_size(position, egui::Vec2::ZERO), !text.is_empty());
     }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
-
-fn fit_text_with_ellipsis(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let full_galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE));
-    if full_galley.size().x <= max_width {
-        return text.to_owned();
-    }
-    if max_width <= 0.0 {
-        return "...".to_owned();
-    }
-    let ell_w = ui.fonts(|f| {
-        f.layout_no_wrap("...".to_owned(), font.clone(), Color32::WHITE)
-            .size()
-            .x
-    });
-    let budget = max_width - ell_w;
-    if budget <= 0.0 {
-        return "...".to_owned();
-    }
-    if let Some(row) = full_galley.rows.first() {
-        if row.glyphs.len() == text.chars().count() {
-            let mut cut_byte = 0usize;
-            for ((byte_idx, ch), glyph) in text.char_indices().zip(row.glyphs.iter()) {
-                if glyph.pos.x + glyph.advance_width > budget {
-                    break;
-                }
-                cut_byte = byte_idx + ch.len_utf8();
-            }
-            if cut_byte >= text.len() {
-                return text.to_owned();
-            }
-            if cut_byte == 0 {
-                return "...".to_owned();
-            }
-            let mut out = String::with_capacity(cut_byte + 3);
-            out.push_str(&text[..cut_byte]);
-            out.push_str("...");
-            return out;
-        }
-    }
-    let mut lo = 0usize;
-    let mut hi = text.len();
-    while lo < hi {
-        let raw = lo + (hi - lo).div_ceil(2);
-        let mut mid = floor_char_boundary(text, raw);
-        if mid == lo {
-            mid = ceil_char_boundary(text, raw);
-        }
-        let mut candidate = String::with_capacity(mid + 3);
-        candidate.push_str(&text[..mid]);
-        candidate.push_str("...");
-        let w = ui.fonts(|f| f.layout_no_wrap(candidate, font.clone(), Color32::WHITE).size().x);
-        if w <= max_width {
-            lo = mid;
-        } else {
-            hi = floor_char_boundary(text, mid.saturating_sub(1));
-        }
-    }
-    if lo == 0 {
-        "...".to_owned()
-    } else {
-        let mut out = String::with_capacity(lo + 3);
-        out.push_str(&text[..lo]);
-        out.push_str("...");
-        out
-    }
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::WHITE, max_width);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(position, galley.size());
+    let elided = galley.elided;
+    painter.galley_with_override_text_color(rect.min, galley, color);
+    (rect, elided)
 }
 
 #[cfg(test)]
@@ -1918,15 +1464,18 @@ mod tests {
     }
 
     #[test]
-    fn char_boundary_helpers_handle_multibyte_utf8() {
-        let s = "a·😀b";
-        // 'a' (0..1), '·' (1..3), '😀' (3..7), 'b' (7..8)
-        assert_eq!(floor_char_boundary(s, 0), 0);
-        assert_eq!(floor_char_boundary(s, 2), 1);
-        assert_eq!(floor_char_boundary(s, 5), 3);
-        assert_eq!(floor_char_boundary(s, 99), s.len());
-        assert_eq!(ceil_char_boundary(s, 2), 3);
-        assert_eq!(ceil_char_boundary(s, 4), 7);
-        assert_eq!(ceil_char_boundary(s, 99), s.len());
+    fn single_line_truncation_handles_multibyte_utf8() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_fonts());
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let draw = |width| paint_line(
+                &painter, Pos2::ZERO, Align2::LEFT_TOP, "Việt · tài liệu",
+                reg_font(12.0), Color32::WHITE, width,
+            );
+            let (short, elided) = draw(40.0);
+            assert!(elided && short.width() <= 41.0);
+            assert!(!draw(300.0).1);
+        });
     }
 }

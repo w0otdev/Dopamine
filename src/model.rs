@@ -1,11 +1,12 @@
 use eframe::egui::Color32;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 pub const MB: f64 = 1024.0 * 1024.0;
 pub const CLEAR_CACHE_THRESHOLD: u64 = 10 * 1024 * 1024; // 10 MB
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     Apps = 0,
     Developer = 1,
@@ -113,7 +114,7 @@ impl CategoryStats {
                 Category::Caches => {
                     if self.registry_count > 0 {
                         format!(
-                            "{} abandoned registry entries · Safe to clean.",
+                            "{} registry entries to review.",
                             format_count_buf(self.registry_count, &mut count_buf)
                         )
                     } else {
@@ -176,7 +177,7 @@ impl CategoryStats {
                     self.write_top_folders(&mut out);
                     out.push_str(" (");
                     write_gb(self.clearable_bytes, &mut out);
-                    out.push_str(" cache clearable).");
+                    out.push_str(" to review).");
                 } else {
                     out.push_str(format_count_buf(self.file_count, &mut count_buf));
                     out.push_str(" items across ");
@@ -187,9 +188,12 @@ impl CategoryStats {
             Category::Documents => {
                 if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
                     write_gb(self.clearable_bytes, &mut out);
-                    out.push_str(" duplicates found (");
-                    self.write_top_folders(&mut out);
-                    out.push_str(").");
+                    out.push_str(" of duplicate files");
+                    if has_top {
+                        out.push_str(" in ");
+                        self.write_top_folders(&mut out);
+                    }
+                    out.push('.');
                 } else if self.file_count > 0 && has_top {
                     out.push_str(format_count_buf(self.file_count, &mut count_buf));
                     out.push_str(" files across ");
@@ -203,11 +207,11 @@ impl CategoryStats {
             Category::Installers => {
                 if !has_top {
                     out.push_str(
-                        "Setup packages, app updaters & Windows Update cache · Safe to remove.",
+                        "Setup packages, app updaters and Windows Update cache.",
                     );
                 } else {
                     self.write_top_folders(&mut out);
-                    out.push_str(" · Safe to remove.");
+                    out.push_str(" · Review before clearing.");
                 }
             }
             Category::SystemData => {
@@ -257,14 +261,21 @@ impl CategoryStats {
 #[derive(Clone, Debug)]
 pub enum CleanTarget {
     CacheDir(PathBuf),
+    /// A recognized browser's HTTP or compiled script cache in this user's profile.
+    BrowserCache(PathBuf),
     BuildDir(PathBuf),
     SingleFile(PathBuf),
+    Download {
+        path: PathBuf,
+        written: u64,
+    },
     /// An extra copy; `original` is the kept copy, re-verified before the duplicate is recycled.
     Duplicate {
         path: PathBuf,
         original: PathBuf,
+        written: u64,
     },
-    RecycleBin,
+    RecycleBin { count: u64 },
     RegistryValue {
         subkey: String,
         value_name: String,
@@ -285,6 +296,66 @@ pub struct CleanItem {
     pub target: CleanTarget,
 }
 
+/// The legend groups files by type. Review separates operations with different
+/// consequences even when they share a single color on the storage bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CleanGroup {
+    Files(Category),
+    Duplicates(Category),
+    Downloads,
+    Registry,
+    Windows,
+    Trash,
+}
+
+impl CleanGroup {
+    pub fn category(self) -> Category {
+        match self {
+            Self::Files(cat) | Self::Duplicates(cat) => cat,
+            Self::Downloads | Self::Windows => Category::Installers,
+            Self::Registry => Category::Caches,
+            Self::Trash => Category::Trash,
+        }
+    }
+
+    pub fn recycles(self) -> bool {
+        matches!(self, Self::Duplicates(_) | Self::Downloads)
+    }
+}
+
+impl CleanItem {
+    fn group(&self) -> CleanGroup {
+        match &self.target {
+            CleanTarget::Duplicate { .. } => CleanGroup::Duplicates(self.category),
+            CleanTarget::Download { .. } => CleanGroup::Downloads,
+            CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. } => CleanGroup::Registry,
+            CleanTarget::DismComponentCleanup => CleanGroup::Windows,
+            CleanTarget::RecycleBin { .. } => CleanGroup::Trash,
+            CleanTarget::CacheDir(_) | CleanTarget::BrowserCache(_)
+            | CleanTarget::BuildDir(_) | CleanTarget::SingleFile(_) => CleanGroup::Files(self.category),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ClearSelection {
+    BrowserCaches,
+    Reviewed(Vec<CleanGroup>),
+}
+
+impl ClearSelection {
+    pub fn includes(&self, item: &CleanItem) -> bool {
+        match self {
+            Self::BrowserCaches => {
+                item.category == Category::SocialBrowser
+                    && !item.requires_admin
+                    && matches!(item.target, CleanTarget::BrowserCache(_))
+            }
+            Self::Reviewed(groups) => groups.contains(&item.group()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiskSnapshot {
     pub drive_root: String,
@@ -293,7 +364,9 @@ pub struct DiskSnapshot {
     pub free_bytes: u64,
     pub categories: [CategoryStats; 9],
     pub clean_items: Vec<CleanItem>,
-    pub has_dism_cleanup: bool,
+    pub browser_cache_bytes: u64,
+    pub groups: BTreeMap<CleanGroup, u64>,
+    pub requires_admin: [bool; 9],
 }
 
 impl Default for DiskSnapshot {
@@ -305,8 +378,43 @@ impl Default for DiskSnapshot {
             free_bytes: 0,
             categories: std::array::from_fn(|_| CategoryStats::default()),
             clean_items: Vec::new(),
-            has_dism_cleanup: false,
+            browser_cache_bytes: 0,
+            groups: BTreeMap::new(),
+            requires_admin: [false; 9],
         }
+    }
+}
+
+impl DiskSnapshot {
+    /// Use the same concrete targets for the review, the one-click estimate
+    /// and the worker. Rebuild totals during compaction after a partial clean.
+    pub fn retain_targets(&mut self, mut keep: impl FnMut(&mut CleanItem) -> bool) {
+        self.browser_cache_bytes = 0;
+        self.groups.clear();
+        self.requires_admin = [false; 9];
+        for stats in &mut self.categories {
+            stats.clearable_bytes = 0;
+            stats.registry_count = 0;
+        }
+        self.clean_items.retain_mut(|item| {
+            if !keep(item) {
+                return false;
+            }
+            let index = item.category.index();
+            let stats = &mut self.categories[index];
+            stats.clearable_bytes = stats.clearable_bytes.saturating_add(item.bytes);
+            self.requires_admin[index] |= item.requires_admin;
+            let group = item.group();
+            let bytes = self.groups.entry(group).or_default();
+            *bytes = bytes.saturating_add(item.bytes);
+            if group == CleanGroup::Registry {
+                stats.registry_count += 1;
+            }
+            if ClearSelection::BrowserCaches.includes(item) {
+                self.browser_cache_bytes = self.browser_cache_bytes.saturating_add(item.bytes);
+            }
+            true
+        });
     }
 }
 
@@ -320,11 +428,11 @@ pub enum WorkerEvent {
     },
     ScanProgress {
         current_path: String,
-        categories: [CategoryStats; 9],
+        bytes_by_cat: [u64; 9],
         scanned_total: u64,
     },
     ScanFinished {
-        snapshot: DiskSnapshot,
+        snapshot: Box<DiskSnapshot>,
     },
     ClearProgress {
         active_cat: Category,
@@ -333,15 +441,12 @@ pub enum WorkerEvent {
         freed_by_cat: [u64; 9],
     },
     ClearFinished {
-        category: Option<Category>,
         bytes_freed: u64,
-        freed_by_cat: [u64; 9],
-        cleared_item_ids: Vec<String>,
-        remaining_items: u64,
+        bytes_recycled: u64,
+        partial: bool,
+        snapshot: Box<DiskSnapshot>,
         registry_cleared: u64,
         dism_cleaned: bool,
-        disk_used: u64,
-        disk_free: u64,
     },
 }
 

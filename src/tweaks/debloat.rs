@@ -1,4 +1,4 @@
-//! Preinstalled app removal for Quick Dopamine.
+//! Optional, current-account app removal in More options.
 //!
 //! Package lists follow the default selections of Raphire/Win11Debloat (Appslist.txt)
 //! and ChrisTitusTech/winutil, trimmed to promos, trials and dead apps. Store, Photos,
@@ -6,6 +6,7 @@
 //! apps people commonly install themselves (Spotify, Netflix, WhatsApp…) are kept.
 
 use super::system::{run, system_command};
+use super::windows::ChangeGuard;
 use std::io;
 
 pub const APPS: &[&str] = &[
@@ -97,31 +98,121 @@ pub fn packages(keep_bing: bool, keep_office: bool) -> Vec<&'static str> {
     list
 }
 
-const SCRIPT: &str = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$removed = 0
-foreach ($name in $env:DOPAMINE_APPS.Split('|')) {
-    foreach ($package in Get-AppxPackage -AllUsers -Name $name) {
-        Remove-AppxPackage -Package $package.PackageFullName -AllUsers
-        if ($?) { $removed++ }
+#[derive(Clone)]
+pub struct App {
+    name: String,
+    full_name: String,
+}
+
+impl App {
+    pub fn identity(&self) -> &str {
+        &self.full_name
     }
-    Get-AppxProvisionedPackage -Online |
-        Where-Object { $_.DisplayName -like $name } |
-        Remove-AppxProvisionedPackage -Online | Out-Null
+
+    pub fn label(&self) -> &str {
+        match self.name.as_str() {
+            "Microsoft.549981C3F5F10" => "Cortana",
+            "Microsoft.MicrosoftOfficeHub" => "Microsoft 365",
+            "Microsoft.Office.OneNote" => "OneNote",
+            "Microsoft.OutlookForWindows" => "Outlook",
+            "MicrosoftTeams" => "Microsoft Teams (classic)",
+            "MSTeams" => "Microsoft Teams",
+            "Clipchamp.Clipchamp" => "Clipchamp",
+            "Microsoft.3DBuilder" => "3D Builder",
+            "Microsoft.Microsoft3DViewer" => "3D Viewer",
+            "Microsoft.Getstarted" => "Tips",
+            "Microsoft.MicrosoftJournal" => "Microsoft Journal",
+            "Microsoft.MicrosoftPowerBIForWindows" => "Power BI",
+            "Microsoft.MicrosoftSolitaireCollection" => "Microsoft Solitaire Collection",
+            "Microsoft.MixedReality.Portal" => "Mixed Reality Portal",
+            "Microsoft.NetworkSpeedTest" => "Network Speed Test",
+            "Microsoft.OneConnect" => "Mobile Plans",
+            "Microsoft.PowerAutomateDesktop" => "Power Automate",
+            "Microsoft.Print3D" => "Print 3D",
+            "Microsoft.SkypeApp" => "Skype",
+            "Microsoft.WindowsFeedbackHub" => "Feedback Hub",
+            "Microsoft.WindowsMaps" => "Maps",
+            "MicrosoftCorporationII.MicrosoftFamily" => "Microsoft Family",
+            "Microsoft.Office.Sway" => "Sway",
+            "Microsoft.BingSearch" => "Bing Search",
+            "Microsoft.BingWeather" => "Weather",
+            "Microsoft.BingNews" => "News",
+            "Microsoft.Todos" => "Microsoft To Do",
+            "Microsoft.ZuneVideo" => "Movies & TV",
+            "microsoft.windowscommunicationsapps" => "Mail and Calendar",
+            name => name.strip_prefix("Microsoft.").unwrap_or(name),
+        }
+    }
+}
+
+// The catalog is a discovery filter only. Enumerate once, on demand, and keep
+// the exact versioned package identities for the current Windows account.
+const LIST: &str = r#"
+$ErrorActionPreference = 'Stop'
+$patterns = $env:DOPAMINE_APPS.Split('|')
+foreach ($app in Get-AppxPackage) {
+    if ($app.IsFramework -or $app.NonRemovable -or $app.IsResourcePackage) { continue }
+    foreach ($pattern in $patterns) {
+        if ($app.Name -like $pattern) {
+            $app.Name + '|' + $app.PackageFullName
+            break
+        }
+    }
+}
+"#;
+
+pub fn installed() -> io::Result<Vec<App>> {
+    let output = run(system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", LIST])
+        .env("DOPAMINE_APPS", packages(false, false).join("|")))?;
+    let mut apps: Vec<_> = output
+        .lines()
+        .filter_map(|line| {
+            let (name, full_name) = line.trim().split_once('|')?;
+            if name.is_empty() || full_name.contains('|') || !full_name.strip_prefix(name)?.starts_with('_') {
+                return None;
+            }
+            Some(App { name: name.into(), full_name: full_name.into() })
+        })
+        .collect();
+    apps.sort_by(|a, b| a.label().cmp(b.label()).then_with(|| a.full_name.cmp(&b.full_name)));
+    apps.dedup_by(|a, b| a.full_name == b.full_name);
+    Ok(apps)
+}
+
+const REMOVE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$selected = $env:DOPAMINE_APPS.Split('|')
+$removed = 0
+foreach ($app in Get-AppxPackage) {
+    if ($app.IsFramework -or $app.NonRemovable -or $app.IsResourcePackage) { continue }
+    if ($selected -ccontains $app.PackageFullName) {
+        try {
+            Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
+            $removed++
+        } catch { continue }
+    }
 }
 $removed
 "#;
 
-/// Removes the packages for every user and from the provisioning image so new
-/// accounts do not get them back. Returns how many installed packages were removed.
-pub fn remove(packages: &[&str]) -> io::Result<usize> {
-    if packages.is_empty() {
+pub fn remove(apps: &[App]) -> io::Result<usize> {
+    if apps.is_empty() {
         return Ok(0);
     }
+    let _guard = ChangeGuard::acquire()?;
+    let identities: Vec<_> = apps.iter().map(App::identity).collect();
     let output = run(system_command(r"WindowsPowerShell\v1.0\powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("DOPAMINE_APPS", packages.join("|")))?;
-    Ok(output.lines().last().and_then(|n| n.trim().parse().ok()).unwrap_or(0))
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REMOVE])
+        .env("DOPAMINE_APPS", identities.join("|")))?;
+    let removed = output.trim().parse::<usize>()
+        .map_err(|_| io::Error::other("Windows did not report the app removal result."))?;
+    if removed != apps.len() {
+        return Err(io::Error::other(format!(
+            "Removed {removed} of {} apps. Some changed or were in use.", apps.len()
+        )));
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

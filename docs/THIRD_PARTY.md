@@ -37,7 +37,6 @@ Copyright © 2025–2026 fatDuck (itsfatduck). [Project](https://github.com/itsf
 | [eframe and egui 0.31.1](https://github.com/emilk/egui) | Native application window, UI and animation | MIT or Apache-2.0 |
 | [glow 0.16.0](https://github.com/grovesNL/glow) | OpenGL rendering through eframe | MIT or Apache-2.0 or Zlib |
 | [raw-window-handle 0.6.2](https://github.com/rust-windowing/raw-window-handle) | Access to the native Windows handle | MIT or Apache-2.0 or Zlib |
-| [walkdir 2.5.1](https://github.com/BurntSushi/walkdir) | Directory traversal | MIT or Unlicense |
 | [windows-sys 0.59.0](https://github.com/microsoft/windows-rs) | Win32 registry, filesystem, shell, window and power APIs | MIT or Apache-2.0 |
 
 [Cargo.toml](../Cargo.toml) specifies direct dependencies and features. [Cargo.lock](../Cargo.lock) pins exact package versions and checksums.

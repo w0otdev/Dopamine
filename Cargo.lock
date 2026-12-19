@@ -421,7 +421,6 @@ dependencies = [
  "bytemuck",
  "eframe",
  "raw-window-handle",
- "walkdir",
  "wgpu",
  "windows-sys 0.59.0",
  "winresource",

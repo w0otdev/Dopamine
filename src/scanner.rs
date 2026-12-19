@@ -1,4 +1,12 @@
-use crate::model::{Category, CategoryStats, CleanItem, CleanTarget, DiskSnapshot, WorkerEvent};
+mod browser;
+mod prune;
+mod queue;
+
+use self::prune::PrunePlan;
+use self::queue::WorkQueue;
+use crate::model::{
+    Category, CategoryStats, CleanItem, CleanTarget, ClearSelection, DiskSnapshot, WorkerEvent,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -6,14 +14,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use walkdir::WalkDir;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -37,11 +45,22 @@ use windows_sys::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+};
 
-/// Releases freed heap blocks and trims the process working set back to Windows.
+/// Keep the renderer's pages resident during the foreground completion animation.
+/// A background scan can still return the working set to Windows.
 pub fn trim_working_set() {
     unsafe {
+        let foreground = GetForegroundWindow();
+        let mut owner = 0;
+        if !foreground.is_null() {
+            GetWindowThreadProcessId(foreground, &mut owner);
+        }
+        if owner == std::process::id() {
+            return;
+        }
         let heap = GetProcessHeap();
         if !heap.is_null() {
             HeapCompact(heap, 0);
@@ -54,7 +73,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(30);
 const MIN_DUP_BYTES: u64 = 1_048_576; // 1 MB
 const MIN_INSTALLER_BYTES: u64 = 1_048_576; // 1 MB
 
@@ -219,7 +237,7 @@ pub fn list_fixed_drives() -> Vec<String> {
     drives.into_iter().map(|(_, r)| r).collect()
 }
 
-pub fn query_recycle_bin(root: &str) -> (u64, u64) {
+fn query_recycle_bin(root: &str) -> Option<(u64, u64)> {
     let wide = to_wide_null(root);
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
@@ -227,21 +245,17 @@ pub fn query_recycle_bin(root: &str) -> (u64, u64) {
         i64NumItems: 0,
     };
     let hr = unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) };
-    if hr == 0 {
-        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
-    } else {
-        (0, 0)
-    }
+    (hr == 0).then(|| (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64))
 }
 
-pub fn empty_recycle_bin_api(root: &str) {
+fn empty_recycle_bin_api(root: &str) -> bool {
     let wide = to_wide_null(root);
     unsafe {
         SHEmptyRecycleBinW(
             std::ptr::null_mut(),
             wide.as_ptr(),
             SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-        );
+        ) == 0
     }
 }
 
@@ -303,20 +317,29 @@ pub fn elevated_as_different_user() -> bool {
 /// True when an open handle still resolves to `expected` (a `\\?\` path without NUL).
 /// A folder swapped for a junction after it was listed resolves somewhere else.
 fn handle_resolves_to(handle: HANDLE, expected: &[u16]) -> bool {
-    let mut buf = vec![0u16; 1024];
-    loop {
-        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    thread_local! {
+        static FINAL_PATH: RefCell<Vec<u16>> = RefCell::new(vec![0; 1024]);
+    }
+    FINAL_PATH.with_borrow_mut(|buf| loop {
+        let n = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
         if n == 0 {
             return false;
         }
-        if n < buf.len() {
-            buf.truncate(n);
-            break;
+        if n >= buf.len() {
+            buf.resize(n + 1, 0);
+            continue;
         }
-        buf.resize(n + 1, 0);
-    }
-    let plain = |w: &[u16]| String::from_utf16_lossy(w).trim_start_matches(r"\\?\").to_lowercase();
-    plain(&buf) == plain(expected)
+        let resolved = &buf[..n];
+        if resolved == expected {
+            return true;
+        }
+        let plain = |path: &[u16]| {
+            String::from_utf16_lossy(path).trim_start_matches(r"\\?\").to_lowercase()
+        };
+        return plain(resolved) == plain(expected);
+    })
 }
 
 /// Deletes a file or an empty folder through a handle that does not follow reparse
@@ -365,39 +388,73 @@ fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
     }
 }
 
-/// Sends a duplicate to the Recycle Bin, but only if the copy that is kept still exists
-/// with identical content (the user may have moved or edited it since the scan).
-fn recycle_verified_duplicate(path: &Path, original: &Path) -> bool {
+/// Pin the original against changes while the shell recycles its copy. Read
+/// through the verified handle, never reopen a path after validating it.
+fn open_personal_file(path: &Path, share: u32) -> Option<(File, fs::Metadata)> {
+    if !path.is_absolute() || contains_auth_or_session_path(path) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    let mut wide = Vec::new();
+    build_extended_file_path(path.to_str()?, &mut wide);
+    if !meta.is_file()
+        || is_reparse_or_cloud_only(meta.file_attributes())
+        || !handle_resolves_to(file.as_raw_handle(), &wide[..wide.len() - 1])
+    {
+        return None;
+    }
+    Some((file, meta))
+}
+
+fn recycle_verified_duplicate(
+    path: &Path,
+    original: &Path,
+    bytes: u64,
+    written: u64,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> bool {
     if normalize_key(path) == normalize_key(original) {
         return false;
     }
-    let (Ok(dup), Ok(orig)) = (fs::symlink_metadata(path), fs::symlink_metadata(original)) else {
+    let Some((mut kept, original_meta)) = open_personal_file(original, FILE_SHARE_READ) else {
         return false;
     };
-    if !dup.is_file()
-        || !orig.is_file()
-        || dup.len() != orig.len()
-        || is_reparse_or_cloud_only(dup.file_attributes())
-        || is_reparse_or_cloud_only(orig.file_attributes())
-    {
-        return false;
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    let (Some(a), Some(b)) = (full_file_hash(path, &mut buf), full_file_hash(original, &mut buf)) else {
+    let Some((mut copy, meta)) = open_personal_file(path, FILE_SHARE_READ | FILE_SHARE_DELETE) else {
         return false;
     };
-    if a != b {
+    meta.len() == bytes
+        && original_meta.len() == bytes
+        && meta.last_write_time() == written
+        && same_file_contents(&mut copy, &mut kept, bytes, buf, cancel).unwrap_or(false)
+        && recycle_file(path)
+}
+
+fn recycle_download(path: &Path, bytes: u64, written: u64, user: &Path) -> bool {
+    if path.parent() != Some(user.join("Downloads").as_path()) {
         return false;
     }
-    // shortcut: the shell moves by path after this check, so a swap in that instant is not caught;
-    // duplicates only come from the user's own folders. Switch to a handle-based move if that changes.
+    let Some((_file, meta)) = open_personal_file(path, FILE_SHARE_READ | FILE_SHARE_DELETE) else {
+        return false;
+    };
+    meta.len() == bytes && meta.last_write_time() == written && recycle_file(path)
+}
+
+fn recycle_file(path: &Path) -> bool {
+    // The shell accepts paths, not file handles. Ask Windows to warn if
+    // recycling is impossible. Never retry a failed move as a direct delete.
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     let mut op = SHFILEOPSTRUCTW {
         hwnd: std::ptr::null_mut(),
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: std::ptr::null(),
-        // WANTNUKEWARNING: ask instead of silently erasing files too big for the bin.
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16,
         fAnyOperationsAborted: 0,
         hNameMappings: std::ptr::null_mut(),
@@ -559,67 +616,66 @@ fn is_universal_cache_dirname(name_lower: &str) -> bool {
     )
 }
 
-fn discover_dynamic_caches_under(parent: &Path, out: &mut Vec<PathBuf>) {
-    if !parent.is_dir() {
-        return;
-    }
-    let iter = WalkDir::new(parent)
-        .min_depth(1)
-        .max_depth(6)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if !e.file_type().is_dir() {
-                return false;
+fn discover_dynamic_caches_under(parent: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
+    fn visit(dir: &Path, depth: u8, out: &mut Vec<PathBuf>, cancel: &AtomicBool) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let parent_name = dir.file_name().unwrap_or_default();
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
             }
-            let p = e.path();
-            if let Ok(meta) = fs::symlink_metadata(p) {
-                if is_reparse_or_cloud_only(meta.file_attributes()) {
-                    return false;
-                }
-            } else {
-                return false;
+            // Windows returns the attributes with the directory listing. Filter
+            // files, cloud entries and junctions before constructing a path.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
+                continue;
             }
-            let name_lower = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if contains_auth_or_session_path(p) {
-                return false;
-            }
-            if e.depth() == 2 && name_lower == "windows" {
-                if p.parent()
-                    .and_then(|pr| pr.file_name())
-                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("microsoft"))
-                    .unwrap_or(false)
-                {
-                    return false;
-                }
-            }
-            if name_lower == "sccache" {
-                return false;
-            }
-            if is_universal_cache_dirname(&name_lower)
-                || (e.depth() == 1 && name_lower.ends_with("-updater"))
-                || (name_lower == "reports"
-                    && p.parent()
-                        .and_then(|pr| pr.file_name())
-                        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("crashpad"))
-                        .unwrap_or(false))
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let name = name.to_ascii_lowercase();
+            // Each ancestor has already passed this check before descent.
+            if is_auth_or_session_segment_bytes(name.as_bytes())
+                || name == "sccache"
+                || (depth == 2 && name == "windows" && parent_name.eq_ignore_ascii_case("microsoft"))
             {
-                out.push(p.to_path_buf());
-                return false;
+                continue;
             }
-            true
-        });
+            if is_universal_cache_dirname(&name)
+                || (depth == 1 && name.ends_with("-updater"))
+                || (name == "reports" && parent_name.eq_ignore_ascii_case("crashpad"))
+            {
+                out.push(entry.path());
+            } else if depth < 6 {
+                visit(&entry.path(), depth + 1, out, cancel);
+            }
+        }
+    }
 
-    for _ in iter {}
+    let mut out = Vec::new();
+    if !contains_auth_or_session_path(parent)
+        && fs::symlink_metadata(parent)
+            .is_ok_and(|meta| meta.is_dir() && !is_reparse_or_cloud_only(meta.file_attributes()))
+    {
+        visit(parent, 1, &mut out, cancel);
+    }
+    out
 }
 
 fn is_file_in_use(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    match OpenOptions::new().read(true).write(true).share_mode(0).open(path) {
-        Ok(_) => false,
-        Err(e) => matches!(e.raw_os_error(), Some(32 | 33)),
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_reparse_or_cloud_only(meta.file_attributes()) => {
+            // An exclusive read detects an existing writer. An inaccessible
+            // lock also means we cannot establish that the profile is idle.
+            OpenOptions::new().read(true).share_mode(0).open(path).is_err()
+        }
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -653,32 +709,36 @@ pub fn is_browser_cache_in_use(cache_dir: &Path) -> bool {
 }
 
 fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>) -> Vec<PathBuf> {
-    candidates.retain(|p| {
-        p.is_dir()
-            && !contains_auth_or_session_path(p)
-            && !is_browser_cache_in_use(p)
-            && fs::symlink_metadata(p)
-                .map(|m| !is_reparse_or_cloud_only(m.file_attributes()))
-                .unwrap_or(false)
-    });
     candidates.sort_by_key(|p| p.as_os_str().len());
     let mut claimed = HashSet::new();
     let mut out = Vec::new();
-    for p in candidates {
-        let key = normalize_key(&p);
-        if !has_claimed_or_excluded(&key, &claimed) {
+    for path in candidates {
+        let key = normalize_key(&path);
+        if has_claimed_or_excluded(&key, &claimed) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir()
+            && !is_reparse_or_cloud_only(meta.file_attributes())
+            && !contains_auth_or_session_path(&path)
+            && !is_browser_cache_in_use(&path)
+        {
             claimed.insert(key);
-            out.push(p);
+            out.push(path);
         }
     }
     out
 }
 
-pub fn discover_safe_cache_roots(
+fn discover_safe_cache_roots(
     user_profile: &Path,
     local_appdata: &Path,
     appdata: &Path,
     drive_root: &str,
+    deep_mode: bool,
+    cancel: &AtomicBool,
 ) -> Vec<PathBuf> {
     let mut candidates = vec![
         local_appdata.join("Temp"),
@@ -752,20 +812,38 @@ pub fn discover_safe_cache_roots(
         }
     }
 
-    discover_dynamic_caches_under(local_appdata, &mut candidates);
-    discover_dynamic_caches_under(appdata, &mut candidates);
-
-    finalize_non_nested_roots(candidates)
+    std::thread::scope(|scope| {
+        let roaming = scope.spawn(|| discover_dynamic_caches_under(appdata, cancel));
+        candidates.extend(discover_dynamic_caches_under(local_appdata, cancel));
+        candidates.extend(roaming.join().unwrap());
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    if deep_mode {
+        candidates.extend(deep_cache_candidates(local_appdata, appdata, drive_root));
+    }
+    let mut roots = Vec::new();
+    for root in finalize_non_nested_roots(candidates) {
+        let stores = browser::stores(&root, user_profile);
+        if stores.is_empty() {
+            roots.push(root);
+            continue;
+        }
+        for name in stores {
+            let store = root.join(name);
+            if browser::available(&store, user_profile) && !is_browser_cache_in_use(&store) {
+                roots.push(store);
+            }
+        }
+    }
+    roots
 }
 
 pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
     let packages = local_appdata.join("Packages");
-    if !packages.is_dir() {
-        return Vec::new();
-    }
-    if fs::symlink_metadata(&packages)
-        .map(|m| is_reparse_or_cloud_only(m.file_attributes()))
-        .unwrap_or(true)
+    if !fs::symlink_metadata(&packages)
+        .is_ok_and(|m| m.is_dir() && !is_reparse_or_cloud_only(m.file_attributes()))
     {
         return Vec::new();
     }
@@ -774,13 +852,13 @@ pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
         return out;
     };
     for entry in entries.flatten() {
-        let pkg = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&pkg) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_dir() {
             continue;
         }
+        let pkg = entry.path();
         for sub in [
             pkg.join("TempState"),
             pkg.join("AC").join("Temp"),
@@ -796,33 +874,32 @@ pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
 
 pub fn discover_windows_shell_caches(local_appdata: &Path) -> Vec<(PathBuf, u64)> {
     let explorer = local_appdata.join("Microsoft").join("Windows").join("Explorer");
-    if !explorer.is_dir() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&explorer) else {
         return out;
     };
     for entry in entries.flatten() {
-        let fp = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&fp) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_file() || meta.len() == 0 {
             continue;
         }
         let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if (lower.starts_with("thumbcache_") || lower.starts_with("iconcache_"))
-            && lower.ends_with(".db")
-            && !contains_auth_or_session_path(&fp)
+        if !lower.ends_with(".db")
+            || !(lower.starts_with("thumbcache_") || lower.starts_with("iconcache_"))
         {
+            continue;
+        }
+        let fp = entry.path();
+        if !contains_auth_or_session_path(&fp) {
             out.push((fp, meta.len()));
         }
     }
     out
 }
 
-pub fn discover_deep_cache_roots(
+fn deep_cache_candidates(
     local_appdata: &Path,
     appdata: &Path,
     drive_root: &str,
@@ -864,10 +941,10 @@ pub fn discover_deep_cache_roots(
     }
 
     candidates.extend(discover_uwp_package_caches(local_appdata));
-    finalize_non_nested_roots(candidates)
+    candidates
 }
 
-pub fn discover_deep_dev_cache_roots(user_profile: &Path, local_appdata: &Path) -> Vec<PathBuf> {
+fn deep_dev_cache_candidates(user_profile: &Path, local_appdata: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![
         local_appdata.join("Android").join("Sdk").join(".temp"),
         user_profile.join(".android").join("cache"),
@@ -899,7 +976,7 @@ pub fn discover_deep_dev_cache_roots(user_profile: &Path, local_appdata: &Path) 
         }
     }
 
-    finalize_non_nested_roots(candidates)
+    candidates
 }
 
 pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathBuf, u64)> {
@@ -908,37 +985,36 @@ pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathB
         return out;
     };
     for entry in app_dirs.flatten() {
-        let app_dir = entry.path();
-        if !app_dir.is_dir() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
             continue;
         }
-        let packages_dir = app_dir.join("packages");
-        if !packages_dir.is_dir() {
+        let packages_dir = entry.path().join("packages");
+        if !fs::symlink_metadata(&packages_dir)
+            .is_ok_and(|m| m.is_dir() && !is_reparse_or_cloud_only(m.file_attributes()))
+        {
             continue;
-        }
-        if let Ok(m) = fs::symlink_metadata(&packages_dir) {
-            if is_reparse_or_cloud_only(m.file_attributes()) {
-                continue;
-            }
         }
         let app_name = entry.file_name().to_string_lossy().into_owned();
         let Ok(pkg_entries) = fs::read_dir(&packages_dir) else {
             continue;
         };
         for f in pkg_entries.flatten() {
-            let fp = f.path();
-            let Ok(meta) = fs::symlink_metadata(&fp) else {
+            let Ok(meta) = f.metadata() else {
                 continue;
             };
-            if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_file() {
+            if is_reparse_or_cloud_only(meta.file_attributes()) || !meta.is_file() || meta.len() == 0 {
                 continue;
             }
+            let fp = f.path();
             let is_nupkg = fp
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("nupkg"))
                 .unwrap_or(false);
-            if is_nupkg && meta.len() > 0 && !contains_auth_or_session_path(&fp) {
+            if is_nupkg && !contains_auth_or_session_path(&fp) {
                 out.push((app_name.clone(), fp, meta.len()));
             }
         }
@@ -946,12 +1022,13 @@ pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathB
     out
 }
 
-pub fn discover_clearable_dev_cache_roots(
+fn discover_clearable_dev_cache_roots(
     user_profile: &Path,
     local_appdata: &Path,
     appdata: &Path,
+    deep_mode: bool,
 ) -> Vec<PathBuf> {
-    let candidates = vec![
+    let mut candidates = vec![
         local_appdata.join("Mozilla").join("sccache"),
         user_profile.join(".cargo").join("registry").join("cache"),
         user_profile.join(".cargo").join("registry").join("src"),
@@ -1000,6 +1077,9 @@ pub fn discover_clearable_dev_cache_roots(
         user_profile.join(".claude").join("debug"),
         user_profile.join(".claude").join("cache"),
     ];
+    if deep_mode {
+        candidates.extend(deep_dev_cache_candidates(user_profile, local_appdata));
+    }
     finalize_non_nested_roots(candidates)
 }
 
@@ -1384,6 +1464,7 @@ pub fn is_verified_build_subdir(name_lower: &str, markers: u8) -> bool {
 const DIR_FLAG_COLLECT_DUPS: u8 = 1 << 0;
 const DIR_FLAG_IN_DOWNLOADS: u8 = 1 << 1;
 const DIR_FLAG_DETECT_BUILD_DIRS: u8 = 1 << 2;
+const DIR_FLAG_CHECK_CLAIMS: u8 = 1 << 3;
 
 #[inline]
 fn pack_dir_flags(collect_dups: bool, in_downloads: bool, detect_build_dirs: bool) -> u8 {
@@ -1438,6 +1519,41 @@ impl DirTask {
         (self.flags & DIR_FLAG_DETECT_BUILD_DIRS) != 0
     }
 
+    fn child(
+        &self,
+        name: &[u16],
+        path: &str,
+        shared: &ScanShared,
+        key: &mut String,
+    ) -> Option<Self> {
+        // Only the Downloads root can offer installers.
+        let mut flags = self.flags & !DIR_FLAG_IN_DOWNLOADS;
+        if flags & DIR_FLAG_CHECK_CLAIMS != 0 {
+            normalize_str_key_into(path, key);
+            if shared.dir_exclusions.contains(key) {
+                return None;
+            }
+            if !shared.claim_ancestors.contains(key) {
+                flags &= !DIR_FLAG_CHECK_CLAIMS;
+            }
+        }
+        let mut fixed_cat = self.fixed_cat;
+        if fixed_cat.is_none() && is_dev_dir_name_u16(name) {
+            fixed_cat = Some(Category::Developer);
+            flags &= !(DIR_FLAG_DETECT_BUILD_DIRS | DIR_FLAG_COLLECT_DUPS);
+        }
+        Some(Self {
+            path: Box::from(path),
+            dynamic_clean_bytes: self.dynamic_clean_bytes.clone(),
+            top_bucket: self.top_bucket,
+            clean_bucket: self.clean_bucket,
+            fixed_cat,
+            clearable_cat: self.clearable_cat,
+            bucket_cat: self.bucket_cat,
+            flags,
+        })
+    }
+
     #[inline]
     fn top_bucket_idx(&self) -> Option<usize> {
         self.top_bucket.map(|n| (n.get() - 1) as usize)
@@ -1447,12 +1563,6 @@ impl DirTask {
     fn clean_bucket_idx(&self) -> Option<usize> {
         self.clean_bucket.map(|n| (n.get() - 1) as usize)
     }
-}
-
-struct WorkQueue {
-    tasks: Vec<DirTask>,
-    active: usize,
-    done: bool,
 }
 
 struct TopBucket {
@@ -1478,16 +1588,15 @@ struct DynamicCleanBucket {
 struct ScanShared {
     cat_bytes: [AtomicU64; 9],
     cat_counts: [AtomicU64; 9],
-    clearable_by_cat: [AtomicU64; 9],
     top_buckets: Vec<TopBucket>,
     clean_buckets: Vec<CleanBucket>,
     dynamic_clean_buckets: Mutex<Vec<DynamicCleanBucket>>,
     claimed_files: HashSet<String>,
     dup_candidates: Mutex<Vec<(u64, String, Category)>>,
-    installer_files: Mutex<Vec<(u64, String)>>,
+    installer_files: Mutex<Vec<(u64, u64, String)>>,
     dir_exclusions: HashSet<String>,
-    queue: Mutex<WorkQueue>,
-    cv: Condvar,
+    claim_ancestors: HashSet<String>,
+    queue: WorkQueue<DirTask>,
     latest_dir: Mutex<String>,
     last_path_ms: AtomicU64,
     start: Instant,
@@ -1496,24 +1605,18 @@ struct ScanShared {
 
 struct Scratch {
     pattern: Vec<u16>,
-    child_name: String,
     child_path: String,
     key: String,
-    sub_tasks: Vec<DirTask>,
-    sub_names_lower: Vec<String>,
     local_dups: Vec<(u64, String, Category)>,
-    local_installers: Vec<(u64, String)>,
+    local_installers: Vec<(u64, u64, String)>,
 }
 
 impl Scratch {
     fn new() -> Self {
         Self {
             pattern: Vec::with_capacity(512),
-            child_name: String::with_capacity(128),
             child_path: String::with_capacity(512),
             key: String::with_capacity(512),
-            sub_tasks: Vec::with_capacity(64),
-            sub_names_lower: Vec::with_capacity(64),
             local_dups: Vec::with_capacity(32),
             local_installers: Vec::with_capacity(16),
         }
@@ -1524,10 +1627,6 @@ impl Scratch {
             self.pattern.clear();
             self.pattern.shrink_to(512);
         }
-        if self.child_name.capacity() > 1024 {
-            self.child_name.clear();
-            self.child_name.shrink_to(128);
-        }
         if self.child_path.capacity() > 2048 {
             self.child_path.clear();
             self.child_path.shrink_to(512);
@@ -1535,10 +1634,6 @@ impl Scratch {
         if self.key.capacity() > 2048 {
             self.key.clear();
             self.key.shrink_to(512);
-        }
-        if self.sub_names_lower.capacity() > 256 {
-            self.sub_names_lower.clear();
-            self.sub_names_lower.shrink_to(64);
         }
         if self.local_dups.capacity() > 128 {
             self.local_dups.clear();
@@ -1551,8 +1646,79 @@ impl Scratch {
     }
 }
 
-thread_local! {
-    static TLS_SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+fn entry_name(data: &WIN32_FIND_DATAW) -> &[u16] {
+    let name = &data.cFileName;
+    &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]
+}
+
+fn is_dot_entry(name: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    matches!(name, [DOT] | [DOT, DOT])
+}
+
+// A lossy conversion could redirect an operation to a different sibling
+// whose name actually contains the replacement character.
+fn set_child_name(path: &mut String, prefix_len: usize, name: &[u16]) -> bool {
+    path.truncate(prefix_len);
+    for decoded in char::decode_utf16(name.iter().copied()) {
+        let Ok(ch) = decoded else {
+            return false;
+        };
+        path.push(ch);
+    }
+    true
+}
+
+fn promote_build_dirs(
+    dir: &str,
+    markers: u8,
+    children: &mut [DirTask],
+    name: &mut String,
+    shared: &ScanShared,
+) {
+    if children.is_empty() || markers & MARKER_ASAR != 0 {
+        return;
+    }
+    let parent = Path::new(dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let mut promoted = Vec::new();
+    for child in children {
+        // Each child path starts with the same directory and one separator.
+        name.clear();
+        name.push_str(&child.path[dir.len() + 1..]);
+        name.make_ascii_lowercase();
+        if !is_verified_build_subdir(name, markers) {
+            continue;
+        }
+        if promoted.is_empty() && is_app_bundle_path(dir) {
+            return;
+        }
+        let bytes = Arc::new(AtomicU64::new(0));
+        let label = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}\\{name}")
+        };
+        promoted.push(DynamicCleanBucket {
+            category: Category::Developer,
+            path: PathBuf::from(&*child.path),
+            label,
+            bytes: bytes.clone(),
+        });
+        child.fixed_cat = Some(Category::Developer);
+        child.clearable_cat = Some(Category::Developer);
+        child.flags &= !(DIR_FLAG_DETECT_BUILD_DIRS | DIR_FLAG_COLLECT_DUPS | DIR_FLAG_IN_DOWNLOADS);
+        child.top_bucket = None;
+        child.bucket_cat = None;
+        child.dynamic_clean_bytes = Some(bytes);
+    }
+    if !promoted.is_empty() {
+        if let Ok(mut guard) = shared.dynamic_clean_buckets.lock() {
+            guard.extend(promoted);
+        }
+    }
 }
 
 fn scan_single_dir(
@@ -1560,6 +1726,7 @@ fn scan_single_dir(
     shared: &ScanShared,
     cancel: &AtomicBool,
     scratch: &mut Scratch,
+    sub_tasks: &mut Vec<DirTask>,
 ) {
     let dir_trimmed = task.path.trim_end_matches(['\\', '/']);
     build_extended_search_pattern(dir_trimmed, &mut scratch.pattern);
@@ -1582,16 +1749,16 @@ fn scan_single_dir(
 
     let mut local_bytes = [0u64; 9];
     let mut local_counts = [0u64; 9];
-    let mut local_clearable = [0u64; 9];
-    let mut local_top_bytes: u64 = 0;
-    let mut local_clean_bytes: u64 = 0;
-    let mut local_dyn_bytes: u64 = 0;
-    let mut dir_markers: u8 = 0;
+    let mut dir_markers = 0;
     let track_markers = task.detect_build_dirs();
     let collect_dups = task.collect_dups();
     let in_downloads = task.in_downloads();
-    scratch.sub_tasks.clear();
-    scratch.sub_names_lower.clear();
+    let check_files = task.flags & DIR_FLAG_CHECK_CLAIMS != 0 && !shared.claimed_files.is_empty();
+    let need_file_name = track_markers || check_files || task.fixed_cat.is_none();
+    scratch.child_path.clear();
+    scratch.child_path.push_str(dir_trimmed);
+    scratch.child_path.push('\\');
+    let prefix_len = scratch.child_path.len();
     scratch.local_dups.clear();
     scratch.local_installers.clear();
 
@@ -1600,135 +1767,58 @@ fn scan_single_dir(
             break;
         }
         let attrs = find_data.dwFileAttributes;
-        let name_len = find_data
-            .cFileName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(find_data.cFileName.len());
-        let name_u16 = &find_data.cFileName[..name_len];
-
-        let is_dot = (name_len == 1 && name_u16[0] == b'.' as u16)
-            || (name_len == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
-
-        if !is_dot && !is_reparse_or_cloud_only(attrs) {
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                scratch.child_name.clear();
-                for c in std::char::decode_utf16(name_u16.iter().copied()) {
-                    scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
-                }
-                scratch.child_path.clear();
-                scratch.child_path.push_str(dir_trimmed);
-                scratch.child_path.push('\\');
-                scratch.child_path.push_str(&scratch.child_name);
-
-                normalize_str_key_into(&scratch.child_path, &mut scratch.key);
-                if !shared.dir_exclusions.contains(&scratch.key) {
-                    let is_dev_sub = task.fixed_cat.is_none() && is_dev_dir_name_u16(name_u16);
-                    let next_fixed = if task.fixed_cat.is_some() {
-                        task.fixed_cat
-                    } else if is_dev_sub {
-                        Some(Category::Developer)
-                    } else {
-                        None
-                    };
-                    if track_markers {
-                        scratch
-                            .sub_names_lower
-                            .push(scratch.child_name.to_ascii_lowercase());
+        if !is_reparse_or_cloud_only(attrs) {
+            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                let name = entry_name(&find_data);
+                if !is_dot_entry(name) && set_child_name(&mut scratch.child_path, prefix_len, name) {
+                    if let Some(child) =
+                        task.child(name, &scratch.child_path, shared, &mut scratch.key)
+                    {
+                        sub_tasks.push(child);
                     }
-                    scratch.sub_tasks.push(DirTask {
-                        path: Box::from(scratch.child_path.as_str()),
-                        dynamic_clean_bytes: task.dynamic_clean_bytes.clone(),
-                        top_bucket: task.top_bucket,
-                        clean_bucket: task.clean_bucket,
-                        fixed_cat: next_fixed,
-                        clearable_cat: task.clearable_cat,
-                        bucket_cat: task.bucket_cat,
-                        flags: pack_dir_flags(
-                            collect_dups && !is_dev_sub,
-                            // Installers are only offered from the Downloads root, never subfolders.
-                            false,
-                            track_markers && !is_dev_sub,
-                        ),
-                    });
                 }
             } else {
+                let len = ((find_data.nFileSizeHigh as u64) << 32) | find_data.nFileSizeLow as u64;
+                let candidate = collect_dups && len >= MIN_DUP_BYTES;
+                // Most AppData, system and toolchain files need only the size from Win32.
+                let name = if need_file_name || candidate {
+                    entry_name(&find_data)
+                } else {
+                    &[]
+                };
                 if track_markers {
-                    update_dir_markers_u16(name_u16, &mut dir_markers);
+                    update_dir_markers_u16(name, &mut dir_markers);
                 }
 
-                let mut skip_claimed = false;
-                if !shared.claimed_files.is_empty()
-                    && (ends_with_ignore_ascii_case_u16(name_u16, b".nupkg")
-                        || ends_with_ignore_ascii_case_u16(name_u16, b".db")
-                        || ends_with_ignore_ascii_case_u16(name_u16, b".dmp"))
-                {
-                    scratch.child_name.clear();
-                    for c in std::char::decode_utf16(name_u16.iter().copied()) {
-                        scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
-                    }
-                    scratch.child_path.clear();
-                    scratch.child_path.push_str(dir_trimmed);
-                    scratch.child_path.push('\\');
-                    scratch.child_path.push_str(&scratch.child_name);
-                    normalize_str_key_into(&scratch.child_path, &mut scratch.key);
-                    if shared.claimed_files.contains(&scratch.key) {
-                        skip_claimed = true;
-                    }
-                }
+                let claimed = check_files
+                    && (ends_with_ignore_ascii_case_u16(name, b".nupkg")
+                        || ends_with_ignore_ascii_case_u16(name, b".db")
+                        || ends_with_ignore_ascii_case_u16(name, b".dmp"))
+                    && set_child_name(&mut scratch.child_path, prefix_len, name)
+                    && {
+                        normalize_str_key_into(&scratch.child_path, &mut scratch.key);
+                        shared.claimed_files.contains(&scratch.key)
+                    };
 
-                if !skip_claimed {
-                    let len =
-                        ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
-                    let (cat, is_dl_installer) = if let Some(c) = task.fixed_cat {
-                        (c, false)
-                    } else {
-                        classify_file_u16(name_u16, len, in_downloads)
+                if !claimed {
+                    let (cat, installer) = match task.fixed_cat {
+                        Some(cat) => (cat, false),
+                        None => classify_file_u16(name, len, in_downloads),
                     };
                     let idx = cat.index();
                     local_bytes[idx] = local_bytes[idx].saturating_add(len);
                     local_counts[idx] = local_counts[idx].saturating_add(1);
-                    if let Some(cc) = task.clearable_cat {
-                        local_clearable[cc.index()] =
-                            local_clearable[cc.index()].saturating_add(len);
-                    }
-                    if is_dl_installer {
-                        local_clearable[Category::Installers.index()] =
-                            local_clearable[Category::Installers.index()].saturating_add(len);
-                    }
-                    if task.bucket_cat == Some(cat) {
-                        local_top_bytes = local_top_bytes.saturating_add(len);
-                    }
-                    if task.clean_bucket.is_some() {
-                        local_clean_bytes = local_clean_bytes.saturating_add(len);
-                    }
-                    if task.dynamic_clean_bytes.is_some() {
-                        local_dyn_bytes = local_dyn_bytes.saturating_add(len);
-                    }
-                    if is_dl_installer || (collect_dups && len >= MIN_DUP_BYTES) {
-                        scratch.child_name.clear();
-                        for c in std::char::decode_utf16(name_u16.iter().copied()) {
-                            scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
-                        }
-                        scratch.child_path.clear();
-                        scratch.child_path.push_str(dir_trimmed);
-                        scratch.child_path.push('\\');
-                        scratch.child_path.push_str(&scratch.child_name);
-                        if is_dl_installer {
-                            scratch
-                                .local_installers
-                                .push((len, scratch.child_path.clone()));
-                        // Duplicate dll/exe/source files are usually vendored per project; never offer them.
-                        } else if collect_dups
-                            && len >= MIN_DUP_BYTES
-                            && !matches!(
-                                cat,
-                                Category::Apps | Category::Developer | Category::SystemData
-                            )
-                        {
-                            scratch
-                                .local_dups
-                                .push((len, scratch.child_path.clone(), cat));
+
+                    // Vendored apps and source files are never duplicate candidates.
+                    let duplicate = candidate
+                        && !matches!(cat, Category::Apps | Category::Developer | Category::SystemData);
+                    if (installer || duplicate) && set_child_name(&mut scratch.child_path, prefix_len, name) {
+                        if installer {
+                            let written = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                                | find_data.ftLastWriteTime.dwLowDateTime as u64;
+                            scratch.local_installers.push((len, written, scratch.child_path.clone()));
+                        } else {
+                            scratch.local_dups.push((len, scratch.child_path.clone(), cat));
                         }
                     }
                 }
@@ -1740,44 +1830,11 @@ fn scan_single_dir(
         }
     }
 
-    if track_markers && (dir_markers & MARKER_ASAR) == 0 && !is_app_bundle_path(dir_trimmed) {
-        let parent_name = Path::new(dir_trimmed)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut promoted: Vec<DynamicCleanBucket> = Vec::new();
-        for (sub_task, sub_lower) in scratch
-            .sub_tasks
-            .iter_mut()
-            .zip(scratch.sub_names_lower.iter())
-        {
-            if is_verified_build_subdir(sub_lower, dir_markers) {
-                let bytes = Arc::new(AtomicU64::new(0));
-                let label = if parent_name.is_empty() {
-                    sub_lower.clone()
-                } else {
-                    format!("{parent_name}\\{sub_lower}")
-                };
-                promoted.push(DynamicCleanBucket {
-                    category: Category::Developer,
-                    path: PathBuf::from(&*sub_task.path),
-                    label,
-                    bytes: bytes.clone(),
-                });
-                sub_task.fixed_cat = Some(Category::Developer);
-                sub_task.clearable_cat = Some(Category::Developer);
-                sub_task.flags &=
-                    !(DIR_FLAG_DETECT_BUILD_DIRS | DIR_FLAG_COLLECT_DUPS | DIR_FLAG_IN_DOWNLOADS);
-                sub_task.top_bucket = None;
-                sub_task.bucket_cat = None;
-                sub_task.dynamic_clean_bytes = Some(bytes);
-            }
-        }
-        if !promoted.is_empty() {
-            if let Ok(mut guard) = shared.dynamic_clean_buckets.lock() {
-                guard.extend(promoted);
-            }
-        }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if track_markers {
+        promote_build_dirs(dir_trimmed, dir_markers, sub_tasks, &mut scratch.key, shared);
     }
 
     for i in 0..9 {
@@ -1787,27 +1844,25 @@ fn scan_single_dir(
         if local_counts[i] > 0 {
             shared.cat_counts[i].fetch_add(local_counts[i], Ordering::Relaxed);
         }
-        if local_clearable[i] > 0 {
-            shared.clearable_by_cat[i].fetch_add(local_clearable[i], Ordering::Relaxed);
+    }
+    if let (Some(bucket_idx), Some(cat)) = (task.top_bucket_idx(), task.bucket_cat) {
+        let bytes = local_bytes[cat.index()];
+        if bytes > 0 {
+            shared.top_buckets[bucket_idx].bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
-    if let Some(bucket_idx) = task.top_bucket_idx() {
-        if local_top_bytes > 0 {
-            shared.top_buckets[bucket_idx]
-                .bytes
-                .fetch_add(local_top_bytes, Ordering::Relaxed);
-        }
-    }
-    if let Some(cb_idx) = task.clean_bucket_idx() {
-        if local_clean_bytes > 0 {
-            shared.clean_buckets[cb_idx]
-                .bytes
-                .fetch_add(local_clean_bytes, Ordering::Relaxed);
-        }
-    }
-    if let Some(ref dyn_bytes) = task.dynamic_clean_bytes {
-        if local_dyn_bytes > 0 {
-            dyn_bytes.fetch_add(local_dyn_bytes, Ordering::Relaxed);
+
+    // Cache and build targets own all bytes below their root. The UI totals
+    // come from the finalized targets, so there is no second shared counter.
+    if task.clearable_cat.is_some() {
+        let bytes = local_bytes.into_iter().fold(0u64, u64::saturating_add);
+        if bytes > 0 {
+            if let Some(idx) = task.clean_bucket_idx() {
+                shared.clean_buckets[idx].bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            if let Some(dynamic) = &task.dynamic_clean_bytes {
+                dynamic.fetch_add(bytes, Ordering::Relaxed);
+            }
         }
     }
     if !scratch.local_dups.is_empty() {
@@ -1858,126 +1913,203 @@ fn fnv1a_128_step(mut hash: u128, data: &[u8]) -> u128 {
     hash
 }
 
-fn quick_head_tail_hash(path: &Path, len: u64, buf: &mut [u8]) -> Option<u128> {
-    let mut f = File::open(path).ok()?;
-    let quick_buf = &mut buf[..16 * 1024];
-    let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D ^ (len as u128);
-    let n1 = f.read(quick_buf).ok()?;
-    h = fnv1a_128_step(h, &quick_buf[..n1]);
-    if len > quick_buf.len() as u64 {
-        let seek_pos = len.saturating_sub(quick_buf.len() as u64);
-        f.seek(SeekFrom::Start(seek_pos)).ok()?;
-        let n2 = f.read(quick_buf).ok()?;
-        h = fnv1a_128_step(h, &quick_buf[..n2]);
+const DUP_BUFFER_BYTES: usize = 256 * 1024;
+const SAMPLE_BYTES: usize = 4096;
+
+fn quick_head_tail_hash(path: &str, len: u64, buf: &mut [u8]) -> Option<u128> {
+    let (mut file, _) = open_duplicate_candidate(path, len)?;
+    let sample = &mut buf[..SAMPLE_BYTES.min(len as usize)];
+    let mut hash = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D ^ u128::from(len);
+    file.read_exact(sample).ok()?;
+    hash = fnv1a_128_step(hash, sample);
+    if len > sample.len() as u64 {
+        file.seek(SeekFrom::Start(len - sample.len() as u64)).ok()?;
+        file.read_exact(sample).ok()?;
+        hash = fnv1a_128_step(hash, sample);
     }
-    Some(h)
+    Some(hash)
 }
 
-fn full_file_hash(path: &Path, buf: &mut [u8]) -> Option<u128> {
-    let mut f = File::open(path).ok()?;
+/// Compare the entire pair, stopping on the first mismatch. Both streams must
+/// end at the expected length, including when a file changes during the read.
+fn same_file_contents(
+    a: &mut File,
+    b: &mut File,
+    len: u64,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> std::io::Result<bool> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let (left, right) = buf.split_at_mut(buf.len() / 2);
+    let mut remaining = len;
+    // Same-sized pairs are common. Compare their first page directly and only
+    // seek to the tail if it matches. A matching pair reads each byte once.
+    let sampled = left.len() >= SAMPLE_BYTES && len > (2 * left.len()) as u64;
+    if sampled {
+        a.read_exact(&mut left[..SAMPLE_BYTES])?;
+        b.read_exact(&mut right[..SAMPLE_BYTES])?;
+        if left[..SAMPLE_BYTES] != right[..SAMPLE_BYTES] {
+            return Ok(false);
+        }
+        let tail = SeekFrom::Start(len - SAMPLE_BYTES as u64);
+        a.seek(tail)?;
+        b.seek(tail)?;
+        a.read_exact(&mut left[..SAMPLE_BYTES])?;
+        b.read_exact(&mut right[..SAMPLE_BYTES])?;
+        if left[..SAMPLE_BYTES] != right[..SAMPLE_BYTES]
+            || a.read(&mut left[..1])? != 0
+            || b.read(&mut right[..1])? != 0
+        {
+            return Ok(false);
+        }
+        a.seek(SeekFrom::Start(SAMPLE_BYTES as u64))?;
+        b.seek(SeekFrom::Start(SAMPLE_BYTES as u64))?;
+        remaining -= (2 * SAMPLE_BYTES) as u64;
+    }
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = remaining.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok((sampled || (a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0))
+        && !cancel.load(Ordering::Relaxed))
+}
+
+fn full_file_hash(file: &mut File, buf: &mut [u8], cancel: &AtomicBool) -> Option<u128> {
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
-    loop {
-        let n = f.read(buf).ok()?;
+    while !cancel.load(Ordering::Relaxed) {
+        let n = file.read(buf).ok()?;
         if n == 0 {
-            break;
+            return Some(h);
         }
         h = fnv1a_128_step(h, &buf[..n]);
     }
-    Some(h)
+    None
 }
 
-/// 3-stage duplicate file finder (exact size -> 32KB head+tail hash -> full 128-bit hash).
-/// Keeps the oldest original copy untouched and emits only extra copies.
-pub fn find_duplicate_files(mut candidates: Vec<(u64, String, Category)>) -> Vec<CleanItem> {
-    if candidates.len() < 2 {
+fn open_duplicate_candidate(path: &str, len: u64) -> Option<(File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.len() == len && !is_reparse_or_cloud_only(meta.file_attributes()))
+        .then(|| (file, meta.last_write_time()))
+}
+
+/// Group by size and sampled ends. Compare pairs directly, and hash larger
+/// groups once per file to avoid pairwise reads. Keep the oldest original.
+fn find_duplicate_files(
+    mut candidates: Vec<(u64, String, Category)>,
+    cancel: &AtomicBool,
+) -> Vec<CleanItem> {
+    if candidates.len() < 2 || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
     candidates.sort_unstable_by_key(|c| c.0);
 
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut quick_stage: Vec<(u128, usize)> = Vec::new();
-    let mut full_stage: Vec<(u128, u64, usize)> = Vec::new();
+    let mut buf = vec![0u8; DUP_BUFFER_BYTES];
+    let mut quick_stage = Vec::new();
+    let mut full_stage = Vec::new();
     let mut items = Vec::new();
 
-    let mut s_start = 0;
-    while s_start < candidates.len() {
-        let len = candidates[s_start].0;
-        let mut s_end = s_start + 1;
-        while s_end < candidates.len() && candidates[s_end].0 == len {
-            s_end += 1;
+    for group in candidates.chunk_by_mut(|a, b| a.0 == b.0) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
         }
-        if s_end - s_start < 2 {
-            s_start = s_end;
+        if group.len() < 2 {
             continue;
         }
-
+        let len = group[0].0;
         quick_stage.clear();
-        for (idx, candidate) in candidates.iter().enumerate().take(s_end).skip(s_start) {
-            if let Some(qh) = quick_head_tail_hash(Path::new(&candidate.1), len, &mut buf) {
-                quick_stage.push((qh, idx));
-            }
-        }
-        if quick_stage.len() >= 2 {
-            quick_stage.sort_unstable_by_key(|q| q.0);
-            let mut q_start = 0;
-            while q_start < quick_stage.len() {
-                let qh = quick_stage[q_start].0;
-                let mut q_end = q_start + 1;
-                while q_end < quick_stage.len() && quick_stage[q_end].0 == qh {
-                    q_end += 1;
+        if group.len() == 2 {
+            // No hash table or second pair of opens for a two-file size bucket.
+            quick_stage.extend([(0, 0), (0, 1)]);
+        } else {
+            for (idx, candidate) in group.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
                 }
-                if q_end - q_start >= 2 {
-                    full_stage.clear();
-                    for &(_, idx) in &quick_stage[q_start..q_end] {
-                        let p = Path::new(&candidates[idx].1);
-                        if let Some(fh) = full_file_hash(p, &mut buf) {
-                            let mtime = fs::metadata(p)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(u64::MAX);
-                            full_stage.push((fh, mtime, idx));
-                        }
+                if let Some(hash) = quick_head_tail_hash(&candidate.1, len, &mut buf) {
+                    quick_stage.push((hash, idx));
+                }
+            }
+            quick_stage.sort_unstable_by_key(|entry| entry.0);
+        }
+        for matching in quick_stage.chunk_by(|a, b| a.0 == b.0) {
+            if matching.len() < 2 {
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            full_stage.clear();
+            if let &[(_, first), (_, second)] = matching {
+                let Some((mut a, time_a)) = open_duplicate_candidate(&group[first].1, len) else {
+                    continue;
+                };
+                let Some((mut b, time_b)) = open_duplicate_candidate(&group[second].1, len) else {
+                    continue;
+                };
+                if !same_file_contents(&mut a, &mut b, len, &mut buf, cancel).unwrap_or(false) {
+                    continue;
+                }
+                full_stage.push((0, time_a, first));
+                full_stage.push((0, time_b, second));
+            } else {
+                for &(_, idx) in matching {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
                     }
-                    if full_stage.len() >= 2 {
-                        full_stage.sort_unstable_by_key(|f| (f.0, f.1));
-                        let mut f_start = 0;
-                        while f_start < full_stage.len() {
-                            let fh = full_stage[f_start].0;
-                            let mut f_end = f_start + 1;
-                            while f_end < full_stage.len() && full_stage[f_end].0 == fh {
-                                f_end += 1;
-                            }
-                            if f_end - f_start >= 2 {
-                                let original = PathBuf::from(&candidates[full_stage[f_start].2].1);
-                                for &(_, _, idx) in &full_stage[f_start + 1..f_end] {
-                                    let path_str = std::mem::take(&mut candidates[idx].1);
-                                    let cat = candidates[idx].2;
-                                    let p = PathBuf::from(path_str);
-                                    if contains_auth_or_session_path(&p) {
-                                        continue;
-                                    }
-                                    items.push(CleanItem {
-                                        id: format!("dup:{}", normalize_key(&p)),
-                                        category: cat,
-                                        bytes: len,
-                                        requires_admin: false,
-                                        target: CleanTarget::Duplicate {
-                                            path: p,
-                                            original: original.clone(),
-                                        },
-                                    });
-                                }
-                            }
-                            f_start = f_end;
-                        }
+                    let Some((mut file, time)) = open_duplicate_candidate(&group[idx].1, len) else {
+                        continue;
+                    };
+                    if let Some(hash) = full_file_hash(&mut file, &mut buf, cancel) {
+                        full_stage.push((hash, time, idx));
                     }
                 }
-                q_start = q_end;
+            }
+
+            // Equal timestamps are common for copies. Use a stable path tie-breaker
+            // so parallel discovery cannot change which file the next scan keeps.
+            full_stage.sort_unstable_by(|a, b| {
+                (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| group[a.2].1.cmp(&group[b.2].1))
+            });
+            for copies in full_stage.chunk_by(|a, b| a.0 == b.0) {
+                if copies.len() < 2 {
+                    continue;
+                }
+                let original = PathBuf::from(&group[copies[0].2].1);
+                for &(_, written, idx) in &copies[1..] {
+                    let path = PathBuf::from(std::mem::take(&mut group[idx].1));
+                    if contains_auth_or_session_path(&path) {
+                        continue;
+                    }
+                    items.push(CleanItem {
+                        id: format!("dup:{}", normalize_key(&path)),
+                        category: group[idx].2,
+                        bytes: len,
+                        requires_admin: false,
+                        target: CleanTarget::Duplicate {
+                            path,
+                            original: original.clone(),
+                            written,
+                        },
+                    });
+                }
             }
         }
-        s_start = s_end;
     }
     items
 }
@@ -1996,18 +2128,12 @@ fn has_claimed_or_excluded(key: &str, claimed: &HashSet<String>) -> bool {
     false
 }
 
-fn snapshot_categories(shared: &ScanShared) -> ([CategoryStats; 9], u64) {
-    let mut categories: [CategoryStats; 9] = std::array::from_fn(|_| CategoryStats::default());
-    let mut total: u64 = 0;
-    for i in 0..9 {
-        let b = shared.cat_bytes[i].load(Ordering::Relaxed);
-        let c = shared.cat_counts[i].load(Ordering::Relaxed);
-        categories[i].bytes = b;
-        categories[i].file_count = c;
-        categories[i].clearable_bytes = shared.clearable_by_cat[i].load(Ordering::Relaxed);
-        total = total.saturating_add(b);
-    }
-    (categories, total)
+fn snapshot_categories(shared: &ScanShared) -> [CategoryStats; 9] {
+    std::array::from_fn(|i| CategoryStats {
+        bytes: shared.cat_bytes[i].load(Ordering::Relaxed),
+        file_count: shared.cat_counts[i].load(Ordering::Relaxed),
+        ..Default::default()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2026,13 +2152,11 @@ fn add_root_task(
     initial_tasks: &mut Vec<DirTask>,
     key_buf: &mut String,
 ) {
-    if !path.is_dir() {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if is_reparse_or_cloud_only(meta.file_attributes()) {
-            return;
-        }
+    };
+    if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
+        return;
     }
     let s = path.to_string_lossy().into_owned();
     normalize_str_key_into(&s, key_buf);
@@ -2094,7 +2218,7 @@ fn fan_out_subdirs(
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if is_reparse_or_cloud_only(meta.file_attributes()) {
@@ -2165,7 +2289,7 @@ pub fn run_scan_sync(
     deep_mode: bool,
     cancel: Arc<AtomicBool>,
     on_start: impl FnOnce(&str, u64, u64, u64),
-    on_progress: impl Fn(String, [CategoryStats; 9], u64),
+    on_progress: impl Fn(String, [u64; 9], u64),
 ) -> Option<DiskSnapshot> {
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -2196,7 +2320,7 @@ pub fn run_scan_sync(
     let is_os_drive = drive_root.eq_ignore_ascii_case(&profile_drive);
 
     let (total_bytes, used_bytes, free_bytes) = query_disk_space(&drive_root).unwrap_or((1, 0, 0));
-    let (trash_bytes, trash_items) = query_recycle_bin(&drive_root);
+    let (trash_bytes, trash_items) = query_recycle_bin(&drive_root).unwrap_or_default();
 
     on_start(&drive_root, total_bytes, used_bytes, free_bytes);
 
@@ -2219,19 +2343,14 @@ pub fn run_scan_sync(
     let mut key_buf = String::with_capacity(256);
     let mut direct_bytes = [0u64; 9];
     let mut direct_counts = [0u64; 9];
-    let mut direct_clearable = [0u64; 9];
 
     if is_os_drive {
         // Priority 1: Safe rebuildable Caches & Orphaned Updaters routed straight into their owning Category
-        let mut cache_roots =
-            discover_safe_cache_roots(&user_profile, &local_appdata, &appdata, &drive_root);
-        if deep_mode {
-            cache_roots.extend(discover_deep_cache_roots(
-                &local_appdata,
-                &appdata,
-                &drive_root,
-            ));
-            cache_roots = finalize_non_nested_roots(cache_roots);
+        let cache_roots = discover_safe_cache_roots(
+            &user_profile, &local_appdata, &appdata, &drive_root, deep_mode, &cancel,
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
         for r in &cache_roots {
             let cat = classify_cache_category(r, false);
@@ -2313,7 +2432,6 @@ pub fn run_scan_sync(
                     let idx = Category::Caches.index();
                     direct_bytes[idx] = direct_bytes[idx].saturating_add(len);
                     direct_counts[idx] = direct_counts[idx].saturating_add(1);
-                    direct_clearable[idx] = direct_clearable[idx].saturating_add(len);
                     deep_cache_tops.push(("Crash Dumps", len));
                     deep_items.push(CleanItem {
                         id: format!("dmp:{key}"),
@@ -2333,7 +2451,6 @@ pub fn run_scan_sync(
                 let idx = Category::Caches.index();
                 direct_bytes[idx] = direct_bytes[idx].saturating_add(len);
                 direct_counts[idx] = direct_counts[idx].saturating_add(1);
-                direct_clearable[idx] = direct_clearable[idx].saturating_add(len);
                 shell_total = shell_total.saturating_add(len);
                 deep_items.push(CleanItem {
                     id: format!("shellcache:{key}"),
@@ -2355,7 +2472,6 @@ pub fn run_scan_sync(
             let idx = Category::Installers.index();
             direct_bytes[idx] = direct_bytes[idx].saturating_add(pkg_bytes);
             direct_counts[idx] = direct_counts[idx].saturating_add(1);
-            direct_clearable[idx] = direct_clearable[idx].saturating_add(pkg_bytes);
             *squirrel_tops.entry(app_name).or_insert(0) += pkg_bytes;
             squirrel_items.push(CleanItem {
                 id: format!("nupkg:{key}"),
@@ -2367,12 +2483,8 @@ pub fn run_scan_sync(
         }
 
         // Priority 2a: Clearable Developer & safe AI caches
-        let mut dev_cache_roots =
-            discover_clearable_dev_cache_roots(&user_profile, &local_appdata, &appdata);
-        if deep_mode {
-            dev_cache_roots.extend(discover_deep_dev_cache_roots(&user_profile, &local_appdata));
-            dev_cache_roots = finalize_non_nested_roots(dev_cache_roots);
-        }
+        let dev_cache_roots =
+            discover_clearable_dev_cache_roots(&user_profile, &local_appdata, &appdata, deep_mode);
         for r in &dev_cache_roots {
             let label = r
                 .file_name()
@@ -2643,7 +2755,7 @@ pub fn run_scan_sync(
         if let Ok(entries) = fs::read_dir(&user_profile) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&p) else {
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
                 if is_reparse_or_cloud_only(meta.file_attributes()) {
@@ -2733,7 +2845,7 @@ pub fn run_scan_sync(
     } else if let Ok(entries) = fs::read_dir(&drive_root) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if is_reparse_or_cloud_only(meta.file_attributes()) {
@@ -2803,11 +2915,28 @@ pub fn run_scan_sync(
         }
     }
 
-    let queue_done = initial_tasks.is_empty();
-    let shared = Arc::new(ScanShared {
+    // A subtree with no claimed descendants cannot contain an excluded root or
+    // a separately counted file. Stop normalizing paths once we leave this set.
+    let mut claim_ancestors = HashSet::new();
+    for key in exclusions.iter().chain(&claimed_files) {
+        let mut path = key.as_str();
+        while let Some((parent, _)) = path.rsplit_once('\\') {
+            if !claim_ancestors.insert(parent.to_owned()) {
+                break;
+            }
+            path = parent;
+        }
+    }
+    for task in &mut initial_tasks {
+        normalize_str_key_into(&task.path, &mut key_buf);
+        if claim_ancestors.contains(&key_buf) {
+            task.flags |= DIR_FLAG_CHECK_CLAIMS;
+        }
+    }
+
+    let shared = ScanShared {
         cat_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
         cat_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-        clearable_by_cat: std::array::from_fn(|_| AtomicU64::new(0)),
         top_buckets,
         clean_buckets,
         dynamic_clean_buckets: Mutex::new(Vec::with_capacity(64)),
@@ -2815,17 +2944,13 @@ pub fn run_scan_sync(
         dup_candidates: Mutex::new(Vec::with_capacity(512)),
         installer_files: Mutex::new(Vec::with_capacity(32)),
         dir_exclusions: exclusions,
-        queue: Mutex::new(WorkQueue {
-            tasks: initial_tasks,
-            active: 0,
-            done: queue_done,
-        }),
-        cv: Condvar::new(),
+        claim_ancestors,
+        queue: WorkQueue::new(initial_tasks),
         latest_dir: Mutex::new(String::new()),
         last_path_ms: AtomicU64::new(0),
         start: Instant::now(),
         user_profile,
-    });
+    };
 
     for i in 0..9 {
         if direct_bytes[i] > 0 {
@@ -2834,100 +2959,39 @@ pub fn run_scan_sync(
         if direct_counts[i] > 0 {
             shared.cat_counts[i].store(direct_counts[i], Ordering::Relaxed);
         }
-        if direct_clearable[i] > 0 {
-            shared.clearable_by_cat[i].store(direct_clearable[i], Ordering::Relaxed);
-        }
     }
     shared.cat_bytes[Category::Trash.index()].store(trash_bytes, Ordering::Relaxed);
     shared.cat_counts[Category::Trash.index()].store(trash_items, Ordering::Relaxed);
-    shared.clearable_by_cat[Category::Trash.index()].store(trash_bytes, Ordering::Relaxed);
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6);
-
-    std::thread::scope(|s| {
-        for _ in 0..worker_count {
-            let shared = &shared;
-            let cancel = &cancel;
-            s.spawn(move || {
-                TLS_SCRATCH.with(|cell| {
-                    let mut scratch = cell.borrow_mut();
-                    loop {
-                        let task = {
-                            let mut q = shared.queue.lock().unwrap();
-                            loop {
-                                if cancel.load(Ordering::Relaxed) || q.done {
-                                    return;
-                                }
-                                if let Some(t) = q.tasks.pop() {
-                                    q.active += 1;
-                                    break t;
-                                }
-                                if q.active == 0 {
-                                    q.done = true;
-                                    shared.cv.notify_all();
-                                    return;
-                                }
-                                q = shared.cv.wait(q).unwrap();
-                            }
-                        };
-
-                        scan_single_dir(&task, shared, cancel, &mut scratch);
-
-                        {
-                            let mut q = shared.queue.lock().unwrap();
-                            q.active -= 1;
-                            let pushed = scratch.sub_tasks.len();
-                            if pushed > 0 {
-                                q.tasks.append(&mut scratch.sub_tasks);
-                            }
-                            if q.tasks.is_empty() && q.active == 0 {
-                                q.done = true;
-                                shared.cv.notify_all();
-                            } else if pushed > 1 {
-                                shared.cv.notify_all();
-                            } else if pushed == 1 {
-                                shared.cv.notify_one();
-                            }
-                        }
-                        if scratch.sub_tasks.capacity() > 256 {
-                            scratch.sub_tasks.shrink_to(64);
-                        }
-                    }
+    let mut clean_items = std::thread::scope(|scope| {
+        // Registry discovery is independent of the disk tree. Overlap the
+        // two reads instead of stalling the last frame of the disk scan.
+        let registry = is_os_drive.then(|| {
+            scope.spawn(|| crate::registry::scan_abandoned_registry(&list_fixed_drives(), deep_mode, &cancel))
+        });
+        for _ in 0..queue::worker_count() {
+            scope.spawn(|| {
+                let mut scratch = Scratch::new();
+                shared.queue.work(&cancel, |task, children| {
+                    scan_single_dir(&task, &shared, &cancel, &mut scratch, children);
                 });
             });
         }
 
-        loop {
-            let is_done = {
-                let q = shared.queue.lock().unwrap();
-                if q.done || cancel.load(Ordering::Relaxed) {
-                    true
-                } else {
-                    let (q_after, _) = shared.cv.wait_timeout(q, PROGRESS_INTERVAL).unwrap();
-                    q_after.done || cancel.load(Ordering::Relaxed)
-                }
-            };
-
-            let (cats, scanned_total) = snapshot_categories(&shared);
+        shared.queue.report_progress(&cancel, || {
+            let bytes = std::array::from_fn(|i| shared.cat_bytes[i].load(Ordering::Relaxed));
+            let scanned_total = bytes.into_iter().fold(0u64, u64::saturating_add);
             let path = shared.latest_dir.lock().map(|g| g.clone()).unwrap_or_default();
-            on_progress(path, cats, scanned_total);
-
-            if is_done {
-                break;
-            }
-        }
+            on_progress(path, bytes, scanned_total);
+        });
+        registry.map(|job| job.join().unwrap()).unwrap_or_default()
     });
 
     if cancel.load(Ordering::Relaxed) {
-        drop(shared);
-        trim_working_set();
         return None;
     }
 
-    let (mut categories, _) = snapshot_categories(&shared);
+    let mut categories = snapshot_categories(&shared);
 
     for bucket in &shared.top_buckets {
         let b = bucket.bytes.load(Ordering::Relaxed);
@@ -2949,10 +3013,9 @@ pub fn run_scan_sync(
     // Reconcile against real OS volume stats so sum(9 categories) == used_bytes
     let (final_total, final_used, final_free) =
         query_disk_space(&drive_root).unwrap_or((total_bytes, used_bytes, free_bytes));
-    let (final_trash, final_trash_items) = query_recycle_bin(&drive_root);
+    let (final_trash, final_trash_items) = query_recycle_bin(&drive_root).unwrap_or_default();
     categories[Category::Trash.index()].bytes = final_trash;
     categories[Category::Trash.index()].file_count = final_trash_items;
-    categories[Category::Trash.index()].clearable_bytes = final_trash;
 
     let non_sys_sum: u64 = Category::ALL
         .iter()
@@ -2972,16 +3035,7 @@ pub fn run_scan_sync(
             }
         }
     }
-    // System data is strictly Immutable
-    categories[Category::SystemData.index()].clearable_bytes = 0;
 
-    let mut clean_items = Vec::new();
-    let mut has_dism_cleanup = false;
-    if is_os_drive {
-        let reg_items = crate::registry::scan_abandoned_registry(&list_fixed_drives(), deep_mode);
-        categories[Category::Caches.index()].registry_count = reg_items.len() as u64;
-        clean_items.extend(reg_items);
-    }
     clean_items.extend(squirrel_items);
     clean_items.extend(deep_items);
     for cb in &shared.clean_buckets {
@@ -2990,6 +3044,11 @@ pub fn run_scan_sync(
             let requires_admin = is_path_admin_protected(&cb.path);
             let target = if cb.remove_root {
                 CleanTarget::BuildDir(cb.path.clone())
+            } else if cb.category == Category::SocialBrowser
+                && !requires_admin
+                && browser::recognized_cache(&cb.path, &shared.user_profile)
+            {
+                CleanTarget::BrowserCache(cb.path.clone())
             } else {
                 CleanTarget::CacheDir(cb.path.clone())
             };
@@ -3025,8 +3084,8 @@ pub fn run_scan_sync(
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
     let mut inst_total = 0u64;
-    for (len, path_str) in inst_raw {
-        let p = PathBuf::from(&path_str);
+    for (len, written, path_str) in inst_raw {
+        let p = PathBuf::from(path_str);
         if contains_auth_or_session_path(&p) {
             continue;
         }
@@ -3036,7 +3095,7 @@ pub fn run_scan_sync(
             category: Category::Installers,
             bytes: len,
             requires_admin: false,
-            target: CleanTarget::SingleFile(p),
+            target: CleanTarget::Download { path: p, written },
         });
     }
     if inst_total > 0 {
@@ -3049,14 +3108,15 @@ pub fn run_scan_sync(
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
     drop(shared);
-    let dup_items = find_duplicate_files(dup_raw);
-    for mut item in dup_items {
-        item.requires_admin = false;
-        // Credit the clearable bytes to the category the clear will actually select.
-        let slot = &mut categories[item.category.index()].clearable_bytes;
-        *slot = slot.saturating_add(item.bytes);
-        clean_items.push(item);
+    if dup_raw.len() > 1 && !cancel.load(Ordering::Relaxed) {
+        let bytes = std::array::from_fn(|i| categories[i].bytes);
+        on_progress("Comparing duplicate files…".into(), bytes, final_used);
     }
+    let dup_items = find_duplicate_files(dup_raw, &cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    clean_items.extend(dup_items);
 
     if final_trash > 0 {
         clean_items.push(CleanItem {
@@ -3064,12 +3124,11 @@ pub fn run_scan_sync(
             category: Category::Trash,
             bytes: final_trash,
             requires_admin: false,
-            target: CleanTarget::RecycleBin,
+            target: CleanTarget::RecycleBin { count: final_trash_items },
         });
     }
 
     if deep_mode && is_os_drive {
-        has_dism_cleanup = true;
         clean_items.push(CleanItem {
             id: "sys:dism_winsxs".to_string(),
             category: Category::Installers,
@@ -3080,17 +3139,18 @@ pub fn run_scan_sync(
     }
 
     clean_items.shrink_to_fit();
-    trim_working_set();
-
-    Some(DiskSnapshot {
+    let mut snapshot = DiskSnapshot {
         drive_root,
         total_bytes: final_total,
         used_bytes: final_used,
         free_bytes: final_free,
         categories,
         clean_items,
-        has_dism_cleanup,
-    })
+        ..Default::default()
+    };
+    snapshot.retain_targets(|_| true);
+    trim_working_set();
+    Some(snapshot)
 }
 
 pub fn spawn_scan(
@@ -3112,16 +3172,16 @@ pub fn spawn_scan(
                     free_bytes,
                 });
             },
-            |current_path, categories, scanned_total| {
+            |current_path, bytes_by_cat, scanned_total| {
                 let _ = tx.send(WorkerEvent::ScanProgress {
                     current_path,
-                    categories,
+                    bytes_by_cat,
                     scanned_total,
                 });
             },
         );
         if let Some(snapshot) = result {
-            let _ = tx.send(WorkerEvent::ScanFinished { snapshot });
+            let _ = tx.send(WorkerEvent::ScanFinished { snapshot: Box::new(snapshot) });
         }
     });
 }
@@ -3160,6 +3220,7 @@ enum ClearTask {
     Dir {
         path: Box<str>,
         cat: Category,
+        root_index: usize,
         depth: u16,
         /// Files written after this FILETIME are left alone (fresh temp files).
         keep_after: Option<u64>,
@@ -3173,42 +3234,32 @@ enum ClearTask {
     },
 }
 
-struct ClearQueue {
-    tasks: Vec<ClearTask>,
-    active: usize,
-    done: bool,
-}
-
 struct ClearShared {
     freed_by_cat: [AtomicU64; 9],
+    removed_files: [AtomicU64; 9],
+    freed_by_root: Vec<AtomicU64>,
     total_freed: AtomicU64,
     active_cat_idx: AtomicUsize,
     latest_path: Mutex<String>,
     last_path_ms: AtomicU64,
     cleared_ids: Mutex<Vec<String>>,
-    prune_dirs: Mutex<Vec<(u16, Vec<u16>)>>,
-    queue: Mutex<ClearQueue>,
-    cv: Condvar,
+    queue: WorkQueue<ClearTask>,
     start: Instant,
     user_profile: Option<PathBuf>,
 }
 
 struct ClearScratch {
     wide_path: Vec<u16>,
-    child_name: String,
     child_path: String,
-    sub_tasks: Vec<ClearTask>,
-    local_prune: Vec<(u16, Vec<u16>)>,
+    prune: PrunePlan,
 }
 
 impl ClearScratch {
     fn new() -> Self {
         Self {
             wide_path: Vec::with_capacity(512),
-            child_name: String::with_capacity(128),
             child_path: String::with_capacity(512),
-            sub_tasks: Vec::with_capacity(32),
-            local_prune: Vec::with_capacity(32),
+            prune: PrunePlan::default(),
         }
     }
 
@@ -3217,17 +3268,9 @@ impl ClearScratch {
             self.wide_path.clear();
             self.wide_path.shrink_to(512);
         }
-        if self.child_name.capacity() > 1024 {
-            self.child_name.clear();
-            self.child_name.shrink_to(128);
-        }
         if self.child_path.capacity() > 2048 {
             self.child_path.clear();
             self.child_path.shrink_to(512);
-        }
-        if self.local_prune.capacity() > 256 {
-            self.local_prune.clear();
-            self.local_prune.shrink_to(32);
         }
     }
 }
@@ -3235,11 +3278,13 @@ impl ClearScratch {
 fn delete_single_dir(
     dir_path: &str,
     cat: Category,
+    root_index: usize,
     depth: u16,
     keep_after: Option<u64>,
     shared: &ClearShared,
     cancel: &AtomicBool,
     scratch: &mut ClearScratch,
+    sub_tasks: &mut Vec<ClearTask>,
 ) {
     let dir_trimmed = dir_path.trim_end_matches(['\\', '/']);
     let prefix_len = build_extended_dir_prefix(dir_trimmed, &mut scratch.wide_path);
@@ -3262,54 +3307,25 @@ fn delete_single_dir(
     }
     let _guard = FindHandle(handle);
 
+    scratch.child_path.clear();
+    scratch.child_path.push_str(dir_trimmed);
+    scratch.child_path.push('\\');
+    let child_prefix = scratch.child_path.len();
     let mut local_freed: u64 = 0;
-    scratch.sub_tasks.clear();
-    scratch.local_prune.clear();
+    let mut local_count = 0;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let attrs = find_data.dwFileAttributes;
-        let name_len = find_data
-            .cFileName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(find_data.cFileName.len());
-        let name_u16 = &find_data.cFileName[..name_len];
+        let name_u16 = entry_name(&find_data);
 
-        let is_dot = (name_len == 1 && name_u16[0] == b'.' as u16)
-            || (name_len == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
-
-        if !is_dot
+        if !is_dot_entry(name_u16)
             && !is_reparse_or_cloud_only(attrs)
             && !is_auth_or_session_segment_u16(name_u16)
         {
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                scratch.child_name.clear();
-                for c in std::char::decode_utf16(name_u16.iter().copied()) {
-                    scratch.child_name.push(c.unwrap_or('\u{FFFD}'));
-                }
-                scratch.child_path.clear();
-                scratch.child_path.push_str(dir_trimmed);
-                scratch.child_path.push('\\');
-                scratch.child_path.push_str(&scratch.child_name);
-
-                let child_depth = depth.saturating_add(1);
-                scratch.sub_tasks.push(ClearTask::Dir {
-                    path: Box::from(scratch.child_path.as_str()),
-                    cat,
-                    depth: child_depth,
-                    keep_after,
-                });
-
-                scratch.wide_path.truncate(prefix_len);
-                scratch.wide_path.extend_from_slice(name_u16);
-                scratch.wide_path.push(0);
-                scratch
-                    .local_prune
-                    .push((child_depth, scratch.wide_path.clone()));
-            } else {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
                 let written = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | find_data.ftLastWriteTime.dwLowDateTime as u64;
                 scratch.wide_path.truncate(prefix_len);
@@ -3325,7 +3341,24 @@ fn delete_single_dir(
                     let len = ((find_data.nFileSizeHigh as u64) << 32)
                         | (find_data.nFileSizeLow as u64);
                     local_freed = local_freed.saturating_add(len);
+                    local_count += 1;
                 }
+            } else if set_child_name(&mut scratch.child_path, child_prefix, name_u16) {
+                let child_depth = depth.saturating_add(1);
+                sub_tasks.push(ClearTask::Dir {
+                    path: Box::from(scratch.child_path.as_str()),
+                    cat,
+                    root_index,
+                    depth: child_depth,
+                    keep_after,
+                });
+
+                scratch.wide_path.truncate(prefix_len);
+                scratch.wide_path.extend_from_slice(name_u16);
+                scratch.wide_path.push(0);
+                scratch
+                    .prune
+                    .add(child_depth, Box::from(scratch.wide_path.as_slice()));
             }
         }
 
@@ -3334,15 +3367,14 @@ fn delete_single_dir(
         }
     }
 
+    if local_count > 0 {
+        shared.removed_files[cat.index()].fetch_add(local_count, Ordering::Relaxed);
+    }
     if local_freed > 0 {
+        shared.freed_by_root[root_index].fetch_add(local_freed, Ordering::Relaxed);
         shared.freed_by_cat[cat.index()].fetch_add(local_freed, Ordering::Relaxed);
         shared.total_freed.fetch_add(local_freed, Ordering::Relaxed);
         shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
-    }
-    if !scratch.local_prune.is_empty() {
-        if let Ok(mut guard) = shared.prune_dirs.lock() {
-            guard.append(&mut scratch.local_prune);
-        }
     }
 
     scratch.bound_after_dir();
@@ -3365,7 +3397,10 @@ pub struct ClearSummary {
     pub bytes_freed: u64,
     pub freed_by_cat: [u64; 9],
     pub cleared_item_ids: Vec<String>,
-    pub remaining_items: u64,
+    partial_dirs: HashMap<String, u64>,
+    remaining_trash: Option<(u64, u64)>,
+    removed_files: [u64; 9],
+    pub bytes_recycled: u64,
     pub registry_cleared: u64,
     pub dism_cleaned: bool,
     pub disk_used: u64,
@@ -3373,19 +3408,20 @@ pub struct ClearSummary {
 }
 
 pub fn run_clear_selected_sync(
-    items: Vec<CleanItem>,
+    items: impl IntoIterator<Item = CleanItem>,
     drive_root: String,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(Category, String, u64, [u64; 9]),
 ) -> ClearSummary {
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let mut initial_tasks = Vec::with_capacity(items.len());
-    let mut dir_item_ids: Vec<(String, Category)> = Vec::new();
-    let mut initial_prune: Vec<(u16, Vec<u16>)> = Vec::new();
-    let mut recycle_item: Option<(String, u64)> = None;
-    let mut reg_items: Vec<(String, CleanTarget)> = Vec::new();
+    let items = items.into_iter();
+    let mut initial_tasks = Vec::with_capacity(items.size_hint().0);
+    let mut directories = Vec::new();
+    let mut prune = PrunePlan::default();
+    let mut recycle_item = None;
+    let mut registry_ids = HashSet::new();
     let mut dism_item: Option<String> = None;
-    let mut dup_items: Vec<(String, PathBuf, PathBuf, Category, u64)> = Vec::new();
+    let mut to_recycle = Vec::new();
 
     for item in items {
         if item.category == Category::SystemData {
@@ -3393,6 +3429,7 @@ pub fn run_clear_selected_sync(
         }
         match item.target {
             CleanTarget::SingleFile(p) => {
+                let Some(path) = p.to_str() else { continue };
                 if contains_auth_or_session_path(&p) {
                     continue;
                 }
@@ -3401,7 +3438,7 @@ pub fn run_clear_selected_sync(
                     if !is_reparse_or_cloud_only(attrs) && meta.is_file() {
                         initial_tasks.push(ClearTask::SingleFile {
                             id: item.id.into_boxed_str(),
-                            path: p.to_string_lossy().into_owned().into_boxed_str(),
+                            path: Box::from(path),
                             cat: item.category,
                             bytes: meta.len(),
                             readonly: (attrs & FILE_ATTRIBUTE_READONLY) != 0,
@@ -3409,12 +3446,18 @@ pub fn run_clear_selected_sync(
                     }
                 }
             }
-            CleanTarget::Duplicate { path, original } => {
-                if !contains_auth_or_session_path(&path) {
-                    dup_items.push((item.id, path, original, item.category, item.bytes));
-                }
+            CleanTarget::Download { .. } | CleanTarget::Duplicate { .. } => {
+                to_recycle.push(item);
             }
-            CleanTarget::CacheDir(root) => {
+            CleanTarget::BrowserCache(ref root)
+                if !user_profile
+                    .as_deref()
+                    .is_some_and(|user| browser::available(root, user)) =>
+            {
+                continue;
+            }
+            CleanTarget::BrowserCache(root) | CleanTarget::CacheDir(root) => {
+                let Some(path) = root.to_str() else { continue };
                 if contains_auth_or_session_path(&root) || is_browser_cache_in_use(&root) {
                     continue;
                 }
@@ -3423,10 +3466,12 @@ pub fn run_clear_selected_sync(
                         let is_temp = root
                             .file_name()
                             .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("temp"));
-                        dir_item_ids.push((item.id, item.category));
+                        let root_index = directories.len();
+                        directories.push((item.id, item.bytes));
                         initial_tasks.push(ClearTask::Dir {
-                            path: root.to_string_lossy().into_owned().into_boxed_str(),
+                            path: Box::from(path),
                             cat: item.category,
+                            root_index,
                             depth: 0,
                             keep_after: is_temp.then(|| filetime_now().saturating_sub(TEMP_KEEP_TICKS)),
                         });
@@ -3439,25 +3484,27 @@ pub fn run_clear_selected_sync(
                 }
                 if let Ok(meta) = fs::symlink_metadata(&root) {
                     if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
-                        let root_str = root.to_string_lossy().into_owned();
+                        let Some(root_str) = root.to_str() else { continue };
                         let mut root_wide = Vec::new();
-                        build_extended_file_path(&root_str, &mut root_wide);
-                        initial_prune.push((1, root_wide));
-                        dir_item_ids.push((item.id, item.category));
+                        build_extended_file_path(root_str, &mut root_wide);
+                        prune.add(1, root_wide.into_boxed_slice());
+                        let root_index = directories.len();
+                        directories.push((item.id, item.bytes));
                         initial_tasks.push(ClearTask::Dir {
-                            path: root_str.into_boxed_str(),
+                            path: Box::from(root_str),
                             cat: item.category,
+                            root_index,
                             depth: 1,
                             keep_after: None,
                         });
                     }
                 }
             }
-            CleanTarget::RecycleBin => {
-                recycle_item = Some((item.id, item.bytes));
+            CleanTarget::RecycleBin { count } => {
+                recycle_item = Some((item.id, item.bytes, count));
             }
-            target @ (CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. }) => {
-                reg_items.push((item.id, target));
+            CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. } => {
+                registry_ids.insert(item.id);
             }
             CleanTarget::DismComponentCleanup => {
                 dism_item = Some(item.id);
@@ -3467,41 +3514,40 @@ pub fn run_clear_selected_sync(
 
     let queue_done = initial_tasks.is_empty();
     let reg_cleared = AtomicU64::new(0);
-    let shared = Arc::new(ClearShared {
+    let shared = ClearShared {
         freed_by_cat: std::array::from_fn(|_| AtomicU64::new(0)),
+        removed_files: std::array::from_fn(|_| AtomicU64::new(0)),
+        freed_by_root: (0..directories.len()).map(|_| AtomicU64::new(0)).collect(),
         total_freed: AtomicU64::new(0),
         active_cat_idx: AtomicUsize::new(Category::Caches.index()),
         latest_path: Mutex::new(String::new()),
         last_path_ms: AtomicU64::new(0),
         cleared_ids: Mutex::new(Vec::new()),
-        prune_dirs: Mutex::new(initial_prune),
-        queue: Mutex::new(ClearQueue {
-            tasks: initial_tasks,
-            active: 0,
-            done: queue_done,
-        }),
-        cv: Condvar::new(),
+        queue: WorkQueue::new(initial_tasks),
         start: Instant::now(),
         user_profile,
-    });
+    };
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6);
+    let worker_count = queue::worker_count();
 
     std::thread::scope(|s| {
-        if !reg_items.is_empty() {
+        if !registry_ids.is_empty() {
             let shared = &shared;
             let reg_cleared = &reg_cleared;
             let cancel = &cancel;
             s.spawn(move || {
+                // Re-read current paths and startup commands. An application
+                // may have been installed or repaired since the user scanned.
+                let current = crate::registry::scan_abandoned_registry(&list_fixed_drives(), true, cancel);
                 let mut ok_ids = Vec::new();
-                for (id, target) in reg_items {
-                    if cancel.load(Ordering::Relaxed) {
+                for item in current {
+                    if cancel.load(Ordering::Relaxed) || registry_ids.is_empty() {
                         break;
                     }
-                    let (ok, display) = match &target {
+                    if !registry_ids.remove(&item.id) {
+                        continue;
+                    }
+                    let (ok, display) = match &item.target {
                         CleanTarget::RegistryValue { subkey, value_name } => (
                             crate::registry::delete_registry_value_hkcu(subkey, value_name),
                             format!("HKCU\\{subkey}"),
@@ -3523,7 +3569,7 @@ pub fn run_clear_selected_sync(
                         shared
                             .active_cat_idx
                             .store(Category::Caches.index(), Ordering::Relaxed);
-                        ok_ids.push(id);
+                        ok_ids.push(item.id);
                         if let Ok(mut g) = shared.latest_path.try_lock() {
                             *g = display;
                         }
@@ -3536,28 +3582,34 @@ pub fn run_clear_selected_sync(
                 }
             });
         }
-        if let Some((trash_id, initial_trash_b)) = &recycle_item {
+        if let Some((trash_id, bytes, count)) = recycle_item {
             let shared = &shared;
             let drive = &drive_root;
-            let trash_id = trash_id.clone();
-            let initial_trash_b = *initial_trash_b;
+            let cancel = &cancel;
             s.spawn(move || {
+                // Skip a bin whose size or item count changed during review.
+                if cancel.load(Ordering::Relaxed)
+                    || bytes == 0
+                    || query_recycle_bin(drive) != Some((bytes, count))
+                {
+                    return;
+                }
                 if let Ok(mut g) = shared.latest_path.try_lock() {
                     *g = "~\\Recycle Bin".to_string();
                 }
-                empty_recycle_bin_api(drive);
-                let (rem_b, _) = query_recycle_bin(drive);
-                let freed = initial_trash_b.saturating_sub(rem_b);
-                if freed > 0 {
-                    shared.freed_by_cat[Category::Trash.index()]
-                        .fetch_add(freed, Ordering::Relaxed);
-                    shared.total_freed.fetch_add(freed, Ordering::Relaxed);
-                    shared
-                        .active_cat_idx
-                        .store(Category::Trash.index(), Ordering::Relaxed);
+                if !empty_recycle_bin_api(drive) {
+                    return;
                 }
-                // Keep the item when the bin was not touched (API failed or user aborted).
-                if rem_b < initial_trash_b || rem_b == 0 {
+                let Some((remaining, remaining_count)) = query_recycle_bin(drive) else {
+                    return;
+                };
+                let freed = bytes.saturating_sub(remaining);
+                if freed > 0 {
+                    shared.freed_by_cat[Category::Trash.index()].fetch_add(freed, Ordering::Relaxed);
+                    shared.total_freed.fetch_add(freed, Ordering::Relaxed);
+                    shared.active_cat_idx.store(Category::Trash.index(), Ordering::Relaxed);
+                }
+                if remaining == 0 && remaining_count == 0 {
                     if let Ok(mut g) = shared.cleared_ids.lock() {
                         g.push(trash_id);
                     }
@@ -3566,158 +3618,98 @@ pub fn run_clear_selected_sync(
         }
 
         if !queue_done {
+            let mut workers = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
-                let shared = &shared;
-                let cancel = &cancel;
-                s.spawn(move || {
+                workers.push(s.spawn(|| {
                     let mut scratch = ClearScratch::new();
-                    loop {
-                        let task = {
-                            let mut q = shared.queue.lock().unwrap();
-                            loop {
-                                if cancel.load(Ordering::Relaxed) || q.done {
-                                    return;
+                    shared.queue.work(&cancel, |task, children| match task {
+                        ClearTask::Dir { path, cat, root_index, depth, keep_after } => {
+                            delete_single_dir(
+                                &path, cat, root_index, depth, keep_after, &shared, &cancel,
+                                &mut scratch, children,
+                            );
+                        }
+                        ClearTask::SingleFile { id, path, cat, bytes, readonly } => {
+                            build_extended_file_path(&path, &mut scratch.wide_path);
+                            if delete_path_checked(&scratch.wide_path, readonly) {
+                                shared.freed_by_cat[cat.index()].fetch_add(bytes, Ordering::Relaxed);
+                                shared.removed_files[cat.index()].fetch_add(1, Ordering::Relaxed);
+                                shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
+                                shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
+                                if let Ok(mut g) = shared.cleared_ids.lock() {
+                                    g.push(id.into());
                                 }
-                                if let Some(t) = q.tasks.pop() {
-                                    q.active += 1;
-                                    break t;
-                                }
-                                if q.active == 0 {
-                                    q.done = true;
-                                    shared.cv.notify_all();
-                                    return;
-                                }
-                                q = shared.cv.wait(q).unwrap();
-                            }
-                        };
-
-                        match task {
-                            ClearTask::Dir { path, cat, depth, keep_after } => {
-                                delete_single_dir(
-                                    &path, cat, depth, keep_after, shared, cancel, &mut scratch,
-                                );
-                            }
-                            ClearTask::SingleFile {
-                                id,
-                                path,
-                                cat,
-                                bytes,
-                                readonly,
-                            } => {
-                                build_extended_file_path(&path, &mut scratch.wide_path);
-                                if delete_path_checked(&scratch.wide_path, readonly) {
-                                    shared.freed_by_cat[cat.index()]
-                                        .fetch_add(bytes, Ordering::Relaxed);
-                                    shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
-                                    shared.active_cat_idx.store(cat.index(), Ordering::Relaxed);
-                                    if let Ok(mut g) = shared.cleared_ids.lock() {
-                                        g.push(id.into());
-                                    }
-                                    if let Ok(mut g) = shared.latest_path.try_lock() {
-                                        *g = shorten_path_str(
-                                            &path,
-                                            shared.user_profile.as_deref(),
-                                        );
-                                    }
+                                if let Ok(mut g) = shared.latest_path.try_lock() {
+                                    *g = shorten_path_str(&path, shared.user_profile.as_deref());
                                 }
                             }
                         }
-
-                        {
-                            let mut q = shared.queue.lock().unwrap();
-                            q.active -= 1;
-                            let pushed = scratch.sub_tasks.len();
-                            if pushed > 0 {
-                                q.tasks.append(&mut scratch.sub_tasks);
-                            }
-                            if q.tasks.is_empty() && q.active == 0 {
-                                q.done = true;
-                                shared.cv.notify_all();
-                            } else if pushed > 1 {
-                                shared.cv.notify_all();
-                            } else if pushed == 1 {
-                                shared.cv.notify_one();
-                            }
-                        }
-                        if scratch.sub_tasks.capacity() > 256 {
-                            scratch.sub_tasks.shrink_to(32);
-                        }
-                    }
-                });
+                    });
+                    scratch.prune
+                }));
             }
 
-            loop {
-                let is_done = {
-                    let q = shared.queue.lock().unwrap();
-                    if q.done || cancel.load(Ordering::Relaxed) {
-                        true
-                    } else {
-                        let (q_after, _) = shared.cv.wait_timeout(q, PROGRESS_INTERVAL).unwrap();
-                        q_after.done || cancel.load(Ordering::Relaxed)
-                    }
-                };
-
-                let mut by_cat = [0u64; 9];
-                for i in 0..9 {
-                    by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
-                }
+            shared.queue.report_progress(&cancel, || {
+                let by_cat = std::array::from_fn(|i| shared.freed_by_cat[i].load(Ordering::Relaxed));
                 let tot = shared.total_freed.load(Ordering::Relaxed);
                 let cat = Category::ALL[shared.active_cat_idx.load(Ordering::Relaxed).min(8)];
                 let path = shared.latest_path.lock().map(|g| g.clone()).unwrap_or_default();
                 on_progress(cat, path, tot, by_cat);
-
-                if is_done {
-                    break;
+            });
+            for worker in workers {
+                let plan = worker.join().unwrap();
+                if !cancel.load(Ordering::Relaxed) {
+                    prune.merge(plan);
                 }
             }
         }
     });
 
     if !cancel.load(Ordering::Relaxed) {
-        let mut dirs = shared
-            .prune_dirs
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        if !dirs.is_empty() {
-            dirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let mut start = 0;
-            while start < dirs.len() {
-                let d = dirs[start].0;
-                let mut end = start + 1;
-                while end < dirs.len() && dirs[end].0 == d {
-                    end += 1;
-                }
-                let slice = &dirs[start..end];
-                if slice.len() > 32 {
-                    let chunk_sz = (slice.len() + worker_count - 1) / worker_count;
-                    std::thread::scope(|s| {
-                        for chunk in slice.chunks(chunk_sz) {
-                            s.spawn(move || {
-                                for (_, wpath) in chunk {
-                                    delete_path_checked(wpath, false);
-                                }
-                            });
-                        }
-                    });
-                } else {
-                    for (_, wpath) in slice {
-                        delete_path_checked(wpath, false);
-                    }
-                }
-                start = end;
-            }
-        }
+        prune.remove_empty(worker_count, &cancel);
     }
 
-    // After the bin was emptied, so a Clear all cannot purge the duplicates it just recycled.
-    if !cancel.load(Ordering::Relaxed) {
-        for (id, path, original, cat, bytes) in dup_items {
-            if recycle_verified_duplicate(&path, &original) {
-                shared.freed_by_cat[cat.index()].fetch_add(bytes, Ordering::Relaxed);
-                shared.total_freed.fetch_add(bytes, Ordering::Relaxed);
-                if let Ok(mut g) = shared.cleared_ids.lock() {
-                    g.push(id);
+    // All moves run after any explicit empty-bin operation. Recycled files
+    // change categories but don't release disk space.
+    let mut bytes_recycled = 0u64;
+    if !to_recycle.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let mut buf = vec![0u8; DUP_BUFFER_BYTES];
+        let mut last_report: Option<(Instant, Category)> = None;
+        for item in to_recycle {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let cat = item.category;
+            let path = match &item.target {
+                CleanTarget::Download { path, .. } | CleanTarget::Duplicate { path, .. } => path,
+                _ => continue,
+            };
+            let now = Instant::now();
+            if last_report.is_none_or(|(last, previous)| {
+                previous != cat || now.duration_since(last) >= Duration::from_millis(60)
+            }) {
+                on_progress(
+                    cat,
+                    shorten_path_str(&path.to_string_lossy(), shared.user_profile.as_deref()),
+                    shared.total_freed.load(Ordering::Relaxed),
+                    std::array::from_fn(|i| shared.freed_by_cat[i].load(Ordering::Relaxed)),
+                );
+                last_report = Some((now, cat));
+            }
+            let moved = match &item.target {
+                CleanTarget::Download { written, .. } => shared.user_profile.as_deref()
+                    .is_some_and(|user| recycle_download(path, item.bytes, *written, user)),
+                CleanTarget::Duplicate { original, written, .. } => {
+                    recycle_verified_duplicate(path, original, item.bytes, *written, &mut buf, &cancel)
+                }
+                _ => false,
+            };
+            if moved {
+                shared.freed_by_cat[cat.index()].fetch_add(item.bytes, Ordering::Relaxed);
+                shared.removed_files[cat.index()].fetch_add(1, Ordering::Relaxed);
+                bytes_recycled = bytes_recycled.saturating_add(item.bytes);
+                if let Ok(mut ids) = shared.cleared_ids.lock() {
+                    ids.push(item.id);
                 }
             }
         }
@@ -3793,35 +3785,39 @@ pub fn run_clear_selected_sync(
     for i in 0..9 {
         freed_by_cat[i] = shared.freed_by_cat[i].load(Ordering::Relaxed);
     }
-    // A directory item only counts as cleared when its category really freed bytes;
-    // otherwise (all locked / cancelled) it stays listed so it can be retried.
-    if !cancel.load(Ordering::Relaxed) {
-        if let Ok(mut g) = shared.cleared_ids.lock() {
-            g.extend(
-                dir_item_ids
-                    .into_iter()
-                    .filter(|(_, cat)| freed_by_cat[cat.index()] > 0)
-                    .map(|(id, _)| id),
-            );
-        }
-    }
     let bytes_freed = shared.total_freed.load(Ordering::Relaxed);
     let mut cleared_item_ids = shared
         .cleared_ids
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
-    cleared_item_ids.shrink_to_fit();
-    let (_, remaining_items) = query_recycle_bin(&drive_root);
+    // A busy browser can leave one cache locked while another is cleared.
+    // Account once per root after the workers join, never once per file.
+    let mut partial_dirs = HashMap::new();
+    for ((id, bytes), counter) in directories.into_iter().zip(&shared.freed_by_root) {
+        let freed = counter.load(Ordering::Relaxed);
+        if freed > 0 && freed >= bytes {
+            cleared_item_ids.push(id);
+        } else if freed > 0 {
+            partial_dirs.insert(id, bytes - freed);
+        }
+    }
+    let remaining_trash = query_recycle_bin(&drive_root);
+    let removed_files = std::array::from_fn(|i| shared.removed_files[i].load(Ordering::Relaxed));
     let (_, disk_used, disk_free) = query_disk_space(&drive_root).unwrap_or((0, 0, 0));
     drop(shared);
-    trim_working_set();
+    if !cancel.load(Ordering::Relaxed) {
+        trim_working_set();
+    }
 
     ClearSummary {
         bytes_freed,
         freed_by_cat,
         cleared_item_ids,
-        remaining_items,
+        partial_dirs,
+        remaining_trash,
+        removed_files,
+        bytes_recycled,
         registry_cleared: reg_cleared.load(Ordering::Relaxed),
         dism_cleaned,
         disk_used,
@@ -3829,17 +3825,76 @@ pub fn run_clear_selected_sync(
     }
 }
 
+impl ClearSummary {
+    fn update_snapshot(&self, snapshot: &mut DiskSnapshot, selection: &ClearSelection) -> bool {
+        if self.disk_used > 0 {
+            snapshot.used_bytes = self.disk_used;
+            snapshot.free_bytes = self.disk_free;
+        } else {
+            snapshot.used_bytes = snapshot.used_bytes.saturating_sub(self.bytes_freed);
+            snapshot.free_bytes = snapshot.free_bytes.saturating_add(self.bytes_freed);
+        }
+        for (index, stats) in snapshot.categories.iter_mut().enumerate() {
+            let freed = self.freed_by_cat[index];
+            stats.bytes = stats.bytes.saturating_sub(freed);
+            stats.file_count = stats.file_count.saturating_sub(self.removed_files[index]);
+            if freed > 0 {
+                // Folder rankings belong to the previous scan.
+                stats.top_folders.clear();
+            }
+        }
+        let trash = &mut snapshot.categories[Category::Trash.index()];
+        if let Some((bytes, count)) = self.remaining_trash {
+            trash.file_count = count;
+            trash.bytes = bytes;
+        } else {
+            trash.bytes = trash.bytes.saturating_add(self.bytes_recycled);
+        }
+
+        let removed: HashSet<&str> = self.cleared_item_ids.iter().map(String::as_str).collect();
+        let mut partial = false;
+        snapshot.retain_targets(|item| {
+            if let CleanTarget::RecycleBin { count } = &mut item.target {
+                let Some((remaining, items)) = self.remaining_trash else {
+                    partial |= selection.includes(item) && !removed.contains(item.id.as_str());
+                    return false;
+                };
+                *count = items;
+                item.bytes = remaining;
+                partial |= selection.includes(item) && !removed.contains(item.id.as_str());
+                return item.bytes > 0;
+            }
+            if removed.contains(item.id.as_str()) {
+                return false;
+            }
+            if let Some(&remaining) = self.partial_dirs.get(&item.id) {
+                item.bytes = remaining;
+            }
+            partial |= selection.includes(item);
+            true
+        });
+        partial
+    }
+}
+
 pub fn spawn_clear_selected(
-    category: Option<Category>,
-    items: Vec<CleanItem>,
-    drive_root: String,
+    selection: ClearSelection,
+    mut snapshot: DiskSnapshot,
     tx: Sender<WorkerEvent>,
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
+
+        // Feed the task queue directly, keeping the originals for a partial
+        // cleanup or retry without materializing a second full list.
+        let items = snapshot
+            .clean_items
+            .iter()
+            .filter(|item| selection.includes(item))
+            .cloned();
         let summary = run_clear_selected_sync(
             items,
-            drive_root,
+            snapshot.drive_root.clone(),
             cancel,
             |active_cat, current_path, bytes_freed, freed_by_cat| {
                 let _ = tx.send(WorkerEvent::ClearProgress {
@@ -3850,16 +3905,14 @@ pub fn spawn_clear_selected(
                 });
             },
         );
+        let partial = summary.update_snapshot(&mut snapshot, &selection);
         let _ = tx.send(WorkerEvent::ClearFinished {
-            category,
             bytes_freed: summary.bytes_freed,
-            freed_by_cat: summary.freed_by_cat,
-            cleared_item_ids: summary.cleared_item_ids,
-            remaining_items: summary.remaining_items,
+            bytes_recycled: summary.bytes_recycled,
+            partial,
+            snapshot: Box::new(snapshot),
             registry_cleared: summary.registry_cleared,
             dism_cleaned: summary.dism_cleaned,
-            disk_used: summary.disk_used,
-            disk_free: summary.disk_free,
         });
     });
 }
@@ -3980,10 +4033,10 @@ mod tests {
             (1_100_000, f2.to_string_lossy().into_owned(), Category::Documents),
             (1_100_000, f3.to_string_lossy().into_owned(), Category::Documents),
         ];
-        let dups = find_duplicate_files(candidates);
+        let dups = find_duplicate_files(candidates, &AtomicBool::new(false));
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].category, Category::Documents);
-        assert!(matches!(&dups[0].target, CleanTarget::Duplicate { path, original } if path.ends_with("copy.bin") && original.ends_with("orig.bin")));
+        assert!(matches!(&dups[0].target, CleanTarget::Duplicate { path, original, .. } if path.ends_with("copy.bin") && original.ends_with("orig.bin")));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4045,8 +4098,7 @@ mod tests {
         fs::create_dir_all(&cdata).unwrap();
         fs::create_dir_all(&ff).unwrap();
 
-        let mut found = Vec::new();
-        discover_dynamic_caches_under(&base, &mut found);
+        let found = discover_dynamic_caches_under(&base, &AtomicBool::new(false));
         let norm: Vec<PathBuf> = finalize_non_nested_roots(found);
         assert!(norm.contains(&gpu));
         assert!(norm.contains(&ff));
@@ -4406,10 +4458,16 @@ mod tests {
         let copy = base.join("copy.bin");
         fs::write(&copy, b"same bytes").unwrap();
 
-        assert!(!recycle_verified_duplicate(&copy, &original), "missing original");
+        let mut buf = vec![0; DUP_BUFFER_BYTES];
+        let cancel = AtomicBool::new(false);
+        let meta = copy.metadata().unwrap();
+        let mut recycle = |kept: &Path| {
+            recycle_verified_duplicate(&copy, kept, meta.len(), meta.last_write_time(), &mut buf, &cancel)
+        };
+        assert!(!recycle(&original), "missing original");
         fs::write(&original, b"diff bytes").unwrap();
-        assert!(!recycle_verified_duplicate(&copy, &original), "changed original");
-        assert!(!recycle_verified_duplicate(&copy, &copy), "same path");
+        assert!(!recycle(&original), "changed original");
+        assert!(!recycle(&copy), "same path");
         assert!(copy.is_file());
 
         let _ = fs::remove_dir_all(&base);

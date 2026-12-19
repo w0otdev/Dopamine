@@ -1,6 +1,6 @@
-use super::{clean_button, fit_text_with_ellipsis, sub_bold_font, ClearScope, DopamineApp, PAD_X};
+use super::{clean_button, paint_line, sub_bold_font, ClearScope, DopamineApp, PAD_X};
 use crate::icons::{draw_category_icon, draw_spinner};
-use crate::model::{format_count, format_gb, Category};
+use crate::model::{format_count, format_gb, Category, CleanGroup, CLEAR_CACHE_THRESHOLD};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense};
 
 const MUTED: Color32 = Color32::from_rgba_premultiplied(141, 141, 147, 153); // secondaryLabel
@@ -11,6 +11,11 @@ enum Icon {
     None,
     Spinner,
     Category(Category),
+}
+
+pub(super) enum Command {
+    Review,
+    Quick,
 }
 
 pub(super) struct Row {
@@ -47,7 +52,8 @@ impl Footer {
         dt: f32,
         time: f64,
         scan_angle: f32,
-    ) -> bool {
+        active: bool,
+    ) -> Option<Command> {
         let changed = self.target.as_ref().is_none_or(|row| !row.same_view(&next));
         if changed {
             // Only the row actually on screen can leave. A rapid switch replaces
@@ -76,7 +82,7 @@ impl Footer {
         };
         self.alpha = alpha;
         let Some(row) = self.outgoing.as_ref().or(self.target.as_ref()) else {
-            return false;
+            return None;
         };
         let offset = 7.0 * (1.0 - alpha);
         let center_y = rect.center().y;
@@ -87,12 +93,9 @@ impl Footer {
             let bounds =
                 Rect::from_min_size(pos2(right - width, center_y - 16.0), vec2(width, 32.0));
             let cleaning = *button == clean_button::Action::Cleaning;
-            let enabled = !leaving && alpha >= 0.5 && !cleaning;
-            let id = if cleaning {
-                ui.id().with("footer_cleaning")
-            } else {
-                ui.id().with("footer_action")
-            };
+            let enabled = active && !leaving && alpha >= 0.85 && !cleaning;
+            let quick = *button == clean_button::Action::Quick;
+            let id = ui.id().with(("footer_action", quick, cleaning, row.icon));
             let sense = if enabled {
                 Sense::click()
             } else {
@@ -128,25 +131,55 @@ impl Footer {
                 focused,
             };
             button.paint(ui, id, bounds.translate(vec2(0.0, offset)), motion);
-            (bounds.left() - 16.0, clicked)
+            let mut end = bounds.left() - 16.0;
+            let mut command = clicked.then_some(if quick { Command::Quick } else { Command::Review });
+            if quick {
+                let review = clean_button::Action::Ready {
+                    label: "Review all".into(),
+                    deep: false,
+                };
+                let width = review.width(ui);
+                let rect = Rect::from_min_size(
+                    pos2(bounds.left() - width - 10.0, bounds.top()),
+                    vec2(width, bounds.height()),
+                );
+                let id = ui.id().with("review_all");
+                let response = ui.interact(rect, id, sense);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, review.label())
+                });
+                let focused = enabled && response.has_focus();
+                let hot = enabled && (response.hovered() || focused);
+                let down = enabled && response.is_pointer_button_down_on();
+                let motion = clean_button::Motion {
+                    alpha,
+                    press: super::motion::control(ui.ctx(), id.with("press"), down),
+                    hover: super::motion::control(ui.ctx(), id.with("hover"), hot),
+                    focused,
+                };
+                review.paint(ui, id, rect.translate(vec2(0.0, offset)), motion);
+                if enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    command = Some(Command::Review);
+                }
+                end = rect.left() - 16.0;
+            }
+            (end, command)
         } else {
-            (right, false)
+            (right, None)
         };
 
         // Pressing the message keeps the card's existing deselect/drag behavior.
         let message_y = center_y - 10.0;
         let message_rect =
             Rect::from_min_max(pos2(left, message_y - 10.0), pos2(text_end, message_y + 10.0));
-        let message_down = !leaving
+        let message_down = active && !leaving
             && ui.input(|i| {
                 i.pointer.primary_down()
                     && i.pointer
                         .press_origin()
                         .is_some_and(|pos| message_rect.contains(pos))
             });
-        let message_press = ui
-            .ctx()
-            .animate_bool_with_time(ui.id().with("footer_message_press"), message_down, 0.09)
+        let message_press = super::motion::control(ui.ctx(), ui.id().with("footer_message_press"), message_down)
             .max(self.press);
         let y = message_y + offset + message_press;
         let painter = ui.painter();
@@ -171,15 +204,14 @@ impl Footer {
             }
             Icon::None => {}
         }
-        let font = sub_bold_font(12.4);
-        let text = fit_text_with_ellipsis(ui, &row.message, font.clone(), text_end - text_x);
-        painter.text(
+        paint_line(
+            painter,
             pos2(text_x, y),
             Align2::LEFT_CENTER,
-            text,
-            font,
-            row.color
-                .gamma_multiply(alpha * (1.0 - 0.13 * message_press)),
+            &row.message,
+            sub_bold_font(12.4),
+            row.color.gamma_multiply(alpha * (1.0 - 0.13 * message_press)),
+            text_end - text_x,
         );
         clicked
     }
@@ -208,17 +240,6 @@ impl DopamineApp {
                 button: Some(clean_button::Action::Cleaning),
             };
         }
-        if let Some((scope, _)) = self.clear_armed {
-            return Row {
-                icon: scope.map_or(Icon::None, Icon::Category),
-                message: "Caches and build folders are deleted for good. Click Confirm.".into(),
-                color: Color32::from_rgb(0xFF, 0x9F, 0x0A), // systemOrange
-                button: Some(clean_button::Action::Ready {
-                    label: "Confirm".into(),
-                    deep: self.deep_mode,
-                }),
-            };
-        }
         if let Some(cat) = self.pinned_cat {
             let icon = Icon::Category(cat);
             if self.is_cat_clearable(cat) {
@@ -241,7 +262,13 @@ impl DopamineApp {
             let message = match cat {
                 Category::SystemData => "System data is immutable and protected by Windows.".into(),
                 Category::Apps => "Installed applications cannot be bulk cleared.".into(),
-                Category::Trash => "The Trash is already empty.".into(),
+                Category::Trash if self.trash_protected => {
+                    "Files just moved to Trash are protected until you rescan.".into()
+                }
+                Category::Trash if self.snapshot.categories[cat.index()].bytes > 0 => {
+                    "The Recycle Bin has changed. Rescan to review it.".into()
+                }
+                Category::Trash => "The Recycle Bin is empty.".into(),
                 _ => format!("Nothing to clear in {} right now.", cat.label()),
             };
             let color = if cat == Category::SystemData {
@@ -257,11 +284,8 @@ impl DopamineApp {
             };
         }
 
-        let (total_clearable, cat_count, reg_count) = self.clearable_all_summary();
-        let has_dism = self.deep_mode
-            && self.snapshot.has_dism_cleanup
-            && !self.cleared_cats_this_scan[Category::Installers.index()];
-        if (total_clearable == 0 || cat_count == 0) && reg_count == 0 && !has_dism {
+        let (total, categories, registry) = self.clearable_all_summary();
+        if categories == 0 {
             return Row {
                 icon: Icon::None,
                 message: "Nothing else is worth clearing right now.".into(),
@@ -270,82 +294,38 @@ impl DopamineApp {
             };
         }
 
-        let (msg, btn_label) = if self.deep_mode {
-            let label = if self.scope_needs_admin(ClearScope::All) {
-                "Deep clean (Admin)"
-            } else {
-                "Deep clean"
+        let quick = self.snapshot.browser_cache_bytes;
+        if quick >= CLEAR_CACHE_THRESHOLD && self.is_cat_clearable(Category::SocialBrowser) {
+            return Row {
+                icon: Icon::Category(Category::SocialBrowser),
+                message: format!(
+                    "Quick clean removes {} of browser cache only.",
+                    format_gb(quick)
+                ),
+                color: NORMAL,
+                button: Some(clean_button::Action::Quick),
             };
-            let text = match (total_clearable > 0, reg_count > 0, has_dism) {
-                (true, true, true) => format!(
-                    "Deep: {}, {} registry & WinSxS ready. Logins safe.",
-                    format_gb(total_clearable),
-                    format_count(reg_count)
-                ),
-                (true, true, false) => format!(
-                    "Deep: {} & {} registry entries ready. Logins safe.",
-                    format_gb(total_clearable),
-                    format_count(reg_count)
-                ),
-                (true, false, true) => format!(
-                    "Deep: {} & WinSxS component store ready. Logins safe.",
-                    format_gb(total_clearable)
-                ),
-                (false, true, true) => format!(
-                    "Deep: {} registry & WinSxS component store ready.",
-                    format_count(reg_count)
-                ),
-                (false, false, true) => {
-                    "Deep: WinSxS component store can be cleaned safely.".to_string()
-                }
-                _ => format!(
-                    "Deep: {} across {} categories ready. Logins safe.",
-                    format_gb(total_clearable),
-                    cat_count
-                ),
-            };
-            (text, label)
-        } else if total_clearable > 0 && reg_count > 0 {
-            (
-                format!(
-                    "{} & {} registry entries can be cleared. Logins stay safe.",
-                    format_gb(total_clearable),
-                    format_count(reg_count)
-                ),
-                "Clear all",
-            )
-        } else if total_clearable == 0 && reg_count > 0 {
-            (
-                format!(
-                    "{} abandoned registry entries can be cleared safely.",
-                    format_count(reg_count)
-                ),
-                "Clean registry",
-            )
-        } else if cat_count == 1 {
-            (
-                format!(
-                    "{} can be cleared safely. Logins stay untouched.",
-                    format_gb(total_clearable)
-                ),
-                "Clear all",
-            )
-        } else {
-            (
-                format!(
-                    "{} across {} categories can be cleared. Logins stay safe.",
-                    format_gb(total_clearable),
-                    cat_count
-                ),
-                "Clear all",
-            )
-        };
+        }
+
+        let windows = self.snapshot.groups.contains_key(&CleanGroup::Windows);
+        let mut parts = Vec::with_capacity(3);
+        if total > 0 {
+            parts.push(format_gb(total));
+        }
+        if registry > 0 {
+            parts.push(format!("{} registry entries", format_count(registry)));
+        }
+        if windows {
+            parts.push("Windows components".into());
+        }
+        let message = format!("{} to review", parts.join("  ·  "));
+        let label = if self.deep_mode { "Review deep clean" } else { "Review all" };
         Row {
             icon: Icon::None,
-            message: msg,
+            message,
             color: NORMAL,
             button: Some(clean_button::Action::Ready {
-                label: btn_label.to_string(),
+                label: label.into(),
                 deep: self.deep_mode,
             }),
         }

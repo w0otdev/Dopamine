@@ -6,7 +6,7 @@
 //! column for the current item and a rounded highlight on hover.
 
 use super::clean_button::paint_glass_pill;
-use super::{fit_text_with_ellipsis, motion, sub_bold_font};
+use super::{paint_line, motion, sub_bold_font};
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::icons::draw_check_icon;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui};
@@ -39,14 +39,18 @@ pub(super) fn dropdown(
     if enabled && response.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
-    let open = enabled && ui.memory(|m| m.is_popup_open(popup));
+    let open = ui.memory(|m| m.is_popup_open(popup));
+    if open && !enabled {
+        ui.memory_mut(|m| m.close_popup());
+    }
+    let open = enabled && open;
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
     let hover = motion::control(ui.ctx(), id.with("hover"), enabled && (response.hovered() || response.has_focus() || open));
     let press = motion::control(ui.ctx(), id.with("press"), enabled && response.is_pointer_button_down_on());
-    let alpha = if enabled { 1.0 } else { 0.45 };
+    let alpha = 0.45 + 0.55 * motion::control(ui.ctx(), id.with("enabled"), enabled);
     paint_glass_pill(
         ui,
         rect,
@@ -60,9 +64,9 @@ pub(super) fn dropdown(
         alpha,
     );
     let ink = Color32::from_rgb(0xD1, 0xD1, 0xD6).lerp_to_gamma(Color32::WHITE, hover).gamma_multiply(alpha);
-    let text = fit_text_with_ellipsis(ui, label, sub_bold_font(12.2), rect.width() - 38.);
     let p = ui.painter();
-    p.text(pos2(rect.left() + 13., rect.center().y), Align2::LEFT_CENTER, text, sub_bold_font(12.2), ink);
+    paint_line(p, pos2(rect.left() + 13., rect.center().y), Align2::LEFT_CENTER,
+        label, sub_bold_font(12.2), ink, rect.width() - 38.);
     chevrons(p, pos2(rect.right() - 14., rect.center().y), ink.gamma_multiply(0.75));
 
     let t = motion::control(ui.ctx(), popup.with("open"), open);
@@ -92,11 +96,15 @@ pub(super) fn dropdown(
     let panel = Rect::from_min_max(anchor + (full.min - anchor) * scale, anchor + (full.max - anchor) * scale);
 
     let mut chosen = None;
+    let opacity = ui.opacity();
+    let interactive = open && t >= 0.9 && opacity >= 0.8;
     egui::Area::new(popup)
+        .fade_in(false)
         .order(egui::Order::Foreground)
         .fixed_pos(full.min)
         .interactable(open)
         .show(ui.ctx(), |ui| {
+            ui.multiply_opacity(opacity);
             ui.allocate_exact_size(full.size(), Sense::hover());
             paint_glass(
                 ui,
@@ -127,8 +135,9 @@ pub(super) fn dropdown(
                 );
                 // Rows ride along with the scaling panel.
                 let draw = Rect::from_min_max(anchor + (row.min - anchor) * scale, anchor + (row.max - anchor) * scale);
-                let response = ui.interact(row, popup.with(index), Sense::click());
-                let hot = open && response.hovered();
+                let sense = if interactive { Sense::click() } else { Sense::hover() };
+                let response = ui.interact(draw, popup.with(index), sense);
+                let hot = interactive && (response.hovered() || response.has_focus());
                 if hot {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -146,7 +155,7 @@ pub(super) fn dropdown(
                     font.clone(),
                     Color32::WHITE,
                 );
-                if open && response.clicked() {
+                if interactive && response.clicked() {
                     chosen = Some(index);
                 }
             }

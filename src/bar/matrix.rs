@@ -233,31 +233,44 @@ impl Phosphor {
         }
     }
 
-    // Interpolate the light field within each category as its byte share changes.
+    // All LEDs in this column use the same horizontal interpolation. Compute
+    // the six density samples once, then interpolate vertically for each row.
+    pub fn column(&self, fraction: f32, width: f32) -> PhosphorColumn {
+        let x = (fraction * 4.0 - 0.5).clamp(0.0, 3.0);
+        let ix = (x as usize).min(2);
+        let levels = self.density.map(|row| {
+            let a = row[ix] as f32;
+            let b = row[ix + 1] as f32;
+            a + (b - a) * (x - ix as f32)
+        });
+        PhosphorColumn {
+            levels,
+            width_factor: (width / 8.0).clamp(0.0, 1.0),
+        }
+    }
+}
+
+pub(super) struct PhosphorColumn {
+    levels: [f32; 6],
+    width_factor: f32,
+}
+
+impl PhosphorColumn {
     pub fn intensity(
         &self,
         row: usize,
         col: usize,
-        fraction: f32,
         seed: usize,
         time: f32,
         pulse_amp: f32,
-        width: f32,
     ) -> f32 {
         const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-        let x = (fraction * 4.0 - 0.5).clamp(0.0, 3.0);
         let y = ((row as f32 - 1.0) * 5.0 / (BAR_ROWS - 4) as f32).clamp(0.0, 5.0);
-        let ix = (x as usize).min(2);
         let iy = (y as usize).min(4);
-        let sample = |r: usize| {
-            let a = self.density[r][ix] as f32;
-            let b = self.density[r][ix + 1] as f32;
-            a + (b - a) * (x - ix as f32)
-        };
-        let top = sample(iy);
-        let mut level = top + (sample(iy + 1) - top) * (y - iy as f32);
+        let top = self.levels[iy];
+        let mut level = top + (self.levels[iy + 1] - top) * (y - iy as f32);
         // Narrow panels flatten to a uniform fill so they span the full bar height.
-        level = 7.0 + (level - 7.0) * (width / 8.0).clamp(0.0, 1.0);
+        level = 7.0 + (level - 7.0) * self.width_factor;
         if row == 0 || row + 1 == BAR_ROWS {
             level = 11.0;
         } else if row + 2 == BAR_ROWS {
@@ -269,7 +282,7 @@ impl Phosphor {
         let threshold = BAYER[row % 4][(col + seed) % 4] as f32;
         let variation = (noise - 0.5) * 5.0 * (level * 0.4).min(1.0);
         let lit = (level - threshold + variation).clamp(0.0, 1.0);
-        let pulse = if pulse_amp > 0.0 {
+        let pulse = if pulse_amp > 0.0 && lit > 0.0 {
             0.035 * pulse_amp * (time * 1.4 + noise * std::f32::consts::TAU).sin()
         } else {
             0.0

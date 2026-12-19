@@ -1,5 +1,5 @@
 use super::clean_button::paint_glass_pill;
-use super::{bold_font, fit_text_with_ellipsis, motion, Group, Row};
+use super::{bold_font, paint_line, motion, Group, Pick, Row};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Ui};
 pub(super) struct Section {
     pub label: &'static str,
@@ -45,8 +45,47 @@ pub(super) const SECTIONS: [Section; 9] = [
     },
 ];
 
+#[derive(Default)]
+struct SectionCount {
+    available: usize,
+    selected: usize,
+}
 
-pub(super) fn show(ui: &Ui, bounds: Rect, rows: &[Row]) -> Option<usize> {
+#[derive(Default)]
+pub(super) struct Counts {
+    sections: [SectionCount; SECTIONS.len()],
+    pub available: usize,
+    pub backups: usize,
+    pub suggestions: Option<Pick>,
+    pub selected: usize,
+    pub restoring: usize,
+}
+
+impl Counts {
+    pub(super) fn from_rows(rows: &[Row]) -> Self {
+        let mut counts = Self {
+            suggestions: crate::tweaks::suggestion_action(rows),
+            ..Default::default()
+        };
+        for row in rows {
+            let selected = usize::from(row.selected.is_some());
+            counts.selected += selected;
+            counts.restoring += usize::from(row.selected == Some(Pick::Undo));
+            counts.backups += usize::from(row.restorable());
+            if row.group == Group::Legacy || row.blocked.is_some() {
+                continue;
+            }
+            counts.available += 1;
+            if let Some(index) = SECTIONS.iter().position(|s| s.groups.contains(&row.group)) {
+                counts.sections[index].available += 1;
+                counts.sections[index].selected += selected;
+            }
+        }
+        counts
+    }
+}
+
+pub(super) fn show(ui: &Ui, bounds: Rect, counts: &Counts) -> Option<usize> {
     let p = ui.painter();
     let cell = bounds.size() / 3.0;
     let mut clicked = None;
@@ -64,14 +103,7 @@ pub(super) fn show(ui: &Ui, bounds: Rect, rows: &[Row]) -> Option<usize> {
             clicked = Some(index);
         }
 
-        let mut available = 0;
-        let mut selected = 0;
-        for row in rows {
-            if section.groups.contains(&row.group) && row.blocked.is_none() {
-                available += 1;
-                selected += usize::from(row.selected.is_some());
-            }
-        }
+        let SectionCount { available, selected } = counts.sections[index];
         let count = if selected > 0 {
             format!("{selected} / {available}")
         } else {
@@ -122,9 +154,10 @@ pub(super) fn show(ui: &Ui, bounds: Rect, rows: &[Row]) -> Option<usize> {
             count_col,
         );
         let x = rect.left() + 16.0;
-        let font = bold_font(12.2);
-        let title = fit_text_with_ellipsis(ui, section.label, font.clone(), num_rect.left() - x - 8.0);
-        p.text(pos2(x, y), Align2::LEFT_CENTER, title, font, Color32::WHITE);
+        paint_line(
+            p, pos2(x, y), Align2::LEFT_CENTER, section.label, bold_font(12.2),
+            Color32::WHITE, num_rect.left() - x - 8.0,
+        );
     }
     clicked
 }

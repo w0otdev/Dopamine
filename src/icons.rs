@@ -48,18 +48,23 @@ fn draw_sf_symbol(
     color: Color32,
     angle: f32,
 ) {
-    let galley = painter.layout_no_wrap(String::from(glyph), sf_symbol_font(size), color);
+    let galley = painter.layout_no_wrap(String::from(glyph), sf_symbol_font(size), Color32::WHITE);
     let vc = if galley.mesh_bounds.is_finite() {
         galley.mesh_bounds.center().to_vec2()
     } else {
         galley.rect.center().to_vec2()
     };
+    if angle == 0.0 {
+        painter.galley_with_override_text_color(center - vc, galley, color);
+        return;
+    }
     let (sin_a, cos_a) = angle.sin_cos();
     let rotated = vec2(vc.x * cos_a - vc.y * sin_a, vc.x * sin_a + vc.y * cos_a);
     let pos = center - rotated;
 
-    let mut shape = egui::epaint::TextShape::new(pos, galley, Color32::WHITE);
-    shape.angle = angle;
+    let shape = egui::epaint::TextShape::new(pos, galley, Color32::WHITE)
+        .with_override_text_color(color)
+        .with_angle(angle);
     painter.add(egui::Shape::Text(shape));
 }
 

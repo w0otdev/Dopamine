@@ -239,6 +239,8 @@ impl StorageBarState {
         color: Color32,
         count: usize,
     ) {
+        let linear = eframe::egui::Rgba::from(color);
+        let emission = [linear.r(), linear.g(), linear.b()];
         for _ in 0..count.min(MAX_PARTICLES.saturating_sub(self.particles.len())) {
             let pos = pos2(
                 x + (self.next_rand() - 0.5) * 2.0,
@@ -258,7 +260,7 @@ impl StorageBarState {
                 max_life,
                 size,
                 phase,
-                color,
+                emission,
             });
         }
     }
@@ -297,15 +299,14 @@ impl StorageBarState {
                 continue;
             }
             let hot = 1.0 - ease(t * 3.5);
-            let color = eframe::egui::Rgba::from(p.color);
             dust.push([
                 pos.x,
                 pos.y,
                 p.size * (1.0 - 0.65 * t),
                 power * (2.8 + 2.2 * hot),
-                color.r(),
-                color.g(),
-                color.b(),
+                p.emission[0],
+                p.emission[1],
+                p.emission[2],
                 hot,
             ]);
         }

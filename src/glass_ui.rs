@@ -7,6 +7,8 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use wgpu::util::DeviceExt as _;
 
+const GLASS_MARGIN: f32 = 4.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GlassMode {
@@ -227,15 +229,19 @@ impl LiquidGlassRenderer {
             self.bind_group = bg;
             self.staging
                 .resize((self.slot_stride * self.capacity_slots as u64) as usize, 0);
+            self.dirty_flush = true;
         }
-        self.dirty_flush = true;
         slot
     }
 
     fn write_slot(&mut self, slot: u32, uniform: &GlassUniform) {
         let off = (slot as u64 * self.slot_stride) as usize;
         let bytes = bytemuck::bytes_of(uniform);
-        self.staging[off..off + bytes.len()].copy_from_slice(bytes);
+        let previous = &mut self.staging[off..off + bytes.len()];
+        if &*previous != bytes {
+            previous.copy_from_slice(bytes);
+            self.dirty_flush = true;
+        }
     }
 
     fn flush(&mut self, queue: &wgpu::Queue) {
@@ -362,7 +368,7 @@ impl CallbackTrait for GlassCallback {
 
     fn paint(
         &self,
-        _info: egui::PaintCallbackInfo,
+        info: egui::PaintCallbackInfo,
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &CallbackResources,
     ) {
@@ -373,6 +379,41 @@ impl CallbackTrait for GlassCallback {
         let dyn_offset = (slot as u64 * renderer.slot_stride) as u32;
         render_pass.set_pipeline(&renderer.pipeline);
         render_pass.set_bind_group(0, &renderer.bind_group, &[dyn_offset]);
+
+        // The window rim has a transparent interior. Keep its original viewport
+        // and shader coordinates, rasterizing four disjoint strips around it.
+        if self.spec.mode == GlassMode::FrameRim
+            && self.spec.corner_radius > 0.0
+            && info.clip_rect.contains_rect(info.viewport)
+        {
+            let vp = info.viewport_in_pixels();
+            let x = vp.left_px as u32;
+            let y = vp.top_px as u32;
+            let w = vp.width_px as u32;
+            let h = vp.height_px as u32;
+            let scale = info.pixels_per_point.max(1.0);
+            let pad = ((self.spec.corner_radius + GLASS_MARGIN) * scale).ceil() as u32 + 1;
+            if w > 2 * pad && h > 2 * pad {
+                let middle = h - 2 * pad;
+                for (left, top, width, height) in [
+                    (x, y, w, pad),
+                    (x, y + h - pad, w, pad),
+                    (x, y + pad, pad, middle),
+                    (x + w - pad, y + pad, pad, middle),
+                ] {
+                    render_pass.set_scissor_rect(left, top, width, height);
+                    render_pass.draw(0..3, 0..1);
+                }
+                let clip = info.clip_rect_in_pixels();
+                render_pass.set_scissor_rect(
+                    clip.left_px as u32,
+                    clip.top_px as u32,
+                    clip.width_px as u32,
+                    clip.height_px as u32,
+                );
+                return;
+            }
+        }
         render_pass.draw(0..3, 0..1);
     }
 }
@@ -383,12 +424,15 @@ pub fn paint_glass(ui: &egui::Ui, rect: Rect, mut spec: GlassSpec) {
     if spec.alpha <= 0.002 || !rect.is_positive() {
         return;
     }
-    let margin = 4.0;
-    let callback_rect = rect.expand(margin).intersect(ui.clip_rect());
+    let callback_rect = rect.expand(GLASS_MARGIN).intersect(ui.clip_rect());
     if !callback_rect.is_positive() {
         return;
     }
-    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let pointer = if spec.mode == GlassMode::FrameRim {
+        None
+    } else {
+        ui.input(|i| i.pointer.hover_pos())
+    };
     let frame_nr = ui.ctx().cumulative_pass_nr();
     ui.painter().add(egui_wgpu::Callback::new_paint_callback(
         callback_rect,

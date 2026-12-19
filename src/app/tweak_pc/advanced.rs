@@ -1,5 +1,5 @@
 use super::{
-    apply_glass_widget_visuals, back_button, bold_font, button, dropdown, fit_text_with_ellipsis,
+    apply_glass_widget_visuals, back_button, bold_font, button, dropdown, paint_line,
     last_toolbar_action, motion, muted_ink, paint_glass_capsule,
     primary_button, refresh_button, reg_font, sub_bold_font,
     tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
@@ -15,6 +15,9 @@ pub(super) struct Editor {
     selected: usize,
     source: Source,
     profile: Profile,
+    previous_profile: Option<Profile>,
+    profile_side: bool,
+    rows: motion::Blend<(bool, usize)>,
     tab: usize,
     tab_slide: motion::Slide,
     source_slide: motion::Slide,
@@ -31,6 +34,9 @@ impl Editor {
             selected: 0,
             source,
             profile,
+            previous_profile: None,
+            profile_side: false,
+            rows: motion::Blend::new((false, 0)),
             tab: 0,
             tab_slide: motion::Slide::new(0),
             source_slide: motion::Slide::new(0),
@@ -41,7 +47,9 @@ impl Editor {
     fn select(&mut self, selected: usize, source: Source) {
         self.selected = selected;
         self.source = source;
-        self.profile = Profile::load(&self.plans[selected], source);
+        let next = Profile::load(&self.plans[selected], source);
+        self.previous_profile = Some(std::mem::replace(&mut self.profile, next));
+        self.profile_side = !self.profile_side;
         self.notice = None;
     }
 
@@ -57,13 +65,13 @@ impl Editor {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, card: Rect, footer: Rect) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, card: Rect, footer: Rect, interactive: bool) -> bool {
         let left = card.left() + PAD_X;
         let right = card.right() - PAD_X;
         let top = card.top();
         let dirty = self.profile.values().any(Values::changed);
         let back = last_toolbar_action(card, 96.0);
-        let back_clicked = back_button(ui, back, "Power", true);
+        let back_clicked = back_button(ui, back, "Power", true) && interactive;
         ui.painter().text(
             card.min + vec2(PAD_X, 20.0),
             Align2::LEFT_TOP,
@@ -77,12 +85,12 @@ impl Editor {
         } else {
             refresh_button(ui, refresh)
         };
-        if reload {
+        if reload && interactive {
             self.refresh();
             ui.ctx().request_repaint();
         }
         let plan = Rect::from_min_size(refresh.left_top() - vec2(238.0, 0.0), vec2(226.0, 28.0));
-        self.plan_picker(ui, plan, dirty);
+        self.plan_picker(ui, plan, dirty, interactive);
 
         let y = top + 79.0;
         let tab_segments = [
@@ -116,6 +124,7 @@ impl Editor {
             &mut self.tab_slide,
             self.tab,
             &tab_segments,
+            interactive,
         ) {
             self.tab = next_tab;
             ui.ctx().request_repaint();
@@ -149,6 +158,7 @@ impl Editor {
             &mut self.source_slide,
             source_index,
             &source_segments,
+            interactive,
         ) {
             let source = if next_source == 0 {
                 Source::PluggedIn
@@ -159,24 +169,44 @@ impl Editor {
             ui.ctx().request_repaint();
         }
 
-        let rows = &mut self.profile.groups[self.tab].rows;
-        let list_top = top + 106.0;
-        let row_h = 68.0;
-        for (index, row) in rows.iter_mut().enumerate() {
-            let bounds = Rect::from_min_size(
-                pos2(left, list_top + index as f32 * row_h),
-                vec2(right - left, row_h),
-            );
-            if edit_row(ui, bounds, row) {
-                self.notice = None;
-                ui.ctx().request_repaint();
+        let time = ui.input(|i| i.time);
+        let target = (self.profile_side, self.tab);
+        let panels = self.rows.frame(ui.ctx(), time, target);
+        if panels.iter().all(|((side, _), t)| *side == self.profile_side || *t == 0.0) {
+            self.previous_profile = None;
+        }
+        for ((side, tab), t) in panels {
+            if t <= 0.0 {
+                continue;
+            }
+            let profile = if side == self.profile_side {
+                &mut self.profile
+            } else if let Some(previous) = &mut self.previous_profile {
+                previous
+            } else {
+                continue;
+            };
+            let current = (side, tab) == target;
+            let editable = interactive && current && t >= 0.9;
+            let mut pane = ui.new_child(egui::UiBuilder::new().id_salt(("power_rows", side, tab)).max_rect(card));
+            pane.multiply_opacity(t * t);
+            for (index, row) in profile.groups[tab].rows.iter_mut().enumerate() {
+                let shift = (1.0 - t) * (4.0 + index as f32) * if current { 1.0 } else { -1.0 };
+                let bounds = Rect::from_min_size(
+                    pos2(left, top + 106.0 + index as f32 * 68.0 + shift),
+                    vec2(right - left, 68.0),
+                );
+                if edit_row(&mut pane, bounds, row, editable) {
+                    self.notice = None;
+                    ui.ctx().request_repaint();
+                }
             }
         }
-        self.footer(ui, footer);
+        self.footer(ui, footer, interactive);
         back_clicked
     }
 
-    fn plan_picker(&mut self, ui: &mut Ui, rect: Rect, dirty: bool) {
+    fn plan_picker(&mut self, ui: &mut Ui, rect: Rect, dirty: bool, interactive: bool) {
         let mut picker = control_ui(ui, "plan", rect, 14);
         if dirty {
             picker.disable();
@@ -203,13 +233,13 @@ impl Editor {
         response
             .on_hover_text("Choose the power plan to edit.")
             .on_disabled_hover_text("Apply or discard changes before switching plans.");
-        if selected != self.selected {
+        if interactive && !dirty && selected != self.selected {
             self.select(selected, self.source);
             ui.ctx().request_repaint();
         }
     }
 
-    fn footer(&mut self, ui: &Ui, rect: Rect) {
+    fn footer(&mut self, ui: &Ui, rect: Rect, interactive: bool) {
         let left = rect.left() + PAD_X;
         let y = rect.center().y;
         let count = self.profile.values().filter(|v| v.changed()).count();
@@ -231,13 +261,13 @@ impl Editor {
             .on_hover_text(
                 "Stage original values across all three tabs for this plan and power source.",
             )
-            .clicked()
+            .clicked() && interactive
         {
             self.profile.restore();
             self.notice = None;
             ui.ctx().request_repaint();
         }
-        if apply.clicked() {
+        if interactive && apply.clicked() {
             let result = self.profile.apply();
             self.refresh();
             if let Err(err) = result {
@@ -286,11 +316,10 @@ impl Editor {
         .into_iter()
         .enumerate()
         {
-            let clipped = fit_text_with_ellipsis(ui, text, font.clone(), width);
-            let bounds =
-                ui.painter()
-                    .text(pos2(left, line), Align2::LEFT_CENTER, &clipped, font, color);
-            if clipped != text {
+            let (bounds, clipped) = paint_line(
+                ui.painter(), pos2(left, line), Align2::LEFT_CENTER, text, font, color, width,
+            );
+            if clipped {
                 ui.interact(
                     bounds,
                     ui.id().with(("power_notice", index)),
@@ -318,6 +347,7 @@ fn segmented_control(
     slide: &mut motion::Slide,
     selected: usize,
     segments: &[Segment<'_>],
+    interactive: bool,
 ) -> Option<usize> {
     let pad = 3.0;
     let total_w: f32 = segments.iter().map(|s| s.width).sum();
@@ -342,12 +372,12 @@ fn segmented_control(
     let mut seg_rects = [Rect::NOTHING; 3];
     let mut x = track.left() + pad;
     let mut clicked = None;
-    let mut hovered_idx = None;
+    let mut hovers = [0.0; 3];
     for (index, seg) in segments.iter().enumerate() {
         let seg_rect = Rect::from_min_size(pos2(x, inner_top), vec2(seg.width, inner_h));
         seg_rects[index] = seg_rect;
         x += seg.width;
-        let sense = if seg.enabled {
+        let sense = if interactive && seg.enabled {
             Sense::click()
         } else {
             Sense::hover()
@@ -361,14 +391,14 @@ fn segmented_control(
                 seg.label,
             )
         });
-        if seg.enabled && index != selected {
-            if response.hovered() || response.has_focus() {
-                hovered_idx = Some(index);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if response.clicked() {
-                clicked = Some(index);
-            }
+        let enabled = interactive && seg.enabled && index != selected;
+        let hot = enabled && (response.hovered() || response.has_focus());
+        hovers[index] = motion::control(ui.ctx(), response.id.with("hover"), hot);
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if enabled && response.clicked() {
+            clicked = Some(index);
         }
         if let Some(tip) = seg.tooltip {
             response.on_hover_text(tip);
@@ -378,8 +408,10 @@ fn segmented_control(
     let time = ui.input(|i| i.time);
     let target = clicked.unwrap_or(selected);
     let pos = slide.position(ui.ctx(), time, target);
-    if let Some(idx) = hovered_idx {
-        p.rect_filled(seg_rects[idx], inner_r, Color32::from_white_alpha(14));
+    for (rect, hover) in seg_rects.iter().zip(hovers) {
+        if hover > 0.0 {
+            p.rect_filled(*rect, inner_r, Color32::from_white_alpha((14.0 * hover) as u8));
+        }
     }
 
     let count = segments.len();
@@ -419,13 +451,11 @@ fn segmented_control(
 
     for (index, seg) in segments.iter().enumerate() {
         let proximity = (1.0 - (pos - index as f32).abs()).clamp(0.0, 1.0);
-        let ink = if !seg.enabled {
-            tertiary_label()
-        } else {
-            muted_ink().lerp_to_gamma(WHITE, proximity)
-        };
-        // Tabs with unsaved edits use the selection blue instead of a dot.
-        let ink = if seg.enabled && seg.changed { ink.lerp_to_gamma(BLUE, 0.85) } else { ink };
+        let id = ui.id().with((id_salt, index));
+        let enabled = motion::control(ui.ctx(), id.with("enabled"), seg.enabled);
+        let edited = motion::control(ui.ctx(), id.with("edited"), seg.enabled && seg.changed);
+        let active_ink = muted_ink().lerp_to_gamma(WHITE, proximity.max(hovers[index]));
+        let ink = tertiary_label().lerp_to_gamma(active_ink, enabled).lerp_to_gamma(BLUE, 0.85 * edited);
         p.text(
             seg_rects[index].center(),
             Align2::CENTER_CENTER,
@@ -450,7 +480,7 @@ fn control_ui(ui: &mut Ui, label: &str, rect: Rect, corner_radius: u8) -> Ui {
     child
 }
 
-fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
+fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, interactive: bool) -> bool {
     let setting = row.setting;
     let y = rect.center().y;
     let x = rect.left() + 16.0;
@@ -465,15 +495,10 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
         bold_font(13.0),
         WHITE,
     );
-    let detail = fit_text_with_ellipsis(ui, setting.detail, reg_font(11.8), width);
-    let bounds = painter.text(
-        pos2(x, y),
-        Align2::LEFT_CENTER,
-        &detail,
-        reg_font(11.8),
-        muted_ink(),
+    let (bounds, clipped) = paint_line(
+        painter, pos2(x, y), Align2::LEFT_CENTER, setting.detail, reg_font(11.8), muted_ink(), width,
     );
-    if detail != setting.detail {
+    if clipped {
         ui.interact(
             bounds,
             ui.id().with(("detail", setting.label)),
@@ -509,19 +534,16 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
         ));
         color = GREEN;
     }
-    if values.changed() {
-        color = BLUE;
-        painter.rect_filled(rect.shrink2(vec2(4.0, 2.0)), 10.0, Color32::from_white_alpha(10));
+    let id = ui.id().with(("power_value", setting.label));
+    let edited = motion::control(ui.ctx(), id.with("edited"), values.changed());
+    color = color.lerp_to_gamma(BLUE, edited);
+    if edited > 0.0 {
+        painter.rect_filled(rect.shrink2(vec2(4.0, 2.0)), 10.0, Color32::from_white_alpha((10.0 * edited) as u8));
     }
-    let clipped = fit_text_with_ellipsis(ui, &status, sub_bold_font(11.5), width);
-    let bounds = painter.text(
-        pos2(x, y + 17.0),
-        Align2::LEFT_CENTER,
-        &clipped,
-        sub_bold_font(11.5),
-        color,
+    let (bounds, clipped) = paint_line(
+        painter, pos2(x, y + 17.0), Align2::LEFT_CENTER, &status, sub_bold_font(11.5), color, width,
     );
-    if status != clipped {
+    if clipped {
         ui.interact(
             bounds,
             ui.id().with(("power_value", setting.label)),
@@ -533,11 +555,15 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
     let previous = values.draft;
     let mut child = control_ui(ui, setting.label, control, 12);
     if setting.choices.is_empty() {
+        let mut draft = values.draft;
         child.add(
-            egui::Slider::new(&mut values.draft, 0..=100)
+            egui::Slider::new(&mut draft, 0..=100)
                 .suffix("%")
                 .trailing_fill(true),
         );
+        if interactive {
+            values.draft = draft;
+        }
     } else {
         let current = setting.display(values.draft);
         if let Some(index) = dropdown(
@@ -547,20 +573,23 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row) -> bool {
             &current,
             setting.choices,
             Some(values.draft as usize),
-            true,
+            interactive,
         ) {
             values.draft = index as u32;
         }
     }
     let reset = Rect::from_center_size(pos2(right - 34.0, y), vec2(68.0, 26.0));
-    if values.changed() {
-        if button(ui, reset, ("power_row_reset", setting.label), "Revert", true, false).clicked() {
-            values.draft = values.current;
+    let restorable = values.current != values.original;
+    let visible = motion::control(ui.ctx(), id.with("reset"), restorable || values.changed());
+    if visible > 0.0 {
+        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt(id.with("action")).max_rect(reset));
+        layer.multiply_opacity(visible);
+        let revert = values.changed() || !restorable;
+        let label = if revert { "Revert" } else { "Restore" };
+        let response = button(&layer, reset, label, label, true, false);
+        if interactive && visible > 0.9 && response.clicked() {
+            values.draft = if revert { values.current } else { values.original };
         }
-    } else if values.current != values.original
-        && button(ui, reset, ("power_row_reset", setting.label), "Restore", true, false).clicked()
-    {
-        values.draft = values.original;
     }
     previous != values.draft
 }

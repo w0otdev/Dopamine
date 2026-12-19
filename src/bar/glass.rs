@@ -1,4 +1,4 @@
-use super::{BAR_COLS, BAR_ROWS};
+use super::{DotGrid, BAR_COLS, BAR_ROWS};
 use crate::glass_ui::color_to_linear_unpremul;
 use bytemuck::{Pod, Zeroable};
 use eframe::{
@@ -66,7 +66,8 @@ pub(super) struct StorageGlassResources {
     dummy_tex_view: wgpu::TextureView,
     targets: Option<Targets>,
     is_srgb_target: bool,
-    last_scene_key: u64,
+    uploaded_dots: Option<Arc<DotGrid>>,
+    last_uniform: Option<BarUniform>,
 }
 
 impl StorageGlassResources {
@@ -430,7 +431,8 @@ impl StorageGlassResources {
             dummy_tex_view,
             targets: None,
             is_srgb_target: target_format.is_srgb(),
-            last_scene_key: 0,
+            uploaded_dots: None,
+            last_uniform: None,
         }
     }
 
@@ -530,7 +532,34 @@ impl StorageGlassResources {
             downsample_bgs,
             composite_bg,
         });
-        self.last_scene_key = 0;
+        self.last_uniform = None;
+    }
+
+    fn update_viewport(&self, queue: &wgpu::Queue, width: u32, height: u32, scale: f32, margin: f32) {
+        let bloom = BloomUniform {
+            params: [
+                width as f32,
+                height as f32,
+                scale,
+                if self.is_srgb_target { 1.0 } else { 0.0 },
+            ],
+        };
+        queue.write_buffer(&self.bloom_ubo, 0, bytemuck::bytes_of(&bloom));
+        let dust = DustUniform {
+            viewport_px: [width as f32, height as f32, scale, margin],
+        };
+        queue.write_buffer(&self.dust_ubo, 0, bytemuck::bytes_of(&dust));
+
+        let half_w = width.div_ceil(2);
+        let half_h = height.div_ceil(2);
+        for (mip, buffer) in self.downsample_ubos.iter().enumerate() {
+            let src_w = (half_w >> mip).max(1);
+            let src_h = (half_h >> mip).max(1);
+            let downsample = BloomUniform {
+                params: [src_w as f32, src_h as f32, scale, 0.0],
+            };
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&downsample));
+        }
     }
 }
 
@@ -547,7 +576,7 @@ pub(crate) fn init_resources(
 #[derive(Default)]
 pub(super) struct GlassRim;
 
-pub(super) struct BarPaintInput<'a> {
+pub(super) struct BarPaintInput {
     pub frame: egui::Rect,
     pub pointer: Option<egui::Pos2>,
     pub bands: [[f32; 4]; 9],
@@ -559,9 +588,7 @@ pub(super) struct BarPaintInput<'a> {
     pub radius: f32,
     pub step_px: [f32; 2],
     pub frame_px: [f32; 2],
-    pub dot_pixels: &'a [u8],
-    pub grid_dirty: bool,
-    pub scene_hash: u64,
+    pub dots: Arc<DotGrid>,
     pub dust: Vec<[f32; 8]>,
 }
 
@@ -580,13 +607,12 @@ struct StorageBarCallback {
     empty_dot: [f32; 4],
     bands: [[f32; 4]; 9],
     backings: [[f32; 4]; 9],
-    dot_pixels: Option<Arc<[u8]>>,
-    scene_hash: u64,
+    dots: Arc<DotGrid>,
     dust: Vec<[f32; 8]>,
 }
 
 impl GlassRim {
-    pub(super) fn paint(&self, ui: &egui::Ui, input: BarPaintInput<'_>) {
+    pub(super) fn paint(&self, ui: &egui::Ui, input: BarPaintInput) {
         let scale = ui.ctx().pixels_per_point();
         let margin_px = (20.0 * scale).round();
         let used_px = input.bands.iter().map(|b| b[3]).fold(0.0_f32, f32::max);
@@ -621,8 +647,7 @@ impl GlassRim {
                 empty_dot,
                 bands,
                 backings,
-                dot_pixels: input.grid_dirty.then(|| Arc::from(input.dot_pixels)),
-                scene_hash: input.scene_hash,
+                dots: input.dots,
                 dust: input.dust,
             },
         ));
@@ -652,7 +677,12 @@ impl CallbackTrait for StorageBarCallback {
         let vp_h = ((self.callback_rect.height() * screen_descriptor.pixels_per_point).round() as u32).max(1);
         res.ensure_targets(device, vp_w, vp_h);
 
-        if let Some(pixels) = &self.dot_pixels {
+        // Compare against the last prepared frame. egui can discard an earlier
+        // UI pass, so a CPU cache hit alone cannot tell us what the GPU has.
+        let grid_changed = res.uploaded_dots.as_ref().is_none_or(|previous| {
+            !Arc::ptr_eq(previous, &self.dots) && previous[..] != self.dots[..]
+        });
+        if grid_changed {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &res.dot_tex,
@@ -660,7 +690,7 @@ impl CallbackTrait for StorageBarCallback {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                pixels,
+                bytemuck::cast_slice(&self.dots[..]),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some((BAR_COLS * 4) as u32),
@@ -682,16 +712,6 @@ impl CallbackTrait for StorageBarCallback {
                 self.frame_px[0],
             ],
             None => [0.0, 0.0, 0.0, self.frame_px[0]],
-        };
-
-        let needs_redraw = res.last_scene_key != self.scene_hash || !self.dust.is_empty();
-        if !needs_redraw {
-            return Vec::new();
-        }
-        res.last_scene_key = if self.dust.is_empty() {
-            self.scene_hash
-        } else {
-            0
         };
 
         let bar_uniform = BarUniform {
@@ -716,17 +736,24 @@ impl CallbackTrait for StorageBarCallback {
             bands: self.bands,
             backings: self.backings,
         };
-        queue.write_buffer(&res.bar_ubo, 0, bytemuck::bytes_of(&bar_uniform));
-
-        let bloom_uniform = BloomUniform {
-            params: [
-                vp_w as f32,
-                vp_h as f32,
-                self.scale,
-                if res.is_srgb_target { 1.0 } else { 0.0 },
-            ],
-        };
-        queue.write_buffer(&res.bloom_ubo, 0, bytemuck::bytes_of(&bloom_uniform));
+        let uniform_changed = res.last_uniform.as_ref().is_none_or(|previous| {
+            bytemuck::bytes_of(previous) != bytemuck::bytes_of(&bar_uniform)
+        });
+        res.uploaded_dots = Some(Arc::clone(&self.dots));
+        if !grid_changed && !uniform_changed && self.dust.is_empty() {
+            return Vec::new();
+        }
+        if uniform_changed {
+            // Target recreation clears last_uniform. A DPI change can also
+            // change the scale or rounded margin at the same viewport size.
+            if res.last_uniform.as_ref().is_none_or(|previous| {
+                previous.geometry_px[..2] != bar_uniform.geometry_px[..2]
+            }) {
+                res.update_viewport(queue, vp_w, vp_h, self.scale, self.margin_px);
+            }
+            queue.write_buffer(&res.bar_ubo, 0, bytemuck::bytes_of(&bar_uniform));
+            res.last_uniform = Some(bar_uniform);
+        }
 
         if !self.dust.is_empty() {
             if self.dust.len() > res.dust_capacity {
@@ -738,10 +765,6 @@ impl CallbackTrait for StorageBarCallback {
                     mapped_at_creation: false,
                 });
             }
-            let dust_uniform = DustUniform {
-                viewport_px: [vp_w as f32, vp_h as f32, self.scale, self.margin_px],
-            };
-            queue.write_buffer(&res.dust_ubo, 0, bytemuck::bytes_of(&dust_uniform));
             queue.write_buffer(&res.dust_vbo, 0, bytemuck::cast_slice(&self.dust));
         }
 
@@ -798,16 +821,7 @@ impl CallbackTrait for StorageBarCallback {
         }
 
         // Pass 3b: Downsample mip 0 -> 1 -> 2 -> 3 for multi-radius bloom.
-        let hw = vp_w.div_ceil(2).max(1);
-        let hh = vp_h.div_ceil(2).max(1);
         for mip in 1..(BLOOM_MIPS as usize) {
-            let src_w = (hw >> (mip - 1)).max(1);
-            let src_h = (hh >> (mip - 1)).max(1);
-            let ds_u = BloomUniform {
-                params: [src_w as f32, src_h as f32, self.scale, 0.0],
-            };
-            queue.write_buffer(&res.downsample_ubos[mip - 1], 0, bytemuck::bytes_of(&ds_u));
-
             let mut pass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bar_bloom_downsample_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

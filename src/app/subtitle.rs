@@ -1,0 +1,166 @@
+use super::{
+    bold_font, clean_button, paint_line, motion, paint_immutable_badge, reg_font,
+    DopamineApp, CARD_BG, PAD_X, SECONDARY_LABEL, SYSTEM_BLUE, SYSTEM_GREEN,
+};
+use crate::icons::{draw_category_icon, draw_check_icon, draw_open_arrow_icon};
+use crate::model::{format_gb, Category};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Ui};
+use std::process::Command;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Empty,
+    Progress(&'static str, char),
+    Category(Category),
+    Result(bool),
+    Available,
+}
+
+pub(super) struct Subtitle {
+    blend: motion::Blend<Kind>,
+    current: Kind,
+    details: [String; 2],
+}
+
+impl Default for Subtitle {
+    fn default() -> Self {
+        Self {
+            blend: motion::Blend::new(Kind::Empty),
+            current: Kind::Empty,
+            details: Default::default(),
+        }
+    }
+}
+
+impl DopamineApp {
+    pub(super) fn show_subtitle(
+        &mut self,
+        ui: &Ui,
+        card: Rect,
+        time: f64,
+        active: bool,
+        tabs: &motion::CategoryFrame,
+    ) {
+        let drive = self.selected_drive.chars().next().unwrap_or_default();
+        let next = if self.is_scanning {
+            let lead = if self.deep_mode { "Deep scanning" } else { "Calculating" };
+            Kind::Progress(lead, drive)
+        } else if let Some(lead) = self.clearing {
+            Kind::Progress(lead, drive)
+        } else if let Some(cat) = self.active_focus() {
+            Kind::Category(cat)
+        } else if let Some(result) = &self.last_cleanup {
+            Kind::Result(result.complete)
+        } else {
+            Kind::Available
+        };
+        let layers = self.subtitle.blend.frame(ui.ctx(), time, next);
+        let changed = self.subtitle.current != next;
+        self.subtitle.current = next;
+        let right = card.right() - PAD_X;
+        let painter = ui.painter();
+
+        for (slot, (kind, t)) in layers.into_iter().enumerate() {
+            let detail = &mut self.subtitle.details[slot];
+            // Keep both lines until the old one is fully transparent. A new
+            // worker event may already have replaced the underlying snapshot.
+            if kind == next {
+                match kind {
+                    Kind::Progress(..) if *detail != self.status_path => {
+                        detail.clone_from(&self.status_path);
+                    }
+                    Kind::Category(cat) if changed => {
+                        *detail = self.snapshot.categories[cat.index()].detail_summary(cat);
+                    }
+                    Kind::Result(_) => {
+                        if let Some(result) = &self.last_cleanup {
+                            if *detail != result.message {
+                                detail.clone_from(&result.message);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if t <= 0.0 {
+                continue;
+            }
+            let alpha = t * t;
+            let rise = if kind == next { 3.0 } else { -3.0 };
+            let origin = card.min + vec2(PAD_X, 56.0 + rise * (1.0 - t));
+            let white = Color32::WHITE.gamma_multiply(alpha);
+            let muted = SECONDARY_LABEL.gamma_multiply(alpha);
+            let mut x = origin.x;
+            match kind {
+                Kind::Empty => {}
+                Kind::Progress(lead, _) => {
+                    let heading = painter.text(origin, Align2::LEFT_TOP, lead, bold_font(12.5),
+                        Color32::from_gray(202).gamma_multiply(alpha));
+                    x = heading.right() + 9.0;
+                    paint_line(painter, pos2(x, origin.y + 0.3), Align2::LEFT_TOP, detail, reg_font(12.2), muted, right - x);
+                }
+                Kind::Category(cat) => {
+                    let cy = origin.y + 7.5;
+                    let icon = Rect::from_min_size(origin, vec2(15.0, 15.0));
+                    draw_category_icon(painter, icon, cat, alpha);
+                    let label = painter.text(origin + vec2(22.0, 0.0), Align2::LEFT_TOP,
+                        cat.label(), bold_font(12.5), white);
+                    let bytes = format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64);
+                    let size = painter.text(pos2(label.right() + 8.0, origin.y), Align2::LEFT_TOP,
+                        bytes, reg_font(12.3), muted);
+                    x = size.right() + 9.0;
+                    if cat == Category::SystemData {
+                        x += paint_immutable_badge(painter, pos2(x, cy), alpha, 9.5, false) + 9.0;
+                    }
+                    let pin = tabs.pinned[cat.index()];
+                    let mut end = right;
+                    if cat == Category::Trash && pin > 0.0 {
+                        let enabled = active && kind == next && self.pinned_cat == Some(cat) && t > 0.9;
+                        open_trash(ui, pos2(right, cy), alpha * pin, enabled);
+                        end -= 68.0;
+                    }
+                    paint_line(painter, pos2(x, origin.y + 0.5), Align2::LEFT_TOP, detail, reg_font(12.0), muted, end - x);
+                }
+                Kind::Result(_) | Kind::Available => {
+                    let available = format!("{} available", format_gb(self.display_free_f.round().max(0.0) as u64));
+                    if let Kind::Result(complete) = kind {
+                        if complete {
+                            draw_check_icon(painter, origin + vec2(7.0, 7.5), 13.0, SYSTEM_GREEN.gamma_multiply(alpha));
+                            x += 20.0;
+                        }
+                        let (rect, clipped) = paint_line(
+                            painter, pos2(x, origin.y), Align2::LEFT_TOP, detail, bold_font(12.5), white, right - x - 142.0,
+                        );
+                        if kind == next && clipped {
+                            ui.interact(rect, ui.id().with("cleanup_result"), Sense::hover()).on_hover_text(detail.as_str());
+                        }
+                        x = rect.right() + 7.0;
+                    }
+                    painter.text(pos2(x, origin.y), Align2::LEFT_TOP, available, reg_font(12.5), muted);
+                }
+            }
+        }
+    }
+}
+
+fn open_trash(ui: &Ui, right: Pos2, alpha: f32, enabled: bool) {
+    let bounds = Rect::from_center_size(right - vec2(31.0, 0.0), vec2(62.0, 22.0));
+    let id = ui.id().with("open_trash_btn");
+    let response = ui.interact(bounds, id, if enabled { Sense::click() } else { Sense::hover() });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Open Recycle Bin"));
+    let focus = enabled && response.has_focus();
+    let hover = motion::control(ui.ctx(), id.with("hover"), enabled && (response.hovered() || focus));
+    let press = motion::control(ui.ctx(), id.with("press"), enabled && response.is_pointer_button_down_on());
+    clean_button::paint_glass_pill(
+        ui, bounds,
+        Color32::from_rgb(0x23, 0x23, 0x26).lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover),
+        0.78, Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
+        hover, press, if focus { SYSTEM_BLUE } else { Color32::TRANSPARENT }, CARD_BG, alpha,
+    );
+    let color = SECONDARY_LABEL.lerp_to_gamma(Color32::WHITE, hover).gamma_multiply(alpha);
+    ui.painter().text(bounds.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, "Open", bold_font(11.0), color);
+    draw_open_arrow_icon(ui.painter(), right - vec2(11.5, 0.0), 9.5, color);
+    if enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let _ = Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn();
+    }
+}

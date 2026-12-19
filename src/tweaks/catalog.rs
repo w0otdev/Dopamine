@@ -1,6 +1,6 @@
 //! Windows setting references and redistribution details are in docs/THIRD_PARTY.md.
 use super::system::PLAN;
-use super::{Binding, Group::*, Machine, Risk::*, Row, Target, Value};
+use super::{Binding, Group::*, Machine, Preset, Risk::*, Row, Target, Value};
 
 const SENSOR: &str = r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Permissions\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}";
 const DEVICE_LOCATION: &str =
@@ -68,6 +68,44 @@ fn drivers(machine: &Machine, vendor: &str, values: &[(&str, u32)]) -> Vec<Bindi
         }
     }
     items
+}
+
+pub(super) fn promoted_content() -> Row {
+    Row::new(
+        Privacy,
+        "Disable promoted content",
+        "Stop sponsored suggestions and Windows tips in the shell.",
+        Safe,
+        "",
+        vec![
+            dword(CONTENT, "ContentDeliveryAllowed", 0),
+            dword(CONTENT, "SoftLandingEnabled", 0),
+            dword(CONTENT, "SubscribedContent-310093Enabled", 0),
+            dword(CONTENT, "SubscribedContent-338387Enabled", 0),
+            dword(CONTENT, "SubscribedContent-338388Enabled", 0),
+            dword(CONTENT, "SubscribedContent-338389Enabled", 0),
+            dword(CONTENT, "SubscribedContent-338393Enabled", 0),
+            dword(CONTENT, "SubscribedContent-353694Enabled", 0),
+            dword(CONTENT, "SubscribedContent-353696Enabled", 0),
+            dword(CONTENT, "SubscribedContent-353698Enabled", 0),
+        ],
+    ).preset(Preset::Suggestions)
+}
+
+pub(super) fn suggested_apps() -> Row {
+    Row::new(
+        Services,
+        "Block suggested app installs",
+        "Disable silent Store and OEM app installation suggestions.",
+        Safe,
+        "",
+        vec![
+            dword(CONTENT, "PreInstalledAppsEnabled", 0),
+            dword(CONTENT, "PreInstalledAppsEverEnabled", 0),
+            dword(CONTENT, "OemPreInstalledAppsEnabled", 0),
+            dword(CONTENT, "SilentInstalledAppsEnabled", 0),
+        ],
+    ).preset(Preset::Suggestions)
 }
 
 pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
@@ -706,25 +744,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         )
         .requires(win10, "Windows 10 only."),
     );
-    rows.push(Row::new(
-        Privacy,
-        "Disable promoted content",
-        "Stop sponsored suggestions and Windows tips in the shell.",
-        Safe,
-        "",
-        vec![
-            dword(CONTENT, "ContentDeliveryAllowed", 0),
-            dword(CONTENT, "SoftLandingEnabled", 0),
-            dword(CONTENT, "SubscribedContent-310093Enabled", 0),
-            dword(CONTENT, "SubscribedContent-338387Enabled", 0),
-            dword(CONTENT, "SubscribedContent-338388Enabled", 0),
-            dword(CONTENT, "SubscribedContent-338389Enabled", 0),
-            dword(CONTENT, "SubscribedContent-338393Enabled", 0),
-            dword(CONTENT, "SubscribedContent-353694Enabled", 0),
-            dword(CONTENT, "SubscribedContent-353696Enabled", 0),
-            dword(CONTENT, "SubscribedContent-353698Enabled", 0),
-        ],
-    ));
+    rows.push(promoted_content());
     rows.push(Row::new(
         Privacy,
         "Turn off Find my device",
@@ -1002,19 +1022,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
     ));
 
     // Services
-    rows.push(Row::new(
-        Services,
-        "Block suggested app installs",
-        "Disable silent Store and OEM app installation suggestions.",
-        Safe,
-        "",
-        vec![
-            dword(CONTENT, "PreInstalledAppsEnabled", 0),
-            dword(CONTENT, "PreInstalledAppsEverEnabled", 0),
-            dword(CONTENT, "OemPreInstalledAppsEnabled", 0),
-            dword(CONTENT, "SilentInstalledAppsEnabled", 0),
-        ],
-    ));
+    rows.push(suggested_apps());
     rows.push(Row::new(
         Services,
         "Disable legacy services",
@@ -1154,7 +1162,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
         Safe,
         "Sign out",
         vec![string(r"HKCU\Control Panel\Desktop", "MenuShowDelay", "0")],
-    ));
+    ).preset(Preset::Manual));
     rows.push(
         Row::new(
             Experience,
@@ -1218,7 +1226,7 @@ pub(super) fn optimize(machine: &Machine) -> Vec<Row> {
             ),
             dword(r"HKCU\Software\Microsoft\Windows\DWM", "EnableAeroPeek", 0),
         ],
-    ));
+    ).preset(Preset::Manual));
     rows.push(Row::new(
         Experience,
         "Disable Start web results",
