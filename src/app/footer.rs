@@ -1,4 +1,4 @@
-use super::{clean_button, paint_line, sub_bold_font, ClearScope, DopamineApp, PAD_X};
+use super::{clean_button, paint_line, sub_bold_font, DopamineApp, PAD_X};
 use crate::icons::{draw_category_icon, draw_spinner};
 use crate::model::{format_count, format_gb, Category, CleanGroup, CLEAR_CACHE_THRESHOLD};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense};
@@ -244,7 +244,7 @@ impl DopamineApp {
             let icon = Icon::Category(cat);
             if self.is_cat_clearable(cat) {
                 let (message, base_label) = self.category_clear_copy(cat);
-                let label = if self.scope_needs_admin(ClearScope::Single(cat)) {
+                let label = if self.category_needs_admin(cat) {
                     format!("{base_label} (Admin)")
                 } else {
                     base_label.to_string()

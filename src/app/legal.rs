@@ -113,6 +113,8 @@ impl Page {
                  "Dopamine scans the selected drive on your PC. It reads paths, names, sizes and timestamps to group files. To find duplicates, it reads candidate files and compares their contents using hashes."),
                 ("Windows settings",
                  "Deep scan can inspect registry entries. Tweak PC reads hardware details, installed apps, services and Windows settings to show which changes are available."),
+                ("Release check",
+                 "At launch, Dopamine asks GitHub for the latest public release tag and compares it with this version on your PC. Clicking the green hammer opens the release page in your browser."),
                 ("What stays on your PC",
                  "Dopamine processes scans locally and sends no files, scan results or analytics to w0otdev. Closing the app clears the scan results from memory. Tweak PC saves original settings in the Windows registry under Software\\Dopamine\\TweakPC so it can restore supported changes. These records can persist after you exit."),
             ],

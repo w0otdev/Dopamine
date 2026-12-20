@@ -1,6 +1,7 @@
 use eframe::egui::Color32;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 pub const MB: f64 = 1024.0 * 1024.0;
@@ -164,9 +165,9 @@ impl CategoryStats {
                 if self.clearable_bytes >= CLEAR_CACHE_THRESHOLD {
                     out.push_str(" (");
                     write_gb(self.clearable_bytes, &mut out);
-                    out.push_str(" clearable · logins safe).");
+                    out.push_str(" of cache to review).");
                 } else {
-                    out.push_str(" · logins safe.");
+                    out.push('.');
                 }
             }
             Category::Media => {
@@ -324,7 +325,7 @@ impl CleanGroup {
 }
 
 impl CleanItem {
-    fn group(&self) -> CleanGroup {
+    pub fn group(&self) -> CleanGroup {
         match &self.target {
             CleanTarget::Duplicate { .. } => CleanGroup::Duplicates(self.category),
             CleanTarget::Download { .. } => CleanGroup::Downloads,
@@ -335,25 +336,69 @@ impl CleanItem {
             | CleanTarget::BuildDir(_) | CleanTarget::SingleFile(_) => CleanGroup::Files(self.category),
         }
     }
+
+    fn quick_cache(&self) -> bool {
+        self.category == Category::SocialBrowser
+            && !self.requires_admin
+            && matches!(self.target, CleanTarget::BrowserCache(_))
+    }
+}
+
+/// A whole group is either on or off. Only individual changes need storage,
+/// keyed by the immutable scan index even when the view sorts by file size.
+#[derive(Clone, Debug, Default)]
+pub struct FileSelection {
+    default_checked: bool,
+    exceptions: HashSet<usize>,
+}
+
+impl FileSelection {
+    pub fn new(default_checked: bool) -> Self {
+        Self { default_checked, exceptions: HashSet::new() }
+    }
+
+    pub fn includes(&self, index: usize) -> bool {
+        self.default_checked != self.exceptions.contains(&index)
+    }
+
+    pub fn set(&mut self, index: usize, checked: bool) {
+        if checked == self.default_checked {
+            self.exceptions.remove(&index);
+        } else {
+            self.exceptions.insert(index);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum ClearSelection {
     BrowserCaches,
-    Reviewed(Vec<CleanGroup>),
+    Reviewed {
+        groups: Vec<CleanGroup>,
+        selected_files: BTreeMap<CleanGroup, FileSelection>,
+    },
 }
 
 impl ClearSelection {
-    pub fn includes(&self, item: &CleanItem) -> bool {
+    pub fn includes(&self, index: usize, item: &CleanItem) -> bool {
         match self {
-            Self::BrowserCaches => {
-                item.category == Category::SocialBrowser
-                    && !item.requires_admin
-                    && matches!(item.target, CleanTarget::BrowserCache(_))
+            Self::BrowserCaches => item.quick_cache(),
+            Self::Reviewed { groups, selected_files } => {
+                let group = item.group();
+                groups.contains(&group)
+                    && selected_files.get(&group).is_none_or(|files| files.includes(index))
             }
-            Self::Reviewed(groups) => groups.contains(&item.group()),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupStats {
+    pub bytes: u64,
+    pub count: u64,
+    pub requires_admin: bool,
+    /// Largest first, only for groups with a per-file review.
+    pub file_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -365,8 +410,7 @@ pub struct DiskSnapshot {
     pub categories: [CategoryStats; 9],
     pub clean_items: Vec<CleanItem>,
     pub browser_cache_bytes: u64,
-    pub groups: BTreeMap<CleanGroup, u64>,
-    pub requires_admin: [bool; 9],
+    pub groups: Arc<BTreeMap<CleanGroup, GroupStats>>,
 }
 
 impl Default for DiskSnapshot {
@@ -379,8 +423,7 @@ impl Default for DiskSnapshot {
             categories: std::array::from_fn(|_| CategoryStats::default()),
             clean_items: Vec::new(),
             browser_cache_bytes: 0,
-            groups: BTreeMap::new(),
-            requires_admin: [false; 9],
+            groups: Arc::default(),
         }
     }
 }
@@ -388,33 +431,50 @@ impl Default for DiskSnapshot {
 impl DiskSnapshot {
     /// Use the same concrete targets for the review, the one-click estimate
     /// and the worker. Rebuild totals during compaction after a partial clean.
-    pub fn retain_targets(&mut self, mut keep: impl FnMut(&mut CleanItem) -> bool) {
+    pub fn retain_targets(&mut self, mut keep: impl FnMut(usize, &mut CleanItem) -> bool) {
         self.browser_cache_bytes = 0;
-        self.groups.clear();
-        self.requires_admin = [false; 9];
+        let mut groups = BTreeMap::<CleanGroup, GroupStats>::new();
         for stats in &mut self.categories {
             stats.clearable_bytes = 0;
             stats.registry_count = 0;
         }
+        let mut next_index = 0;
+        let mut retained_index = 0;
         self.clean_items.retain_mut(|item| {
-            if !keep(item) {
+            // retain_mut visits every item, in original order, before compaction.
+            let index = next_index;
+            next_index += 1;
+            if !keep(index, item) {
                 return false;
             }
-            let index = item.category.index();
-            let stats = &mut self.categories[index];
+            let stats = &mut self.categories[item.category.index()];
             stats.clearable_bytes = stats.clearable_bytes.saturating_add(item.bytes);
-            self.requires_admin[index] |= item.requires_admin;
             let group = item.group();
-            let bytes = self.groups.entry(group).or_default();
-            *bytes = bytes.saturating_add(item.bytes);
+            let summary = groups.entry(group).or_default();
+            if group.recycles() {
+                summary.file_indices.push(retained_index);
+            }
+            retained_index += 1;
+            summary.bytes = summary.bytes.saturating_add(item.bytes);
+            summary.count += 1;
+            summary.requires_admin |= item.requires_admin;
             if group == CleanGroup::Registry {
                 stats.registry_count += 1;
             }
-            if ClearSelection::BrowserCaches.includes(item) {
+            if item.quick_cache() {
                 self.browser_cache_bytes = self.browser_cache_bytes.saturating_add(item.bytes);
             }
             true
         });
+
+        // Build the next view on the worker. The scan indices used by the
+        // previous selection have served their purpose by this point.
+        for summary in groups.values_mut() {
+            summary.file_indices.sort_unstable_by_key(|&i| {
+                (std::cmp::Reverse(self.clean_items[i].bytes), i)
+            });
+        }
+        self.groups = Arc::new(groups);
     }
 }
 

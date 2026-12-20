@@ -18,6 +18,7 @@ pub const SF_SPINNER: char = '\u{1001EF}'; // rays
 pub const SF_CHECK: char = '\u{100063}'; // checkmark.circle.fill
 pub const SF_CLOSE: char = '\u{100184}'; // xmark
 pub const SF_OPEN_ARROW: char = '\u{10012F}'; // arrow.up.right
+pub const SF_HAMMER: char = '\u{100645}'; // hammer.fill
 
 static SF_SYMBOLS_FAMILY: LazyLock<FontFamily> =
     LazyLock::new(|| FontFamily::Name("sf_symbols".into()));
@@ -112,6 +113,10 @@ pub fn draw_open_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: C
     draw_sf_symbol(painter, center, SF_OPEN_ARROW, size, color, 0.0);
 }
 
+pub fn draw_hammer_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    draw_sf_symbol(painter, center, SF_HAMMER, size, color, 0.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,7 +145,7 @@ mod tests {
 
     #[test]
     fn ui_control_symbols_are_apple_pua_glyphs() {
-        for sym in [SF_RESCAN, SF_SPINNER, SF_CHECK, SF_CLOSE, SF_OPEN_ARROW] {
+        for sym in [SF_RESCAN, SF_SPINNER, SF_CHECK, SF_CLOSE, SF_OPEN_ARROW, SF_HAMMER] {
             assert!(
                 sym >= '\u{100000}',
                 "Expected Apple SF Symbols PUA glyph, got U+{:X}",

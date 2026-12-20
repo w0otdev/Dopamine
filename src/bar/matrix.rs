@@ -1,4 +1,4 @@
-use super::{compute_segment_spans, lattice_hash, BAR_COLS, BAR_ROWS};
+use super::{compute_segment_spans, lattice_byte, BAR_COLS, BAR_ROWS};
 use crate::model::Category;
 use eframe::egui::Color32;
 
@@ -104,7 +104,8 @@ pub(super) fn dot_columns((start, end): (f32, f32)) -> std::ops::Range<usize> {
     if end <= start {
         return 0..0;
     }
-    start.floor() as usize..end.ceil() as usize
+    // Projection and magnification can round the right edge past the last LED.
+    (start.floor() as usize).min(BAR_COLS)..(end.ceil() as usize).min(BAR_COLS)
 }
 
 pub(super) struct Phosphor {
@@ -255,13 +256,34 @@ pub(super) struct PhosphorColumn {
     width_factor: f32,
 }
 
+/// Lattice noise has exactly 256 phases. Evaluate each sine on first use
+/// in this frame and keep each panel's amplitude independent.
+pub(super) struct Pulse {
+    phase: f32,
+    samples: [Option<f32>; 256],
+}
+
+impl Pulse {
+    pub fn new(time: f32) -> Self {
+        Self {
+            phase: time * 1.4,
+            samples: [None; 256],
+        }
+    }
+
+    fn sample(&mut self, index: u8, noise: f32) -> f32 {
+        *self.samples[index as usize]
+            .get_or_insert_with(|| (self.phase + noise * std::f32::consts::TAU).sin())
+    }
+}
+
 impl PhosphorColumn {
     pub fn intensity(
         &self,
         row: usize,
         col: usize,
         seed: usize,
-        time: f32,
+        pulse: &mut Pulse,
         pulse_amp: f32,
     ) -> f32 {
         const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -278,15 +300,16 @@ impl PhosphorColumn {
         }
         // Jitter the ordered thresholds locally so wider panels retain clusters
         // without repeating full stripes. Keep the pattern stable across frames.
-        let noise = lattice_hash(col as i32, row as i32, seed as u32);
+        let sample = lattice_byte(col as i32, row as i32, seed as u32);
+        let noise = sample as f32 / 255.0;
         let threshold = BAYER[row % 4][(col + seed) % 4] as f32;
         let variation = (noise - 0.5) * 5.0 * (level * 0.4).min(1.0);
         let lit = (level - threshold + variation).clamp(0.0, 1.0);
-        let pulse = if pulse_amp > 0.0 && lit > 0.0 {
-            0.035 * pulse_amp * (time * 1.4 + noise * std::f32::consts::TAU).sin()
+        let flicker = if pulse_amp > 0.0 && lit > 0.0 {
+            0.035 * pulse_amp * pulse.sample(sample, noise)
         } else {
             0.0
         };
-        0.085 + 0.05 * noise + lit * (0.71 + 0.15 * noise + pulse)
+        0.085 + 0.05 * noise + lit * (0.71 + 0.15 * noise + flicker)
     }
 }

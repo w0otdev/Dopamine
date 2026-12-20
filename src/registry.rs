@@ -8,20 +8,20 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 
-const SUBKEY_MUICACHE: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
-const SUBKEY_COMPAT_STORE: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store";
+pub(crate) const SUBKEY_MUICACHE: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
+pub(crate) const SUBKEY_COMPAT_STORE: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store";
 pub(crate) const SUBKEY_COMPAT_LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
-const SUBKEY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const SUBKEY_APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
-const SUBKEY_UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
-const SUBKEY_CLASSES_APPS: &str = r"Software\Classes\Applications";
-const SUBKEY_COMPAT_PERSISTED: &str =
+pub(crate) const SUBKEY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub(crate) const SUBKEY_APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
+pub(crate) const SUBKEY_UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const SUBKEY_CLASSES_APPS: &str = r"Software\Classes\Applications";
+pub(crate) const SUBKEY_COMPAT_PERSISTED: &str =
     r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Persisted";
-const SUBKEY_FEATURE_SWITCHED: &str =
+pub(crate) const SUBKEY_FEATURE_SWITCHED: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched";
-const SUBKEY_FEATURE_BADGE: &str =
+pub(crate) const SUBKEY_FEATURE_BADGE: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppBadgeUpdated";
-const SUBKEY_FEATURE_JUMP: &str =
+pub(crate) const SUBKEY_FEATURE_JUMP: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\ShowJumpView";
 
 struct RegKeyHandle(HKEY);

@@ -2,10 +2,13 @@
 
 mod app;
 mod bar;
+mod desktop;
 mod glass_ui;
 mod icons;
+mod installed;
 mod model;
 mod registry;
+mod release;
 mod scanner;
 mod tweaks;
 
@@ -60,7 +63,7 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    if scanner::elevated_as_different_user() {
+    if desktop::elevated_as_different_user() {
         show_error(
             "Dopamine was approved with a different Windows account, so it would clean that \
              account's files and registry instead of yours.\n\nSign in with an administrator \
@@ -134,7 +137,7 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or(std::ptr::null_mut());
             let ppp = cc.egui_ctx.pixels_per_point();
             apply_native_rounded_frame(hwnd, 16.0, ppp);
-            Ok(Box::new(DopamineApp::new(hwnd, launch)))
+            Ok(Box::new(DopamineApp::new(hwnd, launch, &cc.egui_ctx)))
         }),
     );
     if let Err(error) = &result {

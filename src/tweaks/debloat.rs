@@ -5,7 +5,7 @@
 //! Paint, Calculator, Notepad, Terminal, Media Player, Xbox/gaming, Phone Link and
 //! apps people commonly install themselves (Spotify, Netflix, WhatsApp…) are kept.
 
-use super::system::{run, system_command};
+use super::system::{run, system_command, POWERSHELL};
 use super::windows::ChangeGuard;
 use std::io;
 
@@ -98,13 +98,20 @@ pub fn packages(keep_bing: bool, keep_office: bool) -> Vec<&'static str> {
     list
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     name: String,
     full_name: String,
 }
 
 impl App {
+    pub(crate) fn from_package(name: &str, full_name: &str) -> Option<Self> {
+        if name.is_empty() || full_name.contains(['|', '\0']) || !full_name.strip_prefix(name)?.starts_with('_') {
+            return None;
+        }
+        Some(Self { name: name.into(), full_name: full_name.into() })
+    }
+
     pub fn identity(&self) -> &str {
         &self.full_name
     }
@@ -162,17 +169,14 @@ foreach ($app in Get-AppxPackage) {
 "#;
 
 pub fn installed() -> io::Result<Vec<App>> {
-    let output = run(system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+    let output = run(system_command(POWERSHELL)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", LIST])
         .env("DOPAMINE_APPS", packages(false, false).join("|")))?;
     let mut apps: Vec<_> = output
         .lines()
         .filter_map(|line| {
             let (name, full_name) = line.trim().split_once('|')?;
-            if name.is_empty() || full_name.contains('|') || !full_name.strip_prefix(name)?.starts_with('_') {
-                return None;
-            }
-            Some(App { name: name.into(), full_name: full_name.into() })
+            App::from_package(name, full_name)
         })
         .collect();
     apps.sort_by(|a, b| a.label().cmp(b.label()).then_with(|| a.full_name.cmp(&b.full_name)));
@@ -202,7 +206,7 @@ pub fn remove(apps: &[App]) -> io::Result<usize> {
     }
     let _guard = ChangeGuard::acquire()?;
     let identities: Vec<_> = apps.iter().map(App::identity).collect();
-    let output = run(system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+    let output = run(system_command(POWERSHELL)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REMOVE])
         .env("DOPAMINE_APPS", identities.join("|")))?;
     let removed = output.trim().parse::<usize>()

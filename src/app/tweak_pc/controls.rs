@@ -1,6 +1,5 @@
 use super::{
-    bold_font, dropdown, paint_line, motion, muted_ink,
-    reg_font, sub_bold_font, system_fill,
+    bold_font, dropdown, motion, muted_ink, paint_line, reg_font, sub_bold_font, system_fill,
     tertiary_label, AMBER, BLUE, RED, WHITE,
 };
 use crate::tweaks::{Pick, Risk, Row};
@@ -22,7 +21,11 @@ pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, fraction: Option<f32>) {
     let progress = motion::value(ui.ctx(), id.with("fraction"), fraction.unwrap_or_default());
     for row in 0..ROWS {
         for column in 0..COLUMNS {
-            let lane = if row % 2 == 0 { column } else { COLUMNS - 1 - column };
+            let lane = if row % 2 == 0 {
+                column
+            } else {
+                COLUMNS - 1 - column
+            };
             let index = row * COLUMNS + lane;
             let distance = (head - index as f32).rem_euclid(COUNT as f32);
             let trail = if !moving {
@@ -35,7 +38,8 @@ pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, fraction: Option<f32>) {
             let filled = (progress * COLUMNS as f32 - column as f32).clamp(0.0, 1.0);
             let light = egui::lerp(trail..=filled, determined);
             let pos = origin + vec2(column as f32 * 6.0, row as f32 * 6.0);
-            let color = Color32::from_rgb(43, 47, 54).lerp_to_gamma(BLUE, light)
+            let color = Color32::from_rgb(43, 47, 54)
+                .lerp_to_gamma(BLUE, light)
                 .lerp_to_gamma(WHITE, 0.32 * light.powi(3));
             painter.rect_filled(Rect::from_center_size(pos, vec2(3.5, 3.5)), 1.0, color);
         }
@@ -45,18 +49,35 @@ pub(super) fn loading(ui: &Ui, center: Pos2, time: f64, fraction: Option<f32>) {
     }
 }
 
-pub(super) fn switch(ui: &Ui, id: egui::Id, center: Pos2, t: f32, hovered: bool, pressed: bool, enabled: bool) {
+pub(super) fn switch(
+    ui: &Ui,
+    id: egui::Id,
+    center: Pos2,
+    t: f32,
+    hovered: bool,
+    pressed: bool,
+    enabled: bool,
+) {
     let alpha = if enabled { 1.0 } else { 0.35 };
     let press = motion::control(ui.ctx(), id.with("switch_press"), pressed);
     let hover = motion::control(ui.ctx(), id.with("switch_hover"), hovered);
     let p = ui.painter();
     let track = Rect::from_center_size(center, vec2(52., 24.));
     let active_color = BLUE;
-    p.rect_filled(track, 12.0, system_fill().blend(active_color.gamma_multiply(t)).gamma_multiply(alpha));
+    p.rect_filled(
+        track,
+        12.0,
+        system_fill()
+            .blend(active_color.gamma_multiply(t))
+            .gamma_multiply(alpha),
+    );
     p.rect_stroke(
         track,
         12.0,
-        Stroke::new(1.0_f32, Color32::from_white_alpha((10.0 + 8.0 * hover) as u8)),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_white_alpha((10.0 + 8.0 * hover) as u8),
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -92,7 +113,16 @@ pub(super) fn switch(ui: &Ui, id: egui::Id, center: Pos2, t: f32, hovered: bool,
 
 fn choice(ui: &Ui, rect: Rect, id: egui::Id, row: &mut Row, selected: Option<usize>, active: bool) {
     let label = selected.map_or("Mixed", |i| row.options[i]);
-    if let Some(i) = dropdown(ui, rect, id.with("option"), label, row.options, selected, active) {
+    if let Some(i) = dropdown(
+        ui,
+        rect,
+        id.with("option"),
+        label,
+        row.options,
+        selected,
+        active,
+        None,
+    ) {
         row.selected = (Some(i) != row.active()).then_some(Pick::Set(i));
     }
 }
@@ -150,22 +180,22 @@ pub(super) fn setting(
     }
     if interactive {
         response.on_hover_ui(|ui| {
-        ui.set_max_width(460.);
-        ui.label(row.details());
-        if !blocked {
-            match row.risk {
-                Risk::High => {
-                    ui.colored_label(RED, "High risk");
+            ui.set_max_width(460.);
+            ui.label(row.details());
+            if !blocked {
+                match row.risk {
+                    Risk::High => {
+                        ui.colored_label(RED, "High risk");
+                    }
+                    Risk::Moderate => {
+                        ui.colored_label(AMBER, "Moderate risk");
+                    }
+                    Risk::Safe | Risk::Preference => {}
                 }
-                Risk::Moderate => {
-                    ui.colored_label(AMBER, "Moderate risk");
+                if row.admin() {
+                    ui.label("Requires administrator access");
                 }
-                Risk::Safe | Risk::Preference => {}
             }
-            if row.admin() {
-                ui.label("Requires administrator access");
-            }
-        }
         });
     }
 
@@ -175,7 +205,11 @@ pub(super) fn setting(
     let left = rect.left() + 16.;
     let right = rect.right() - 16.;
     let selected = motion::control(ui.ctx(), id.with("picked"), picked.is_some());
-    p.rect_filled(rect.shrink2(vec2(4., 2.)), 10.0, Color32::from_white_alpha((18. * hover + 10. * selected) as u8));
+    p.rect_filled(
+        rect.shrink2(vec2(4., 2.)),
+        10.0,
+        Color32::from_white_alpha((18. * hover + 10. * selected) as u8),
+    );
 
     let control_width = if dropdown { 134. } else { 72. };
     let width = right - left - control_width;
@@ -189,19 +223,35 @@ pub(super) fn setting(
     if let Some((label, ink)) = risk {
         // Fixed column so tags line up across rows.
         let edge = right - control_width - 96.;
-        p.text(pos2(edge, y), Align2::LEFT_CENTER, label, sub_bold_font(12.2), ink);
+        p.text(
+            pos2(edge, y),
+            Align2::LEFT_CENTER,
+            label,
+            sub_bold_font(12.2),
+            ink,
+        );
         text_width = edge - left - 16.;
     }
     let muted = muted_ink();
     let tertiary = tertiary_label();
     paint_line(
-        p, pos2(left, y - 9.), Align2::LEFT_CENTER, &row.title,
-        bold_font(13.1), if blocked { tertiary } else { WHITE }, text_width,
+        p,
+        pos2(left, y - 9.),
+        Align2::LEFT_CENTER,
+        &row.title,
+        bold_font(13.1),
+        if blocked { tertiary } else { WHITE },
+        text_width,
     );
     let detail = row.blocked.as_deref().unwrap_or(row.detail);
     paint_line(
-        p, pos2(left, y + 9.), Align2::LEFT_CENTER, detail,
-        reg_font(12.), if blocked { tertiary } else { muted }, text_width,
+        p,
+        pos2(left, y + 9.),
+        Align2::LEFT_CENTER,
+        detail,
+        reg_font(12.),
+        if blocked { tertiary } else { muted },
+        text_width,
     );
 
     let display = match picked {
@@ -218,7 +268,13 @@ pub(super) fn setting(
             interactive,
         );
     } else if custom && !undo && !blocked && display.is_none() {
-        p.text(pos2(right, y), Align2::RIGHT_CENTER, "Mixed", sub_bold_font(12.2), muted);
+        p.text(
+            pos2(right, y),
+            Align2::RIGHT_CENTER,
+            "Mixed",
+            sub_bold_font(12.2),
+            muted,
+        );
     } else {
         // One control everywhere: the switch shows the state the PC will have after Apply.
         let on = if custom && !undo {
@@ -231,7 +287,15 @@ pub(super) fn setting(
             }
         };
         let t = motion::control(ui.ctx(), id.with("switch"), on);
-        switch(ui, id, pos2(right - 26., y), t, hot && clickable, down && clickable, clickable);
+        switch(
+            ui,
+            id,
+            pos2(right - 26., y),
+            t,
+            hot && clickable,
+            down && clickable,
+            clickable,
+        );
     }
     before != row.selected
 }

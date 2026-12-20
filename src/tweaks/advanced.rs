@@ -258,6 +258,7 @@ impl Target {
 
 const BACKUPS: &str = r"Software\Dopamine\TweakPC\Power";
 
+#[derive(Clone)]
 pub struct Values {
     pub original: u32,
     pub current: u32,
@@ -303,11 +304,13 @@ impl Values {
     }
 }
 
+#[derive(Clone)]
 pub struct Row {
     pub setting: Setting,
     pub values: Result<Values, String>,
 }
 
+#[derive(Clone)]
 pub struct Group {
     pub label: &'static str,
     pub rows: [Row; 4],
@@ -347,6 +350,7 @@ impl Group {
     }
 }
 
+#[derive(Clone)]
 pub struct Profile {
     target: Target,
     active: bool,

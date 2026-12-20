@@ -60,13 +60,6 @@ const IOR: f32 = 1.50;
 const F0: f32 = ((IOR - 1.0) / (IOR + 1.0)) * ((IOR - 1.0) / (IOR + 1.0));
 const VIEW: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 
-fn linear_from_gamma(srgb: vec3<f32>) -> vec3<f32> {
-    let cutoff = srgb < vec3<f32>(0.04045);
-    let lower = srgb / vec3<f32>(12.92);
-    let higher = pow((srgb + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4));
-    return select(higher, lower, cutoff);
-}
-
 fn gamma_from_linear(rgb: vec3<f32>) -> vec3<f32> {
     let c = max(rgb, vec3<f32>(0.0));
     let cutoff = c < vec3<f32>(0.0031308);
@@ -76,7 +69,9 @@ fn gamma_from_linear(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn fresnel(cosine: f32) -> f32 {
-    return F0 + (1.0 - F0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+    let d = 1.0 - clamp(cosine, 0.0, 1.0);
+    let d2 = d * d;
+    return F0 + (1.0 - F0) * (d2 * d2 * d);
 }
 
 fn reflection(normal: vec3<f32>, to_light: vec3<f32>, alpha: f32) -> f32 {
@@ -115,23 +110,22 @@ fn rounded_distance(p: vec2<f32>, extent: vec2<f32>, radius: f32, outward: ptr<f
     return len + min(max(q.x, q.y), 0.0) - r;
 }
 
-fn band_backing_at(sample_x: f32) -> vec3<f32> {
-    if sample_x >= bar_u.geometry_px.z {
-        return bar_u.empty_backing.rgb;
+// Return the right edge with the color. Adjacent taps inside this band can
+// share the lookup, even when a narrow category occupies part of a column.
+fn band_backing_at(sample_x: f32) -> vec4<f32> {
+    let used = bar_u.geometry_px.z;
+    let empty = vec4<f32>(bar_u.empty_backing.rgb, used);
+    if sample_x >= used {
+        return empty;
     }
     let x = clamp(sample_x, 0.0, bar_u.grid_px.x - 0.01);
-    var left = 0.0;
     for (var i = 0; i < 9; i++) {
         let right = bar_u.bands[i].w;
-        if right <= left {
-            continue;
+        if x < right {
+            return vec4<f32>(bar_u.backings[i].rgb, right);
         }
-        if x >= left && x < right {
-            return bar_u.backings[i].rgb;
-        }
-        left = right;
     }
-    return bar_u.empty_backing.rgb;
+    return empty;
 }
 
 fn led_coverage(local_px: vec2<f32>) -> f32 {
@@ -156,7 +150,7 @@ fn sample_grid_light(local_px: vec2<f32>, backing: vec3<f32>) -> vec3<f32> {
     var dot_lin = bar_u.empty_dot.rgb;
     if local_px.x < bar_u.geometry_px.z {
         let cell = vec2<i32>(clamped / bar_u.grid_px.zw);
-        dot_lin = linear_from_gamma(textureLoad(dot_tex, cell, 0).rgb);
+        dot_lin = textureLoad(dot_tex, cell, 0).rgb;
     }
     return mix(backing, dot_lin, in_dot);
 }
@@ -174,19 +168,27 @@ fn diffuse_empty_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
     return light;
 }
 
-fn diffuse_light(hit_local_px: vec2<f32>, scale: f32) -> vec3<f32> {
+fn diffuse_light(hit_local_px: vec2<f32>, scale: f32, interior: vec4<f32>) -> vec3<f32> {
     let d = vec2<f32>(0.76 * scale, 0.76 * scale);
     let dy = vec2<f32>(d.x, -d.y);
-    // The diagonal pairs share x coordinates, even across a category boundary.
-    let center = band_backing_at(hit_local_px.x);
-    let right = band_backing_at(hit_local_px.x + d.x);
-    let left = band_backing_at(hit_local_px.x - d.x);
-    var light = 0.28 * sample_grid_light(hit_local_px, center);
+    var left = interior;
+    if left.w == 0.0 {
+        left = band_backing_at(hit_local_px.x - d.x);
+    }
+    var center = left;
+    if hit_local_px.x >= left.w {
+        center = band_backing_at(hit_local_px.x);
+    }
+    var right = center;
+    if hit_local_px.x + d.x >= center.w {
+        right = band_backing_at(hit_local_px.x + d.x);
+    }
+    var light = 0.28 * sample_grid_light(hit_local_px, center.rgb);
     light += 0.18 * (
-        sample_grid_light(hit_local_px + d, right)
-            + sample_grid_light(hit_local_px - d, left)
-            + sample_grid_light(hit_local_px + dy, right)
-            + sample_grid_light(hit_local_px - dy, left)
+        sample_grid_light(hit_local_px + d, right.rgb)
+            + sample_grid_light(hit_local_px - d, left.rgb)
+            + sample_grid_light(hit_local_px + dy, right.rgb)
+            + sample_grid_light(hit_local_px - dy, left.rgb)
     );
     let peak = max(light.r, max(light.g, light.b));
     return light * (1.0 + 0.65 * smoothstep(0.18, 0.85, peak));
@@ -283,6 +285,7 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
     let free_width = 2.0 * extent.x - used;
     let radius = bar_u.geometry_px.w;
     let half_width = max(0.5, 0.8 * scale);
+    let bevel = 3.4 * scale;
 
     var track_radius = select(5.0 * scale, radius, used > 0.0);
     if p.x > 0.0 && free_width > 0.0 {
@@ -297,6 +300,7 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
 
     var distance_to_edge = track_distance;
     var core = 0.0;
+    var interior = vec4<f32>(0.0);
     var emissive = 0.0;
     var outside_filled = 1.0;
     let track_rim = track_distance + half_width;
@@ -312,7 +316,19 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
         outside_filled = smoothstep(-0.5, 0.5, filled_distance);
         emissive = 1.0 - outside_filled;
         radiance *= smoothstep(0.0, 3.0 * scale, filled_distance);
-        radiance += band_light(x, half_width, filled_distance + half_width, margin, used, &core);
+        // A flat pixel farther than the stroke radius from both band edges
+        // has zero rim light. The same band also covers all five diffusion
+        // samples because their horizontal offset is only 0.76 * scale.
+        let reach = half_width + 0.5;
+        if filled_distance <= -bevel && filled_distance + half_width <= -reach && x >= reach {
+            let band = band_backing_at(x - reach);
+            if x + reach <= band.w {
+                interior = band;
+            }
+        }
+        if interior.w == 0.0 {
+            radiance += band_light(x, half_width, filled_distance + half_width, margin, used, &core);
+        }
         if filled_distance <= 0.0 {
             outward = filled_normal;
             distance_to_edge = filled_distance;
@@ -321,7 +337,6 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
 
     let coverage = 1.0 - smoothstep(-0.6, 0.6, track_distance);
     if coverage > 0.001 {
-        let bevel = 3.4 * scale;
         let slope = clamp(1.0 + distance_to_edge / bevel, 0.0, 1.0);
         let normal = vec3<f32>(outward.x * slope, -outward.y * slope, sqrt(max(0.0, 1.0 - slope * slope)));
 
@@ -338,15 +353,15 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
         if free_width > 0.0 && outside_filled == 1.0 {
             transmitted = diffuse_empty_light(hit_g, scale);
         } else {
-            transmitted = diffuse_light(hit_g, scale);
+            transmitted = diffuse_light(hit_g, scale, interior);
             if slope > 0.0 {
                 // Preserve chromatic dispersion on the curved bevel.
                 let ray_r = refract(-VIEW, normal, 1.0 / (IOR - 0.020 * slope));
                 let ray_b = refract(-VIEW, normal, 1.0 / (IOR + 0.020 * slope));
                 let hit_r = local_px + vec2<f32>(ray_r.x, -ray_r.y) * path_g;
                 let hit_b = local_px + vec2<f32>(ray_b.x, -ray_b.y) * path_g;
-                transmitted.r = diffuse_light(hit_r, scale).r;
-                transmitted.b = diffuse_light(hit_b, scale).b;
+                transmitted.r = diffuse_light(hit_r, scale, vec4<f32>(0.0)).r;
+                transmitted.b = diffuse_light(hit_b, scale, vec4<f32>(0.0)).b;
             }
             if free_width > 0.0 && outside_filled > 0.0 {
                 transmitted = mix(transmitted, diffuse_empty_light(hit_g, scale), outside_filled);
@@ -437,12 +452,23 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_bloom_downsample(in: VsOut) -> @location(0) vec4<f32> {
-    let size = max(bloom_u.params.xy, vec2<f32>(1.0));
-    let d = vec2<f32>(0.5) / size;
-    let sum = textureSampleLevel(bloom_tex, bloom_sampler, in.uv + d, 0.0).rgb
-        + textureSampleLevel(bloom_tex, bloom_sampler, in.uv - d, 0.0).rgb
-        + textureSampleLevel(bloom_tex, bloom_sampler, in.uv + vec2<f32>(d.x, -d.y), 0.0).rgb
-        + textureSampleLevel(bloom_tex, bloom_sampler, in.uv + vec2<f32>(-d.x, d.y), 0.0).rgb;
+    // On an even axis the mip texel lands halfway between source texels.
+    // Linear filtering already averages the pair. Keep the half-texel
+    // offsets on each odd axis, where the destination is rounded down.
+    let size = textureDimensions(bloom_tex, 0);
+    let odd = size & vec2<u32>(1u);
+    if all(odd == vec2<u32>(0u)) {
+        return textureSampleLevel(bloom_tex, bloom_sampler, in.uv, 0.0);
+    }
+    let d = 0.5 * vec2<f32>(odd) / vec2<f32>(size);
+    let pair = textureSampleLevel(bloom_tex, bloom_sampler, in.uv + d, 0.0).rgb
+        + textureSampleLevel(bloom_tex, bloom_sampler, in.uv - d, 0.0).rgb;
+    if any(odd == vec2<u32>(0u)) {
+        return vec4<f32>(0.5 * pair, 1.0);
+    }
+    let other = vec2<f32>(d.x, -d.y);
+    let sum = pair + textureSampleLevel(bloom_tex, bloom_sampler, in.uv + other, 0.0).rgb
+        + textureSampleLevel(bloom_tex, bloom_sampler, in.uv - other, 0.0).rgb;
     return vec4<f32>(0.25 * sum, 1.0);
 }
 

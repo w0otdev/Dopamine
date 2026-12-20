@@ -1,7 +1,11 @@
 mod browser;
+mod discovery;
+mod duplicates;
 mod prune;
 mod queue;
 
+use self::discovery::{discover_dynamic_caches_under, Discovery, Listing};
+use self::duplicates::{find_duplicate_files, same_file_contents, Candidate, DUP_BUFFER_BYTES};
 use self::prune::PrunePlan;
 use self::queue::WorkQueue;
 use crate::model::{
@@ -10,20 +14,19 @@ use crate::model::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_NO_MORE_FILES, HANDLE, HWND, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileBasicInfo, FileDispositionInfo, FindClose, FindExInfoBasic,
     FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
@@ -37,16 +40,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Memory::{
     GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx,
 };
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{
     IsUserAnAdmin, SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW,
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
 };
 
 /// Keep the renderer's pages resident during the foreground completion animation.
@@ -68,8 +69,6 @@ pub fn trim_working_set() {
         SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
@@ -155,29 +154,25 @@ fn is_auth_or_session_segment_bytes(seg_lower: &[u8]) -> bool {
 
 #[inline]
 fn is_auth_or_session_segment_u16(name: &[u16]) -> bool {
-    if name.len() > 64 {
-        let s = String::from_utf16_lossy(name).to_ascii_lowercase();
-        return is_auth_or_session_segment_bytes(s.as_bytes());
-    }
+    // Exact names and protected prefixes are all short ASCII strings. A
+    // non-ASCII suffix must not hide a prefix such as "Login Data".
     let mut lower = [0u8; 64];
-    for (i, &w) in name.iter().enumerate() {
-        if w > 0x7F {
-            return false;
-        }
-        lower[i] = (w as u8).to_ascii_lowercase();
+    let len = name.len().min(lower.len());
+    for (dst, &unit) in lower.iter_mut().zip(name) {
+        *dst = u8::try_from(unit).unwrap_or(0xff).to_ascii_lowercase();
     }
-    is_auth_or_session_segment_bytes(&lower[..name.len()])
+    is_auth_or_session_segment_bytes(&lower[..len])
 }
 
-/// Hard denylist ensuring browser/social logins, cookies, tokens, and session DBs are NEVER deleted.
 pub fn contains_auth_or_session_path(path: &Path) -> bool {
-    for comp in path.components() {
-        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
-        if is_auth_or_session_segment_bytes(s.as_bytes()) {
-            return true;
-        }
-    }
-    false
+    let mut lower = [0u8; 64];
+    path.components().any(|component| {
+        let bytes = component.as_os_str().as_encoded_bytes();
+        let len = bytes.len().min(lower.len());
+        lower[..len].copy_from_slice(&bytes[..len]);
+        lower[..len].make_ascii_lowercase();
+        is_auth_or_session_segment_bytes(&lower[..len])
+    })
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -204,17 +199,19 @@ pub fn query_disk_space(root: &str) -> Option<(u64, u64, u64)> {
     }
 }
 
+fn drive_letter(path: &Path) -> Option<char> {
+    let std::path::Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        std::path::Prefix::Disk(letter) if path.has_root() => Some((letter as char).to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
 pub fn list_fixed_drives() -> Vec<String> {
     const DRIVE_FIXED: u32 = 3;
-    let profile_letter = std::env::var_os("USERPROFILE").and_then(|p| {
-        let s = p.to_string_lossy();
-        let bytes = s.as_bytes();
-        if bytes.len() >= 2 && bytes[1] == b':' {
-            Some((bytes[0] as char).to_ascii_uppercase())
-        } else {
-            None
-        }
-    });
+    let profile_letter = std::env::var_os("USERPROFILE").and_then(|p| drive_letter(Path::new(&p)));
 
     let mask = unsafe { GetLogicalDrives() };
     let mut drives = Vec::new();
@@ -231,8 +228,8 @@ pub fn list_fixed_drives() -> Vec<String> {
         }
     }
 
-    if let Some(os_l) = profile_letter {
-        drives.sort_by_key(|(l, _)| if *l == os_l { (0u8, *l) } else { (1u8, *l) });
+    if let Some(profile) = profile_letter {
+        drives.sort_by_key(|(letter, _)| (*letter != profile, *letter));
     }
     drives.into_iter().map(|(_, r)| r).collect()
 }
@@ -261,57 +258,6 @@ fn empty_recycle_bin_api(root: &str) -> bool {
 
 pub fn is_process_elevated() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
-}
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// Returns the TOKEN_USER buffer of a process (u64 storage keeps it pointer-aligned).
-fn token_user(process: HANDLE) -> Option<Vec<u64>> {
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-        return None;
-    }
-    let _token = OwnedHandle(token);
-    let mut buf = vec![0u64; 64];
-    let mut len = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len)
-    };
-    (ok != 0).then_some(buf)
-}
-
-/// True when UAC was approved with another account's credentials. HKCU and
-/// %LOCALAPPDATA% would then belong to that admin, not the signed-in user.
-pub fn elevated_as_different_user() -> bool {
-    let shell = unsafe { GetShellWindow() };
-    if shell.is_null() {
-        return false;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(shell, &mut pid) };
-    if pid == 0 {
-        return false;
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return false;
-    }
-    let _process = OwnedHandle(process);
-    let (Some(shell_user), Some(own_user)) = (token_user(process), token_user(unsafe { GetCurrentProcess() })) else {
-        return false;
-    };
-    unsafe {
-        EqualSid(
-            (*shell_user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-            (*own_user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-        ) == 0
-    }
 }
 
 /// True when an open handle still resolves to `expected` (a `\\?\` path without NUL).
@@ -347,6 +293,18 @@ fn handle_resolves_to(handle: HANDLE, expected: &[u16]) -> bool {
 /// elevated clean inside user-writable folders (Temp, caches) from being steered into
 /// system folders by a junction swap. `wide` is a NUL-terminated `\\?\` path.
 fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
+    delete_verified(wide, clear_readonly, |_| true)
+}
+
+/// Check the reviewed metadata against the same handle used for deletion.
+pub(crate) fn delete_reviewed_path(path: &Path, matches: impl FnOnce(&fs::Metadata) -> bool) -> bool {
+    let Some(path) = path.to_str() else { return false };
+    let mut wide = Vec::new();
+    build_extended_file_path(path, &mut wide);
+    delete_verified(&wide, false, |file| file.metadata().is_ok_and(|meta| matches(&meta)))
+}
+
+fn delete_verified(wide: &[u16], clear_readonly: bool, verify: impl FnOnce(&File) -> bool) -> bool {
     let path = wide.strip_suffix(&[0]).unwrap_or(wide);
     let access = DELETE | FILE_READ_ATTRIBUTES | if clear_readonly { FILE_WRITE_ATTRIBUTES } else { 0 };
     let handle = unsafe {
@@ -363,8 +321,8 @@ fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
     if handle == INVALID_HANDLE_VALUE {
         return false;
     }
-    let _guard = OwnedHandle(handle);
-    if !handle_resolves_to(handle, path) {
+    let file = unsafe { File::from_raw_handle(handle) };
+    if !handle_resolves_to(handle, path) || !verify(&file) {
         return false;
     }
     unsafe {
@@ -475,6 +433,16 @@ fn filetime_now() -> u64 {
 /// Temp files written in the last day may belong to an installer that is still running.
 const TEMP_KEEP_TICKS: u64 = 24 * 3600 * 10_000_000;
 
+fn temp_cutoff(root: &Path) -> Option<u64> {
+    let name = root.file_name()?.to_string_lossy();
+    name.to_ascii_lowercase().contains("temp")
+        .then(|| filetime_now().saturating_sub(TEMP_KEEP_TICKS))
+}
+
+fn last_written(data: &WIN32_FIND_DATAW) -> u64 {
+    ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64
+}
+
 pub fn relaunch_as_admin(hwnd: HWND, drive_root: &str, clear_arg: Option<&str>) -> bool {
     let trimmed = drive_root.trim();
     let Some(letter) = trimmed.as_bytes().first().filter(|b| b.is_ascii_alphabetic()) else {
@@ -552,20 +520,21 @@ pub fn parse_recycle_i_file(data: &[u8]) -> Option<String> {
 }
 
 fn normalize_key(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('/', "\\");
-    s.trim_end_matches('\\').to_ascii_lowercase()
+    let mut out = String::new();
+    normalize_str_key_into(&path.to_string_lossy(), &mut out);
+    out
 }
 
 fn normalize_str_key_into(s: &str, out: &mut String) {
     out.clear();
-    out.reserve(s.len());
-    // Per-char (not per-byte) so non-ASCII paths match normalize_key.
-    for c in s.chars() {
-        out.push(if c == '/' { '\\' } else { c.to_ascii_lowercase() });
+    let s = s.trim_end_matches(['\\', '/']);
+    if s.as_bytes().contains(&b'/') {
+        out.reserve(s.len());
+        out.extend(s.chars().map(|c| if c == '/' { '\\' } else { c }));
+    } else {
+        out.push_str(s);
     }
-    while out.ends_with('\\') {
-        out.pop();
-    }
+    out.make_ascii_lowercase();
 }
 
 pub fn shorten_path_str(s: &str, user_profile: Option<&Path>) -> String {
@@ -616,57 +585,6 @@ fn is_universal_cache_dirname(name_lower: &str) -> bool {
     )
 }
 
-fn discover_dynamic_caches_under(parent: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
-    fn visit(dir: &Path, depth: u8, out: &mut Vec<PathBuf>, cancel: &AtomicBool) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let parent_name = dir.file_name().unwrap_or_default();
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            // Windows returns the attributes with the directory listing. Filter
-            // files, cloud entries and junctions before constructing a path.
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let name = name.to_ascii_lowercase();
-            // Each ancestor has already passed this check before descent.
-            if is_auth_or_session_segment_bytes(name.as_bytes())
-                || name == "sccache"
-                || (depth == 2 && name == "windows" && parent_name.eq_ignore_ascii_case("microsoft"))
-            {
-                continue;
-            }
-            if is_universal_cache_dirname(&name)
-                || (depth == 1 && name.ends_with("-updater"))
-                || (name == "reports" && parent_name.eq_ignore_ascii_case("crashpad"))
-            {
-                out.push(entry.path());
-            } else if depth < 6 {
-                visit(&entry.path(), depth + 1, out, cancel);
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    if !contains_auth_or_session_path(parent)
-        && fs::symlink_metadata(parent)
-            .is_ok_and(|meta| meta.is_dir() && !is_reparse_or_cloud_only(meta.file_attributes()))
-    {
-        visit(parent, 1, &mut out, cancel);
-    }
-    out
-}
-
 fn is_file_in_use(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !is_reparse_or_cloud_only(meta.file_attributes()) => {
@@ -679,40 +597,55 @@ fn is_file_in_use(path: &Path) -> bool {
     }
 }
 
-pub fn is_browser_cache_in_use(cache_dir: &Path) -> bool {
-    let leaf = cache_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        leaf.as_str(),
-        "reports" | "browsermetrics" | "crashes" | "logs" | "log" | "temp"
-    ) {
-        return false;
-    }
-
-    let cache_data = cache_dir.join("Cache_Data");
-    for base in [cache_dir, cache_data.as_path()] {
-        for fname in ["data_0", "index", "the-real-index", "LOCK"] {
-            if is_file_in_use(&base.join(fname)) {
-                return true;
-            }
-        }
-    }
-
-    for anc in cache_dir.ancestors().skip(1).take(4) {
-        if is_file_in_use(&anc.join("lockfile")) || is_file_in_use(&anc.join("parent.lock")) {
-            return true;
-        }
-    }
-    false
+fn profile_locked(dir: &Path) -> bool {
+    is_file_in_use(&dir.join("lockfile")) || is_file_in_use(&dir.join("parent.lock"))
 }
 
-fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>) -> Vec<PathBuf> {
-    candidates.sort_by_key(|p| p.as_os_str().len());
+fn cache_locked(cache_dir: &Path, ancestor_locked: impl FnMut(&Path) -> bool) -> bool {
+    let leaf = cache_dir.file_name().unwrap_or_default();
+    if ["reports", "browsermetrics", "crashes", "logs", "log", "temp"]
+        .iter()
+        .any(|name| leaf.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    if cache_dir.ancestors().skip(1).take(4).any(ancestor_locked) {
+        return true;
+    }
+    let busy = |base: &Path| {
+        ["data_0", "index", "the-real-index", "LOCK"]
+            .iter()
+            .any(|name| is_file_in_use(&base.join(name)))
+    };
+    if busy(cache_dir) {
+        return true;
+    }
+    // Most stores have no nested Cache_Data. Avoid four failed opens for
+    // such stores and keep inaccessible or redirected folders out of scope.
+    let data = cache_dir.join("Cache_Data");
+    match fs::symlink_metadata(&data) {
+        Ok(meta) => !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) || busy(&data),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+pub fn is_browser_cache_in_use(cache_dir: &Path) -> bool {
+    cache_locked(cache_dir, profile_locked)
+}
+
+fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>, cancel: &AtomicBool) -> Vec<PathBuf> {
+    candidates.sort_unstable_by(|a, b| {
+        a.as_os_str().len().cmp(&b.as_os_str().len()).then_with(|| a.cmp(b))
+    });
+    // Sibling stores share profile locks. Cache those reads only during
+    // discovery. Every cleanup probes the live profile again.
+    let mut profiles = HashMap::new();
     let mut claimed = HashSet::new();
     let mut out = Vec::new();
     for path in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let key = normalize_key(&path);
         if has_claimed_or_excluded(&key, &claimed) {
             continue;
@@ -723,7 +656,14 @@ fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>) -> Vec<PathBuf> {
         if meta.is_dir()
             && !is_reparse_or_cloud_only(meta.file_attributes())
             && !contains_auth_or_session_path(&path)
-            && !is_browser_cache_in_use(&path)
+            && !cache_locked(&path, |dir| {
+                if let Some(&busy) = profiles.get(dir) {
+                    return busy;
+                }
+                let busy = profile_locked(dir);
+                profiles.insert(dir.to_owned(), busy);
+                busy
+            })
         {
             claimed.insert(key);
             out.push(path);
@@ -732,14 +672,48 @@ fn finalize_non_nested_roots(mut candidates: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn discover_safe_cache_roots(
-    user_profile: &Path,
-    local_appdata: &Path,
-    appdata: &Path,
+/// The Windows installation and the current account can live on different
+/// volumes. Build system targets only for the actual Windows drive.
+fn system_cache_roots(
+    windows: &Path,
     drive_root: &str,
     deep_mode: bool,
     cancel: &AtomicBool,
 ) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        windows.join("Temp"),
+        windows.join("Logs"),
+        windows.join("Panther"),
+        windows.join("Minidump"),
+        windows.join("LiveKernelReports"),
+        windows.join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"),
+        PathBuf::from(format!(r"{drive_root}ProgramData\Microsoft\Windows\WER\ReportArchive")),
+        PathBuf::from(format!(r"{drive_root}ProgramData\Microsoft\Windows\WER\ReportQueue")),
+        PathBuf::from(format!(r"{drive_root}ProgramData\Microsoft\Windows\WER\Temp")),
+        PathBuf::from(format!(r"{drive_root}ProgramData\Microsoft\Windows\DeliveryOptimization\Cache")),
+    ];
+    for folder in ["Program Files", "Program Files (x86)"] {
+        let base = Path::new(drive_root).join(folder);
+        candidates.push(base.join(r"Google\GoogleUpdater\crx_cache"));
+        candidates.push(base.join(r"Google\Update\Download"));
+        candidates.push(base.join(r"Microsoft\EdgeUpdate\Download"));
+    }
+    if deep_mode {
+        candidates.push(windows.join(r"ServiceProfiles\LocalService\AppData\Local\FontCache"));
+        let nvidia = Path::new(drive_root).join(r"ProgramData\NVIDIA Corporation");
+        candidates.push(nvidia.join("Downloader"));
+        candidates.push(nvidia.join("NV_Cache"));
+    }
+    finalize_non_nested_roots(candidates, cancel)
+}
+
+fn discover_safe_cache_roots(
+    user_profile: &Path,
+    local_appdata: &Path,
+    appdata: &Path,
+    deep_mode: bool,
+    cancel: &AtomicBool,
+) -> Discovery {
     let mut candidates = vec![
         local_appdata.join("Temp"),
         local_appdata.join("CrashDumps"),
@@ -770,24 +744,8 @@ fn discover_safe_cache_roots(
             .join("WER")
             .join("ReportQueue"),
         user_profile.join(".thumbnails"),
-        PathBuf::from(format!("{drive_root}Windows\\Temp")),
-        PathBuf::from(format!("{drive_root}Windows\\Logs")),
-        PathBuf::from(format!("{drive_root}Windows\\Panther")),
-        PathBuf::from(format!("{drive_root}Windows\\Minidump")),
-        PathBuf::from(format!("{drive_root}Windows\\LiveKernelReports")),
-        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportArchive")),
-        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\ReportQueue")),
-        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\WER\\Temp")),
-        PathBuf::from(format!("{drive_root}ProgramData\\Microsoft\\Windows\\DeliveryOptimization\\Cache")),
-        PathBuf::from(format!("{drive_root}Windows\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache")),
-        PathBuf::from(format!("{drive_root}Program Files (x86)\\Google\\GoogleUpdater\\crx_cache")),
-        PathBuf::from(format!("{drive_root}Program Files\\Google\\GoogleUpdater\\crx_cache")),
         local_appdata.join("Google").join("GoogleUpdater").join("crx_cache"),
-        PathBuf::from(format!("{drive_root}Program Files (x86)\\Google\\Update\\Download")),
-        PathBuf::from(format!("{drive_root}Program Files\\Google\\Update\\Download")),
         local_appdata.join("Google").join("Update").join("Download"),
-        PathBuf::from(format!("{drive_root}Program Files (x86)\\Microsoft\\EdgeUpdate\\Download")),
-        PathBuf::from(format!("{drive_root}Program Files\\Microsoft\\EdgeUpdate\\Download")),
         local_appdata.join("Microsoft").join("EdgeUpdate").join("Download"),
     ];
 
@@ -812,35 +770,34 @@ fn discover_safe_cache_roots(
         }
     }
 
-    std::thread::scope(|scope| {
-        let roaming = scope.spawn(|| discover_dynamic_caches_under(appdata, cancel));
-        candidates.extend(discover_dynamic_caches_under(local_appdata, cancel));
-        candidates.extend(roaming.join().unwrap());
-    });
-    if cancel.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
     if deep_mode {
-        candidates.extend(deep_cache_candidates(local_appdata, appdata, drive_root));
+        candidates.extend(deep_cache_candidates(local_appdata, appdata, cancel));
     }
-    let mut roots = Vec::new();
-    for root in finalize_non_nested_roots(candidates) {
+    let mut discovered = discover_dynamic_caches_under(&[local_appdata, appdata], &candidates, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Discovery::default();
+    }
+    candidates.append(&mut discovered.roots);
+    for root in finalize_non_nested_roots(candidates, cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            return Discovery::default();
+        }
         let stores = browser::stores(&root, user_profile);
         if stores.is_empty() {
-            roots.push(root);
+            discovered.roots.push(root);
             continue;
         }
         for name in stores {
             let store = root.join(name);
             if browser::available(&store, user_profile) && !is_browser_cache_in_use(&store) {
-                roots.push(store);
+                discovered.roots.push(store);
             }
         }
     }
-    roots
+    discovered
 }
 
-pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
+fn discover_uwp_package_caches(local_appdata: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
     let packages = local_appdata.join("Packages");
     if !fs::symlink_metadata(&packages)
         .is_ok_and(|m| m.is_dir() && !is_reparse_or_cloud_only(m.file_attributes()))
@@ -852,6 +809,9 @@ pub fn discover_uwp_package_caches(local_appdata: &Path) -> Vec<PathBuf> {
         return out;
     };
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -899,17 +859,8 @@ pub fn discover_windows_shell_caches(local_appdata: &Path) -> Vec<(PathBuf, u64)
     out
 }
 
-fn deep_cache_candidates(
-    local_appdata: &Path,
-    appdata: &Path,
-    drive_root: &str,
-) -> Vec<PathBuf> {
+fn deep_cache_candidates(local_appdata: &Path, appdata: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
     let mut candidates = vec![
-        PathBuf::from(format!(
-            "{drive_root}Windows\\ServiceProfiles\\LocalService\\AppData\\Local\\FontCache"
-        )),
-        PathBuf::from(format!("{drive_root}ProgramData\\NVIDIA Corporation\\Downloader")),
-        PathBuf::from(format!("{drive_root}ProgramData\\NVIDIA Corporation\\NV_Cache")),
         local_appdata.join("AMD").join("DxcCache"),
         local_appdata.join("AMD").join("VkCache"),
         appdata.join("Adobe").join("Common").join("Media Cache Files"),
@@ -940,7 +891,7 @@ fn deep_cache_candidates(
         }
     }
 
-    candidates.extend(discover_uwp_package_caches(local_appdata));
+    candidates.extend(discover_uwp_package_caches(local_appdata, cancel));
     candidates
 }
 
@@ -979,19 +930,36 @@ fn deep_dev_cache_candidates(user_profile: &Path, local_appdata: &Path) -> Vec<P
     candidates
 }
 
-pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathBuf, u64)> {
+fn discover_squirrel_nupkg_files(
+    local_appdata: &Path,
+    listings: &HashMap<String, Listing>,
+    cancel: &AtomicBool,
+) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     let Ok(app_dirs) = fs::read_dir(local_appdata) else {
         return out;
     };
     for entry in app_dirs.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
             continue;
         }
-        let packages_dir = entry.path().join("packages");
+        // Skip a failed metadata lookup per application with no package store.
+        // Positive hits and unlisted folders still get the live safety checks.
+        let app = entry.path();
+        if let Some(listing) = app.to_str().and_then(|path| listings.get(path)) {
+            if !listing.children().any(|name| {
+                name.len() == b"packages".len() && ends_with_ignore_ascii_case_u16(name, b"packages")
+            }) {
+                continue;
+            }
+        }
+        let packages_dir = app.join("packages");
         if !fs::symlink_metadata(&packages_dir)
             .is_ok_and(|m| m.is_dir() && !is_reparse_or_cloud_only(m.file_attributes()))
         {
@@ -1002,6 +970,9 @@ pub fn discover_squirrel_nupkg_files(local_appdata: &Path) -> Vec<(String, PathB
             continue;
         };
         for f in pkg_entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return out;
+            }
             let Ok(meta) = f.metadata() else {
                 continue;
             };
@@ -1027,6 +998,7 @@ fn discover_clearable_dev_cache_roots(
     local_appdata: &Path,
     appdata: &Path,
     deep_mode: bool,
+    cancel: &AtomicBool,
 ) -> Vec<PathBuf> {
     let mut candidates = vec![
         local_appdata.join("Mozilla").join("sccache"),
@@ -1080,7 +1052,7 @@ fn discover_clearable_dev_cache_roots(
     if deep_mode {
         candidates.extend(deep_dev_cache_candidates(user_profile, local_appdata));
     }
-    finalize_non_nested_roots(candidates)
+    finalize_non_nested_roots(candidates, cancel)
 }
 
 pub fn classify_cache_category(path: &Path, is_dev_cache: bool) -> Category {
@@ -1366,19 +1338,8 @@ fn is_dev_dir_name_u16(name: &[u16]) -> bool {
 
 /// Builds a `\\?\<dir>\*\0` UTF-16 pattern for `FindFirstFileExW` without `MAX_PATH` limits.
 pub fn build_extended_search_pattern(dir: &str, buf: &mut Vec<u16>) {
-    buf.clear();
-    let trimmed = dir.trim_end_matches(['\\', '/']);
-    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
-        for b in br"\\?\" {
-            buf.push(*b as u16);
-        }
-    }
-    for w in trimmed.encode_utf16() {
-        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
-    }
-    buf.push(b'\\' as u16);
-    buf.push(b'*' as u16);
-    buf.push(0);
+    build_extended_dir_prefix(dir, buf);
+    buf.extend_from_slice(&[b'*' as u16, 0]);
 }
 
 const MARKER_CARGO_OR_POM: u8 = 1 << 0;
@@ -1465,6 +1426,9 @@ const DIR_FLAG_COLLECT_DUPS: u8 = 1 << 0;
 const DIR_FLAG_IN_DOWNLOADS: u8 = 1 << 1;
 const DIR_FLAG_DETECT_BUILD_DIRS: u8 = 1 << 2;
 const DIR_FLAG_CHECK_CLAIMS: u8 = 1 << 3;
+const DIR_FLAG_CHECK_FILES: u8 = 1 << 4;
+const DIR_FLAG_PROBE_APP: u8 = 1 << 5;
+const DIR_FLAG_APPDATA: u8 = 1 << 6;
 
 #[inline]
 fn pack_dir_flags(collect_dups: bool, in_downloads: bool, detect_build_dirs: bool) -> u8 {
@@ -1527,15 +1491,14 @@ impl DirTask {
         key: &mut String,
     ) -> Option<Self> {
         // Only the Downloads root can offer installers.
-        let mut flags = self.flags & !DIR_FLAG_IN_DOWNLOADS;
+        let mut flags = self.flags & !(DIR_FLAG_IN_DOWNLOADS | DIR_FLAG_CHECK_FILES);
         if flags & DIR_FLAG_CHECK_CLAIMS != 0 {
             normalize_str_key_into(path, key);
             if shared.dir_exclusions.contains(key) {
                 return None;
             }
-            if !shared.claim_ancestors.contains(key) {
-                flags &= !DIR_FLAG_CHECK_CLAIMS;
-            }
+            flags &= !DIR_FLAG_CHECK_CLAIMS;
+            flags |= shared.claim_ancestors.get(key).copied().unwrap_or_default();
         }
         let mut fixed_cat = self.fixed_cat;
         if fixed_cat.is_none() && is_dev_dir_name_u16(name) {
@@ -1568,13 +1531,12 @@ impl DirTask {
 struct TopBucket {
     cat: Category,
     label: String,
-    bytes: AtomicU64,
 }
 
 struct CleanBucket {
     category: Category,
     path: PathBuf,
-    bytes: AtomicU64,
+    keep_after: Option<u64>,
     remove_root: bool,
 }
 
@@ -1587,61 +1549,48 @@ struct DynamicCleanBucket {
 
 struct ScanShared {
     cat_bytes: [AtomicU64; 9],
-    cat_counts: [AtomicU64; 9],
-    top_buckets: Vec<TopBucket>,
     clean_buckets: Vec<CleanBucket>,
-    dynamic_clean_buckets: Mutex<Vec<DynamicCleanBucket>>,
     claimed_files: HashSet<String>,
-    dup_candidates: Mutex<Vec<(u64, String, Category)>>,
-    installer_files: Mutex<Vec<(u64, u64, String)>>,
     dir_exclusions: HashSet<String>,
-    claim_ancestors: HashSet<String>,
+    claim_ancestors: HashMap<String, u8>,
+    listings: HashMap<String, Listing>,
     queue: WorkQueue<DirTask>,
     latest_dir: Mutex<String>,
-    last_path_ms: AtomicU64,
-    start: Instant,
+    request_path: AtomicBool,
     user_profile: PathBuf,
+}
+
+// Only byte totals feed live progress. Keep file counts and paths local until
+// all workers finish, including the bucket handles shared by nested folders.
+#[derive(Default)]
+struct ScanOutput {
+    file_counts: [u64; 9],
+    top_bytes: Vec<u64>,
+    clean_bytes: Vec<u64>,
+    app_buckets: Vec<usize>,
+    duplicates: Vec<Candidate>,
+    installers: Vec<(u64, u64, String)>,
+    builds: Vec<DynamicCleanBucket>,
 }
 
 struct Scratch {
     pattern: Vec<u16>,
     child_path: String,
     key: String,
-    local_dups: Vec<(u64, String, Category)>,
-    local_installers: Vec<(u64, u64, String)>,
+    output: ScanOutput,
 }
 
 impl Scratch {
-    fn new() -> Self {
+    fn new(top_count: usize, clean_count: usize) -> Self {
         Self {
             pattern: Vec::with_capacity(512),
             child_path: String::with_capacity(512),
             key: String::with_capacity(512),
-            local_dups: Vec::with_capacity(32),
-            local_installers: Vec::with_capacity(16),
-        }
-    }
-
-    fn bound_after_dir(&mut self) {
-        if self.pattern.capacity() > 2048 {
-            self.pattern.clear();
-            self.pattern.shrink_to(512);
-        }
-        if self.child_path.capacity() > 2048 {
-            self.child_path.clear();
-            self.child_path.shrink_to(512);
-        }
-        if self.key.capacity() > 2048 {
-            self.key.clear();
-            self.key.shrink_to(512);
-        }
-        if self.local_dups.capacity() > 128 {
-            self.local_dups.clear();
-            self.local_dups.shrink_to(32);
-        }
-        if self.local_installers.capacity() > 64 {
-            self.local_installers.clear();
-            self.local_installers.shrink_to(16);
+            output: ScanOutput {
+                top_bytes: vec![0; top_count],
+                clean_bytes: vec![0; clean_count],
+                ..Default::default()
+            },
         }
     }
 }
@@ -1674,7 +1623,7 @@ fn promote_build_dirs(
     markers: u8,
     children: &mut [DirTask],
     name: &mut String,
-    shared: &ScanShared,
+    promoted: &mut Vec<DynamicCleanBucket>,
 ) {
     if children.is_empty() || markers & MARKER_ASAR != 0 {
         return;
@@ -1683,7 +1632,7 @@ fn promote_build_dirs(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let mut promoted = Vec::new();
+    let first = promoted.len();
     for child in children {
         // Each child path starts with the same directory and one separator.
         name.clear();
@@ -1692,7 +1641,7 @@ fn promote_build_dirs(
         if !is_verified_build_subdir(name, markers) {
             continue;
         }
-        if promoted.is_empty() && is_app_bundle_path(dir) {
+        if promoted.len() == first && is_app_bundle_path(dir) {
             return;
         }
         let bytes = Arc::new(AtomicU64::new(0));
@@ -1714,404 +1663,201 @@ fn promote_build_dirs(
         child.bucket_cat = None;
         child.dynamic_clean_bytes = Some(bytes);
     }
-    if !promoted.is_empty() {
-        if let Ok(mut guard) = shared.dynamic_clean_buckets.lock() {
-            guard.extend(promoted);
-        }
-    }
 }
 
-fn scan_single_dir(
-    task: &DirTask,
-    shared: &ScanShared,
-    cancel: &AtomicBool,
-    scratch: &mut Scratch,
-    sub_tasks: &mut Vec<DirTask>,
-) {
-    let dir_trimmed = task.path.trim_end_matches(['\\', '/']);
-    build_extended_search_pattern(dir_trimmed, &mut scratch.pattern);
+fn file_size(data: &WIN32_FIND_DATAW) -> u64 {
+    ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64
+}
 
-    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+/// Both discovery and accounting use the same Win32 metadata and path rules.
+/// A partial directory can contribute to the current scan, but is never cached.
+fn visit_entries(
+    pattern: &[u16],
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(&WIN32_FIND_DATAW),
+) -> bool {
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle = unsafe {
         FindFirstFileExW(
-            scratch.pattern.as_ptr(),
+            pattern.as_ptr(),
             FindExInfoBasic,
-            (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
             FindExSearchNameMatch,
             std::ptr::null(),
             FIND_FIRST_EX_LARGE_FETCH,
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return;
+        return false;
     }
     let _guard = FindHandle(handle);
+    while !cancel.load(Ordering::Relaxed) {
+        if !is_reparse_or_cloud_only(data.dwFileAttributes) {
+            visit(&data);
+        }
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            return unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
+        }
+    }
+    false
+}
 
+fn scan_single_dir(
+    mut task: DirTask,
+    shared: &ScanShared,
+    cancel: &AtomicBool,
+    scratch: &mut Scratch,
+    sub_tasks: &mut Vec<DirTask>,
+) {
+    // Probe each unknown volume root once, in the pool. A bundled app and
+    // all its descendants must be classified before any build detection.
+    if task.flags & DIR_FLAG_PROBE_APP != 0 {
+        task.flags &= !DIR_FLAG_PROBE_APP;
+        if dir_has_app_bundle_markers(Path::new(&*task.path)) {
+            task.fixed_cat = Some(Category::Apps);
+            task.bucket_cat = Some(Category::Apps);
+            task.flags &= !DIR_FLAG_DETECT_BUILD_DIRS;
+            if let Some(index) = task.top_bucket_idx() {
+                scratch.output.app_buckets.push(index);
+            }
+        }
+    }
+    let dir_trimmed = task.path.trim_end_matches(['\\', '/']);
     let mut local_bytes = [0u64; 9];
-    let mut local_counts = [0u64; 9];
+    let keep_after = task.clean_bucket_idx().and_then(|i| shared.clean_buckets[i].keep_after);
+    let mut retained = 0u64;
     let mut dir_markers = 0;
     let track_markers = task.detect_build_dirs();
     let collect_dups = task.collect_dups();
     let in_downloads = task.in_downloads();
-    let check_files = task.flags & DIR_FLAG_CHECK_CLAIMS != 0 && !shared.claimed_files.is_empty();
+    let check_files = task.flags & DIR_FLAG_CHECK_FILES != 0;
     let need_file_name = track_markers || check_files || task.fixed_cat.is_none();
     scratch.child_path.clear();
     scratch.child_path.push_str(dir_trimmed);
     scratch.child_path.push('\\');
     let prefix_len = scratch.child_path.len();
-    scratch.local_dups.clear();
-    scratch.local_installers.clear();
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let attrs = find_data.dwFileAttributes;
-        if !is_reparse_or_cloud_only(attrs) {
-            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                let name = entry_name(&find_data);
-                if !is_dot_entry(name) && set_child_name(&mut scratch.child_path, prefix_len, name) {
-                    if let Some(child) =
-                        task.child(name, &scratch.child_path, shared, &mut scratch.key)
-                    {
-                        sub_tasks.push(child);
-                    }
-                }
-            } else {
-                let len = ((find_data.nFileSizeHigh as u64) << 32) | find_data.nFileSizeLow as u64;
-                let candidate = collect_dups && len >= MIN_DUP_BYTES;
-                // Most AppData, system and toolchain files need only the size from Win32.
-                let name = if need_file_name || candidate {
-                    entry_name(&find_data)
-                } else {
-                    &[]
-                };
-                if track_markers {
-                    update_dir_markers_u16(name, &mut dir_markers);
-                }
-
-                let claimed = check_files
-                    && (ends_with_ignore_ascii_case_u16(name, b".nupkg")
-                        || ends_with_ignore_ascii_case_u16(name, b".db")
-                        || ends_with_ignore_ascii_case_u16(name, b".dmp"))
-                    && set_child_name(&mut scratch.child_path, prefix_len, name)
-                    && {
-                        normalize_str_key_into(&scratch.child_path, &mut scratch.key);
-                        shared.claimed_files.contains(&scratch.key)
-                    };
-
-                if !claimed {
-                    let (cat, installer) = match task.fixed_cat {
-                        Some(cat) => (cat, false),
-                        None => classify_file_u16(name, len, in_downloads),
-                    };
-                    let idx = cat.index();
-                    local_bytes[idx] = local_bytes[idx].saturating_add(len);
-                    local_counts[idx] = local_counts[idx].saturating_add(1);
-
-                    // Vendored apps and source files are never duplicate candidates.
-                    let duplicate = candidate
-                        && !matches!(cat, Category::Apps | Category::Developer | Category::SystemData);
-                    if (installer || duplicate) && set_child_name(&mut scratch.child_path, prefix_len, name) {
-                        if installer {
-                            let written = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-                                | find_data.ftLastWriteTime.dwLowDateTime as u64;
-                            scratch.local_installers.push((len, written, scratch.child_path.clone()));
-                        } else {
-                            scratch.local_dups.push((len, scratch.child_path.clone(), cat));
-                        }
-                    }
-                }
+    let mut push_child = |name: &[u16], path: &mut String, key: &mut String| {
+        if !is_dot_entry(name) && set_child_name(path, prefix_len, name) {
+            if let Some(child) = task.child(name, path, shared, key) {
+                sub_tasks.push(child);
             }
         }
+    };
 
-        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
-            break;
+    // Replay only ordinary, fixed-category directories. Per-file selection,
+    // build detection, individual claims and cleanup estimates use live entries.
+    let listed = task.fixed_cat
+        .filter(|_| task.flags & DIR_FLAG_APPDATA != 0 && !check_files)
+        .and_then(|cat| shared.listings.get(dir_trimmed).map(|listing| (cat, listing)));
+    if let Some((cat, listing)) = listed {
+        local_bytes[cat.index()] = listing.bytes;
+        let count = &mut scratch.output.file_counts[cat.index()];
+        *count = count.saturating_add(listing.files);
+        for name in listing.children() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            push_child(name, &mut scratch.child_path, &mut scratch.key);
         }
+    } else {
+        build_extended_search_pattern(dir_trimmed, &mut scratch.pattern);
+        visit_entries(&scratch.pattern, cancel, |find_data| {
+            if find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                push_child(entry_name(find_data), &mut scratch.child_path, &mut scratch.key);
+                return;
+            }
+            let len = file_size(find_data);
+            let candidate = collect_dups && len >= MIN_DUP_BYTES;
+            let name = if need_file_name || candidate {
+                entry_name(find_data)
+            } else {
+                &[]
+            };
+            if track_markers {
+                update_dir_markers_u16(name, &mut dir_markers);
+            }
+
+            if check_files
+                && (ends_with_ignore_ascii_case_u16(name, b".nupkg")
+                    || ends_with_ignore_ascii_case_u16(name, b".db")
+                    || ends_with_ignore_ascii_case_u16(name, b".dmp"))
+                && set_child_name(&mut scratch.child_path, prefix_len, name)
+            {
+                normalize_str_key_into(&scratch.child_path, &mut scratch.key);
+                if shared.claimed_files.contains(&scratch.key) {
+                    return;
+                }
+            }
+
+            let (cat, installer) = match task.fixed_cat {
+                Some(cat) => (cat, false),
+                None => classify_file_u16(name, len, in_downloads),
+            };
+            let idx = cat.index();
+            local_bytes[idx] = local_bytes[idx].saturating_add(len);
+            let count = &mut scratch.output.file_counts[idx];
+            *count = count.saturating_add(1);
+            // Fresh temp files occupy disk space but are never offered for cleanup.
+            if keep_after.is_some_and(|cutoff| last_written(find_data) >= cutoff) {
+                retained = retained.saturating_add(len);
+            }
+
+            let duplicate = candidate
+                && !matches!(cat, Category::Apps | Category::Developer | Category::SystemData);
+            if (installer || duplicate) && set_child_name(&mut scratch.child_path, prefix_len, name) {
+                if installer {
+                    let written = last_written(find_data);
+                    scratch.output.installers.push((len, written, scratch.child_path.clone()));
+                } else {
+                    scratch.output.duplicates.push((len, scratch.child_path.clone(), cat));
+                }
+            }
+        });
     }
 
     if cancel.load(Ordering::Relaxed) {
         return;
     }
     if track_markers {
-        promote_build_dirs(dir_trimmed, dir_markers, sub_tasks, &mut scratch.key, shared);
+        promote_build_dirs(
+            dir_trimmed, dir_markers, sub_tasks, &mut scratch.key, &mut scratch.output.builds,
+        );
     }
 
     for i in 0..9 {
         if local_bytes[i] > 0 {
             shared.cat_bytes[i].fetch_add(local_bytes[i], Ordering::Relaxed);
         }
-        if local_counts[i] > 0 {
-            shared.cat_counts[i].fetch_add(local_counts[i], Ordering::Relaxed);
-        }
     }
     if let (Some(bucket_idx), Some(cat)) = (task.top_bucket_idx(), task.bucket_cat) {
-        let bytes = local_bytes[cat.index()];
-        if bytes > 0 {
-            shared.top_buckets[bucket_idx].bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
+        let total = &mut scratch.output.top_bytes[bucket_idx];
+        *total = total.saturating_add(local_bytes[cat.index()]);
     }
 
     // Cache and build targets own all bytes below their root. The UI totals
     // come from the finalized targets, so there is no second shared counter.
     if task.clearable_cat.is_some() {
-        let bytes = local_bytes.into_iter().fold(0u64, u64::saturating_add);
+        let bytes = local_bytes.into_iter().fold(0u64, u64::saturating_add).saturating_sub(retained);
         if bytes > 0 {
             if let Some(idx) = task.clean_bucket_idx() {
-                shared.clean_buckets[idx].bytes.fetch_add(bytes, Ordering::Relaxed);
+                let total = &mut scratch.output.clean_bytes[idx];
+                *total = total.saturating_add(bytes);
             }
             if let Some(dynamic) = &task.dynamic_clean_bytes {
                 dynamic.fetch_add(bytes, Ordering::Relaxed);
             }
         }
     }
-    if !scratch.local_dups.is_empty() {
-        if let Ok(mut guard) = shared.dup_candidates.lock() {
-            guard.append(&mut scratch.local_dups);
-        }
-    }
-    if !scratch.local_installers.is_empty() {
-        if let Ok(mut guard) = shared.installer_files.lock() {
-            guard.append(&mut scratch.local_installers);
-        }
-    }
-
-    scratch.bound_after_dir();
-
-    let elapsed_ms = shared.start.elapsed().as_millis() as u64;
-    let prev_ms = shared.last_path_ms.load(Ordering::Relaxed);
-    if elapsed_ms.saturating_sub(prev_ms) >= 22
-        && shared
-            .last_path_ms
-            .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    // The progress timer requests one path per report. Workers can skip
+    // reading the performance counter for every directory they finish.
+    if shared.request_path.load(Ordering::Relaxed)
+        && shared.request_path.swap(false, Ordering::Relaxed)
     {
-        if let Ok(mut guard) = shared.latest_dir.try_lock() {
+        if let Ok(mut guard) = shared.latest_dir.lock() {
             *guard = shorten_path_str(dir_trimmed, Some(&shared.user_profile));
         }
     }
-}
-
-#[inline]
-fn fnv1a_128_step(mut hash: u128, data: &[u8]) -> u128 {
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
-    let (chunks, rem) = data.as_chunks::<8>();
-    for &chunk in chunks {
-        let word = u64::from_le_bytes(chunk);
-        hash ^= word as u128;
-        hash = hash.wrapping_mul(PRIME);
-        hash ^= hash >> 61;
-    }
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        let word = u64::from_le_bytes(tail);
-        hash ^= (word as u128) | ((rem.len() as u128) << 64);
-        hash = hash.wrapping_mul(PRIME);
-        hash ^= hash >> 61;
-    }
-    hash
-}
-
-const DUP_BUFFER_BYTES: usize = 256 * 1024;
-const SAMPLE_BYTES: usize = 4096;
-
-fn quick_head_tail_hash(path: &str, len: u64, buf: &mut [u8]) -> Option<u128> {
-    let (mut file, _) = open_duplicate_candidate(path, len)?;
-    let sample = &mut buf[..SAMPLE_BYTES.min(len as usize)];
-    let mut hash = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D ^ u128::from(len);
-    file.read_exact(sample).ok()?;
-    hash = fnv1a_128_step(hash, sample);
-    if len > sample.len() as u64 {
-        file.seek(SeekFrom::Start(len - sample.len() as u64)).ok()?;
-        file.read_exact(sample).ok()?;
-        hash = fnv1a_128_step(hash, sample);
-    }
-    Some(hash)
-}
-
-/// Compare the entire pair, stopping on the first mismatch. Both streams must
-/// end at the expected length, including when a file changes during the read.
-fn same_file_contents(
-    a: &mut File,
-    b: &mut File,
-    len: u64,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> std::io::Result<bool> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    let (left, right) = buf.split_at_mut(buf.len() / 2);
-    let mut remaining = len;
-    // Same-sized pairs are common. Compare their first page directly and only
-    // seek to the tail if it matches. A matching pair reads each byte once.
-    let sampled = left.len() >= SAMPLE_BYTES && len > (2 * left.len()) as u64;
-    if sampled {
-        a.read_exact(&mut left[..SAMPLE_BYTES])?;
-        b.read_exact(&mut right[..SAMPLE_BYTES])?;
-        if left[..SAMPLE_BYTES] != right[..SAMPLE_BYTES] {
-            return Ok(false);
-        }
-        let tail = SeekFrom::Start(len - SAMPLE_BYTES as u64);
-        a.seek(tail)?;
-        b.seek(tail)?;
-        a.read_exact(&mut left[..SAMPLE_BYTES])?;
-        b.read_exact(&mut right[..SAMPLE_BYTES])?;
-        if left[..SAMPLE_BYTES] != right[..SAMPLE_BYTES]
-            || a.read(&mut left[..1])? != 0
-            || b.read(&mut right[..1])? != 0
-        {
-            return Ok(false);
-        }
-        a.seek(SeekFrom::Start(SAMPLE_BYTES as u64))?;
-        b.seek(SeekFrom::Start(SAMPLE_BYTES as u64))?;
-        remaining -= (2 * SAMPLE_BYTES) as u64;
-    }
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let n = remaining.min(left.len() as u64) as usize;
-        a.read_exact(&mut left[..n])?;
-        b.read_exact(&mut right[..n])?;
-        if left[..n] != right[..n] {
-            return Ok(false);
-        }
-        remaining -= n as u64;
-    }
-    Ok((sampled || (a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0))
-        && !cancel.load(Ordering::Relaxed))
-}
-
-fn full_file_hash(file: &mut File, buf: &mut [u8], cancel: &AtomicBool) -> Option<u128> {
-    let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
-    while !cancel.load(Ordering::Relaxed) {
-        let n = file.read(buf).ok()?;
-        if n == 0 {
-            return Some(h);
-        }
-        h = fnv1a_128_step(h, &buf[..n]);
-    }
-    None
-}
-
-fn open_duplicate_candidate(path: &str, len: u64) -> Option<(File, u64)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.len() == len && !is_reparse_or_cloud_only(meta.file_attributes()))
-        .then(|| (file, meta.last_write_time()))
-}
-
-/// Group by size and sampled ends. Compare pairs directly, and hash larger
-/// groups once per file to avoid pairwise reads. Keep the oldest original.
-fn find_duplicate_files(
-    mut candidates: Vec<(u64, String, Category)>,
-    cancel: &AtomicBool,
-) -> Vec<CleanItem> {
-    if candidates.len() < 2 || cancel.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
-    candidates.sort_unstable_by_key(|c| c.0);
-
-    let mut buf = vec![0u8; DUP_BUFFER_BYTES];
-    let mut quick_stage = Vec::new();
-    let mut full_stage = Vec::new();
-    let mut items = Vec::new();
-
-    for group in candidates.chunk_by_mut(|a, b| a.0 == b.0) {
-        if cancel.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        if group.len() < 2 {
-            continue;
-        }
-        let len = group[0].0;
-        quick_stage.clear();
-        if group.len() == 2 {
-            // No hash table or second pair of opens for a two-file size bucket.
-            quick_stage.extend([(0, 0), (0, 1)]);
-        } else {
-            for (idx, candidate) in group.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return Vec::new();
-                }
-                if let Some(hash) = quick_head_tail_hash(&candidate.1, len, &mut buf) {
-                    quick_stage.push((hash, idx));
-                }
-            }
-            quick_stage.sort_unstable_by_key(|entry| entry.0);
-        }
-        for matching in quick_stage.chunk_by(|a, b| a.0 == b.0) {
-            if matching.len() < 2 {
-                continue;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            full_stage.clear();
-            if let &[(_, first), (_, second)] = matching {
-                let Some((mut a, time_a)) = open_duplicate_candidate(&group[first].1, len) else {
-                    continue;
-                };
-                let Some((mut b, time_b)) = open_duplicate_candidate(&group[second].1, len) else {
-                    continue;
-                };
-                if !same_file_contents(&mut a, &mut b, len, &mut buf, cancel).unwrap_or(false) {
-                    continue;
-                }
-                full_stage.push((0, time_a, first));
-                full_stage.push((0, time_b, second));
-            } else {
-                for &(_, idx) in matching {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Vec::new();
-                    }
-                    let Some((mut file, time)) = open_duplicate_candidate(&group[idx].1, len) else {
-                        continue;
-                    };
-                    if let Some(hash) = full_file_hash(&mut file, &mut buf, cancel) {
-                        full_stage.push((hash, time, idx));
-                    }
-                }
-            }
-
-            // Equal timestamps are common for copies. Use a stable path tie-breaker
-            // so parallel discovery cannot change which file the next scan keeps.
-            full_stage.sort_unstable_by(|a, b| {
-                (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| group[a.2].1.cmp(&group[b.2].1))
-            });
-            for copies in full_stage.chunk_by(|a, b| a.0 == b.0) {
-                if copies.len() < 2 {
-                    continue;
-                }
-                let original = PathBuf::from(&group[copies[0].2].1);
-                for &(_, written, idx) in &copies[1..] {
-                    let path = PathBuf::from(std::mem::take(&mut group[idx].1));
-                    if contains_auth_or_session_path(&path) {
-                        continue;
-                    }
-                    items.push(CleanItem {
-                        id: format!("dup:{}", normalize_key(&path)),
-                        category: group[idx].2,
-                        bytes: len,
-                        requires_admin: false,
-                        target: CleanTarget::Duplicate {
-                            path,
-                            original: original.clone(),
-                            written,
-                        },
-                    });
-                }
-            }
-        }
-    }
-    items
 }
 
 fn has_claimed_or_excluded(key: &str, claimed: &HashSet<String>) -> bool {
@@ -2126,14 +1872,6 @@ fn has_claimed_or_excluded(key: &str, claimed: &HashSet<String>) -> bool {
         }
     }
     false
-}
-
-fn snapshot_categories(shared: &ScanShared) -> [CategoryStats; 9] {
-    std::array::from_fn(|i| CategoryStats {
-        bytes: shared.cat_bytes[i].load(Ordering::Relaxed),
-        file_count: shared.cat_counts[i].load(Ordering::Relaxed),
-        ..Default::default()
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2152,15 +1890,17 @@ fn add_root_task(
     initial_tasks: &mut Vec<DirTask>,
     key_buf: &mut String,
 ) {
+    let Some(s) = path.to_str() else {
+        return;
+    };
+    normalize_str_key_into(s, key_buf);
+    if has_claimed_or_excluded(key_buf, exclusions) {
+        return;
+    }
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return;
     };
     if !meta.is_dir() || is_reparse_or_cloud_only(meta.file_attributes()) {
-        return;
-    }
-    let s = path.to_string_lossy().into_owned();
-    normalize_str_key_into(&s, key_buf);
-    if has_claimed_or_excluded(key_buf, exclusions) {
         return;
     }
     exclusions.insert(key_buf.clone());
@@ -2169,21 +1909,17 @@ fn add_root_task(
         let label = bucket_label.unwrap_or_else(|| {
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| s.clone())
+                .unwrap_or_else(|| s.to_owned())
         });
         let idx = top_buckets.len();
-        top_buckets.push(TopBucket {
-            cat,
-            label,
-            bytes: AtomicU64::new(0),
-        });
+        top_buckets.push(TopBucket { cat, label });
         Some(idx)
     } else {
         None
     };
 
     initial_tasks.push(DirTask {
-        path: s.into_boxed_str(),
+        path: Box::from(s),
         dynamic_clean_bytes: None,
         top_bucket: pack_nz_u32(bucket_idx),
         clean_bucket: pack_nz_u16(clean_bucket),
@@ -2244,11 +1980,7 @@ fn fan_out_subdirs(
                         raw_name
                     };
                     let idx = top_buckets.len();
-                    top_buckets.push(TopBucket {
-                        cat,
-                        label,
-                        bytes: AtomicU64::new(0),
-                    });
+                    top_buckets.push(TopBucket { cat, label });
                     initial_tasks.push(DirTask {
                         path: sub_s.into_boxed_str(),
                         dynamic_clean_bytes: None,
@@ -2270,13 +2002,14 @@ fn fan_out_subdirs(
 }
 
 fn dir_has_app_bundle_markers(dir: &Path) -> bool {
-    if dir.join("resources").join("app.asar").is_file() || dir.join("resources").join("app").is_dir() {
+    let resources = dir.join("resources");
+    if resources.join("app.asar").is_file() || resources.join("app").is_dir() {
         return true;
     }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten().take(48) {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.ends_with(".asar") {
+            let name = entry.file_name();
+            if name.as_encoded_bytes().last_chunk::<5>().is_some_and(|ext| ext.eq_ignore_ascii_case(b".asar")) {
                 return true;
             }
         }
@@ -2291,38 +2024,33 @@ pub fn run_scan_sync(
     on_start: impl FnOnce(&str, u64, u64, u64),
     on_progress: impl Fn(String, [u64; 9], u64),
 ) -> Option<DiskSnapshot> {
-    let user_profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\Users"));
-    let local_appdata = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-    let appdata = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-
-    let profile_drive = {
-        let s = user_profile.to_string_lossy();
-        if s.len() >= 2 && s.as_bytes()[1] == b':' {
-            format!("{}:\\", &s[0..1].to_ascii_uppercase())
-        } else {
-            "C:\\".to_string()
-        }
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    let windows = crate::tweaks::windows_dir();
+    let profile_letter = drive_letter(&user_profile);
+    let os_letter = drive_letter(&windows);
+    let selected = drive_root.trim().as_bytes();
+    let letter = match selected {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => letter.to_ascii_uppercase() as char,
+        _ => profile_letter.or(os_letter).unwrap_or('C'),
     };
-    let drive_root = {
-        let trimmed = drive_root.trim();
-        if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-            format!("{}:\\", trimmed[0..1].to_ascii_uppercase())
-        } else {
-            profile_drive.clone()
-        }
+    let drive_root = format!("{letter}:\\");
+    let is_os_drive = os_letter == Some(letter);
+    let is_profile_drive = profile_letter == Some(letter) && user_profile.file_name().is_some();
+    let profile_folder = |name: &str, fallback: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| drive_letter(path) == Some(letter))
+            .unwrap_or_else(|| user_profile.join(fallback))
     };
-    let is_os_drive = drive_root.eq_ignore_ascii_case(&profile_drive);
+    let local_appdata = profile_folder("LOCALAPPDATA", r"AppData\Local");
+    let appdata = profile_folder("APPDATA", r"AppData\Roaming");
 
     let (total_bytes, used_bytes, free_bytes) = query_disk_space(&drive_root).unwrap_or((1, 0, 0));
-    let (trash_bytes, trash_items) = query_recycle_bin(&drive_root).unwrap_or_default();
-
     on_start(&drive_root, total_bytes, used_bytes, free_bytes);
+    let (trash_bytes, trash_items) = query_recycle_bin(&drive_root).unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
 
     let mut exclusions: HashSet<String> = [
         format!("{drive_root}$recycle.bin").to_ascii_lowercase(),
@@ -2336,6 +2064,7 @@ pub fn run_scan_sync(
     let mut top_buckets: Vec<TopBucket> = Vec::new();
     let mut clean_buckets: Vec<CleanBucket> = Vec::new();
     let mut claimed_files: HashSet<String> = HashSet::new();
+    let mut listings = HashMap::new();
     let mut squirrel_items: Vec<CleanItem> = Vec::new();
     let mut squirrel_tops: HashMap<String, u64> = HashMap::new();
     let mut deep_items: Vec<CleanItem> = Vec::new();
@@ -2344,22 +2073,33 @@ pub fn run_scan_sync(
     let mut direct_bytes = [0u64; 9];
     let mut direct_counts = [0u64; 9];
 
-    if is_os_drive {
-        // Priority 1: Safe rebuildable Caches & Orphaned Updaters routed straight into their owning Category
-        let cache_roots = discover_safe_cache_roots(
-            &user_profile, &local_appdata, &appdata, &drive_root, deep_mode, &cancel,
-        );
+    if is_profile_drive || is_os_drive {
+        on_progress("Checking app and browser caches…".into(), [0; 9], 0);
+        let mut cache_roots = if is_profile_drive {
+            let discovery =
+                discover_safe_cache_roots(&user_profile, &local_appdata, &appdata, deep_mode, &cancel);
+            listings = discovery.listings;
+            discovery.roots
+        } else {
+            Vec::new()
+        };
+        if is_os_drive && !cancel.load(Ordering::Relaxed) {
+            cache_roots.extend(system_cache_roots(&windows, &drive_root, deep_mode, &cancel));
+        }
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         for r in &cache_roots {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let cat = classify_cache_category(r, false);
             let label = cache_display_label(r, &local_appdata, &appdata);
             let cb_idx = clean_buckets.len();
             clean_buckets.push(CleanBucket {
                 category: cat,
                 path: r.clone(),
-                bytes: AtomicU64::new(0),
+                keep_after: temp_cutoff(r),
                 remove_root: false,
             });
             add_root_task(
@@ -2379,7 +2119,7 @@ pub fn run_scan_sync(
             );
         }
 
-        if deep_mode {
+        if deep_mode && is_os_drive {
             // Windows upgrade leftover directories ($WINDOWS.~BT / $WINDOWS.~WS)
             for upgrade_dir in ["$WINDOWS.~BT", "$WINDOWS.~WS"] {
                 let p = PathBuf::from(format!("{drive_root}{upgrade_dir}"));
@@ -2398,7 +2138,7 @@ pub fn run_scan_sync(
                     clean_buckets.push(CleanBucket {
                         category: Category::Installers,
                         path: p.clone(),
-                        bytes: AtomicU64::new(0),
+                        keep_after: None,
                         remove_root: true,
                     });
                     add_root_task(
@@ -2420,7 +2160,7 @@ pub fn run_scan_sync(
             }
 
             // Kernel MEMORY.DMP
-            let mem_dmp = PathBuf::from(format!("{drive_root}Windows\\MEMORY.DMP"));
+            let mem_dmp = windows.join("MEMORY.DMP");
             if let Ok(meta) = fs::symlink_metadata(&mem_dmp) {
                 if !is_reparse_or_cloud_only(meta.file_attributes())
                     && meta.is_file()
@@ -2442,7 +2182,11 @@ pub fn run_scan_sync(
                     });
                 }
             }
+        }
+    }
 
+    if is_profile_drive {
+        if deep_mode {
             // Windows Thumbnail & Icon cache DBs
             let mut shell_total = 0u64;
             for (fp, len) in discover_windows_shell_caches(&local_appdata) {
@@ -2466,7 +2210,9 @@ pub fn run_scan_sync(
         }
 
         // Priority 1b: Squirrel / Electron leftover .nupkg packages in %LOCALAPPDATA%\<App>\packages
-        for (app_name, pkg_path, pkg_bytes) in discover_squirrel_nupkg_files(&local_appdata) {
+        for (app_name, pkg_path, pkg_bytes) in
+            discover_squirrel_nupkg_files(&local_appdata, &listings, &cancel)
+        {
             let key = normalize_key(&pkg_path);
             claimed_files.insert(key.clone());
             let idx = Category::Installers.index();
@@ -2483,8 +2229,12 @@ pub fn run_scan_sync(
         }
 
         // Priority 2a: Clearable Developer & safe AI caches
-        let dev_cache_roots =
-            discover_clearable_dev_cache_roots(&user_profile, &local_appdata, &appdata, deep_mode);
+        let dev_cache_roots = discover_clearable_dev_cache_roots(
+            &user_profile, &local_appdata, &appdata, deep_mode, &cancel,
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         for r in &dev_cache_roots {
             let label = r
                 .file_name()
@@ -2502,7 +2252,7 @@ pub fn run_scan_sync(
             clean_buckets.push(CleanBucket {
                 category: Category::Developer,
                 path: r.clone(),
-                bytes: AtomicU64::new(0),
+                keep_after: temp_cutoff(r),
                 remove_root: false,
             });
             add_root_task(
@@ -2595,23 +2345,16 @@ pub fn run_scan_sync(
         }
 
         // Priority 3: Apps, Social & Browser non-cache app data, and AppData Windows SystemData
-        let app_roots = [
-            PathBuf::from(format!("{drive_root}Program Files")),
-            PathBuf::from(format!("{drive_root}Program Files (x86)")),
-            local_appdata.join("Programs"),
-        ];
-        for root in &app_roots {
-            fan_out_subdirs(
-                root,
-                false,
-                &mut exclusions,
-                &mut top_buckets,
-                &mut initial_tasks,
-                &mut key_buf,
-                &mut direct_bytes,
-                &mut direct_counts,
-            );
-        }
+        fan_out_subdirs(
+            &local_appdata.join("Programs"),
+            false,
+            &mut exclusions,
+            &mut top_buckets,
+            &mut initial_tasks,
+            &mut key_buf,
+            &mut direct_bytes,
+            &mut direct_counts,
+        );
 
         add_root_task(
             local_appdata.join("Microsoft").join("Windows"),
@@ -2754,6 +2497,9 @@ pub fn run_scan_sync(
         // Priority 5: Remaining %USERPROFILE% entries
         if let Ok(entries) = fs::read_dir(&user_profile) {
             for entry in entries.flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let p = entry.path();
                 let Ok(meta) = entry.metadata() else {
                     continue;
@@ -2816,7 +2562,21 @@ pub fn run_scan_sync(
         }
         normalize_str_key_into(&user_profile.to_string_lossy(), &mut key_buf);
         exclusions.insert(key_buf.clone());
+    }
 
+    if is_os_drive {
+        for folder in ["Program Files", "Program Files (x86)"] {
+            fan_out_subdirs(
+                &Path::new(&drive_root).join(folder),
+                false,
+                &mut exclusions,
+                &mut top_buckets,
+                &mut initial_tasks,
+                &mut key_buf,
+                &mut direct_bytes,
+                &mut direct_counts,
+            );
+        }
         // Priority 6: ProgramData & Windows OS files (Immutable SystemData; Windows\Logs already claimed as Caches)
         add_root_task(
             PathBuf::from(format!("{drive_root}ProgramData")),
@@ -2842,8 +2602,14 @@ pub fn run_scan_sync(
                 direct_counts[idx] = direct_counts[idx].saturating_add(1);
             }
         }
-    } else if let Ok(entries) = fs::read_dir(&drive_root) {
+    }
+
+    let other_volume = !is_os_drive && !is_profile_drive;
+    if let Some(Ok(entries)) = other_volume.then(|| fs::read_dir(&drive_root)) {
         for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let p = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
@@ -2862,40 +2628,22 @@ pub fn run_scan_sync(
                         | "games"
                         | "xboxgames"
                         | "riot games"
-                ) || dir_has_app_bundle_markers(&p);
-                if is_app_root {
-                    add_root_task(
-                        p,
-                        Some(Category::Apps),
-                        None,
-                        false,
-                        false,
-                        false,
-                        Some(Category::Apps),
-                        Some(name),
-                        None,
-                        &mut exclusions,
-                        &mut top_buckets,
-                        &mut initial_tasks,
-                        &mut key_buf,
-                    );
-                } else {
-                    add_root_task(
-                        p,
-                        None,
-                        None,
-                        false,
-                        false,
-                        true,
-                        Some(Category::Documents),
-                        Some(name),
-                        None,
-                        &mut exclusions,
-                        &mut top_buckets,
-                        &mut initial_tasks,
-                        &mut key_buf,
-                    );
-                }
+                );
+                add_root_task(
+                    p,
+                    is_app_root.then_some(Category::Apps),
+                    None,
+                    false,
+                    false,
+                    !is_app_root,
+                    Some(if is_app_root { Category::Apps } else { Category::Documents }),
+                    Some(name),
+                    None,
+                    &mut exclusions,
+                    &mut top_buckets,
+                    &mut initial_tasks,
+                    &mut key_buf,
+                );
             } else {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let bytes = ext.as_bytes();
@@ -2915,89 +2663,113 @@ pub fn run_scan_sync(
         }
     }
 
-    // A subtree with no claimed descendants cannot contain an excluded root or
-    // a separately counted file. Stop normalizing paths once we leave this set.
-    let mut claim_ancestors = HashSet::new();
-    for key in exclusions.iter().chain(&claimed_files) {
-        let mut path = key.as_str();
-        while let Some((parent, _)) = path.rsplit_once('\\') {
-            if !claim_ancestors.insert(parent.to_owned()) {
-                break;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Only the immediate parent of a claimed file needs to decode file
+    // names. Earlier ancestors just route the search to the right child.
+    let mut claim_ancestors = HashMap::<String, u8>::new();
+    for (keys, initial) in [
+        (&exclusions, DIR_FLAG_CHECK_CLAIMS),
+        (&claimed_files, DIR_FLAG_CHECK_FILES),
+    ] {
+        for key in keys {
+            let mut path = key.as_str();
+            let mut flag = initial;
+            while let Some((parent, _)) = path.rsplit_once('\\') {
+                if let Some(existing) = claim_ancestors.get_mut(parent) {
+                    *existing |= flag;
+                    break;
+                }
+                claim_ancestors.insert(parent.to_owned(), flag);
+                flag = DIR_FLAG_CHECK_CLAIMS;
+                path = parent;
             }
-            path = parent;
         }
     }
     for task in &mut initial_tasks {
-        normalize_str_key_into(&task.path, &mut key_buf);
-        if claim_ancestors.contains(&key_buf) {
-            task.flags |= DIR_FLAG_CHECK_CLAIMS;
+        if other_volume && task.fixed_cat.is_none() {
+            task.flags |= DIR_FLAG_PROBE_APP;
         }
+        // Only immutable app trees can reuse discovery. Avoid hashing every
+        // path in Windows, Program Files and development trees on a miss.
+        if !listings.is_empty()
+            && task.fixed_cat.is_some()
+            && task.clearable_cat.is_none()
+            && !task.collect_dups()
+            && !task.detect_build_dirs()
+        {
+            let path = Path::new(&*task.path);
+            if path.starts_with(&local_appdata) || path.starts_with(&appdata) {
+                task.flags |= DIR_FLAG_APPDATA;
+            }
+        }
+        normalize_str_key_into(&task.path, &mut key_buf);
+        task.flags |= claim_ancestors.get(&key_buf).copied().unwrap_or_default();
     }
 
+    direct_bytes[Category::Trash.index()] = trash_bytes;
+    direct_counts[Category::Trash.index()] = trash_items;
     let shared = ScanShared {
-        cat_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
-        cat_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-        top_buckets,
+        cat_bytes: direct_bytes.map(AtomicU64::new),
         clean_buckets,
-        dynamic_clean_buckets: Mutex::new(Vec::with_capacity(64)),
         claimed_files,
-        dup_candidates: Mutex::new(Vec::with_capacity(512)),
-        installer_files: Mutex::new(Vec::with_capacity(32)),
         dir_exclusions: exclusions,
         claim_ancestors,
+        listings,
         queue: WorkQueue::new(initial_tasks),
         latest_dir: Mutex::new(String::new()),
-        last_path_ms: AtomicU64::new(0),
-        start: Instant::now(),
+        request_path: AtomicBool::new(true),
         user_profile,
     };
 
-    for i in 0..9 {
-        if direct_bytes[i] > 0 {
-            shared.cat_bytes[i].store(direct_bytes[i], Ordering::Relaxed);
-        }
-        if direct_counts[i] > 0 {
-            shared.cat_counts[i].store(direct_counts[i], Ordering::Relaxed);
-        }
-    }
-    shared.cat_bytes[Category::Trash.index()].store(trash_bytes, Ordering::Relaxed);
-    shared.cat_counts[Category::Trash.index()].store(trash_items, Ordering::Relaxed);
-
-    let mut clean_items = std::thread::scope(|scope| {
-        // Registry discovery is independent of the disk tree. Overlap the
-        // two reads instead of stalling the last frame of the disk scan.
-        let registry = is_os_drive.then(|| {
+    let (mut clean_items, outputs) = std::thread::scope(|scope| {
+        // The registry scan can run alongside the disk walk.
+        let registry = is_profile_drive.then(|| {
             scope.spawn(|| crate::registry::scan_abandoned_registry(&list_fixed_drives(), deep_mode, &cancel))
         });
+        let mut workers = Vec::new();
         for _ in 0..queue::worker_count() {
-            scope.spawn(|| {
-                let mut scratch = Scratch::new();
+            workers.push(scope.spawn(|| {
+                let mut scratch = Scratch::new(top_buckets.len(), shared.clean_buckets.len());
                 shared.queue.work(&cancel, |task, children| {
-                    scan_single_dir(&task, &shared, &cancel, &mut scratch, children);
+                    scan_single_dir(task, &shared, &cancel, &mut scratch, children);
                 });
-            });
+                scratch.output
+            }));
         }
 
         shared.queue.report_progress(&cancel, || {
             let bytes = std::array::from_fn(|i| shared.cat_bytes[i].load(Ordering::Relaxed));
             let scanned_total = bytes.into_iter().fold(0u64, u64::saturating_add);
             let path = shared.latest_dir.lock().map(|g| g.clone()).unwrap_or_default();
+            shared.request_path.store(true, Ordering::Relaxed);
             on_progress(path, bytes, scanned_total);
         });
-        registry.map(|job| job.join().unwrap()).unwrap_or_default()
+        let outputs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        (registry.map(|job| job.join().unwrap()).unwrap_or_default(), outputs)
     });
 
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
 
-    let mut categories = snapshot_categories(&shared);
+    let mut categories: [CategoryStats; 9] = std::array::from_fn(|i| CategoryStats {
+        bytes: shared.cat_bytes[i].load(Ordering::Relaxed),
+        file_count: outputs.iter().fold(direct_counts[i], |n, worker| {
+            n.saturating_add(worker.file_counts[i])
+        }),
+        ..Default::default()
+    });
 
-    for bucket in &shared.top_buckets {
-        let b = bucket.bytes.load(Ordering::Relaxed);
-        if b > 0 {
-            categories[bucket.cat.index()].record_top_folder(bucket.label.clone(), b);
+    for worker in &outputs {
+        for &idx in &worker.app_buckets {
+            top_buckets[idx].cat = Category::Apps;
         }
+    }
+    for (i, bucket) in top_buckets.into_iter().enumerate() {
+        let bytes = outputs.iter().map(|worker| worker.top_bytes[i]).fold(0, u64::saturating_add);
+        categories[bucket.cat.index()].record_top_folder(bucket.label, bytes);
     }
     for (app_name, b) in squirrel_tops {
         if b > 0 {
@@ -3038,8 +2810,8 @@ pub fn run_scan_sync(
 
     clean_items.extend(squirrel_items);
     clean_items.extend(deep_items);
-    for cb in &shared.clean_buckets {
-        let b = cb.bytes.load(Ordering::Relaxed);
+    for (i, cb) in shared.clean_buckets.iter().enumerate() {
+        let b = outputs.iter().map(|worker| worker.clean_bytes[i]).fold(0, u64::saturating_add);
         if b > 0 {
             let requires_admin = is_path_admin_protected(&cb.path);
             let target = if cb.remove_root {
@@ -3062,8 +2834,14 @@ pub fn run_scan_sync(
         }
     }
 
-    if let Ok(mut dyn_buckets) = shared.dynamic_clean_buckets.lock() {
-        for db in dyn_buckets.drain(..) {
+    drop(shared);
+
+    let capacity = outputs.iter().map(|worker| worker.duplicates.len()).sum();
+    let mut dup_raw = Vec::with_capacity(capacity);
+    let mut inst_total = 0u64;
+    for worker in outputs {
+        dup_raw.extend(worker.duplicates);
+        for db in worker.builds {
             let b = db.bytes.load(Ordering::Relaxed);
             if b > 0 && !contains_auth_or_session_path(&db.path) {
                 categories[db.category.index()].record_top_folder(db.label, b);
@@ -3076,38 +2854,25 @@ pub fn run_scan_sync(
                 });
             }
         }
-    }
-
-    let inst_raw = shared
-        .installer_files
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-    let mut inst_total = 0u64;
-    for (len, written, path_str) in inst_raw {
-        let p = PathBuf::from(path_str);
-        if contains_auth_or_session_path(&p) {
-            continue;
+        for (len, written, path_str) in worker.installers {
+            let path = PathBuf::from(path_str);
+            if contains_auth_or_session_path(&path) {
+                continue;
+            }
+            inst_total = inst_total.saturating_add(len);
+            clean_items.push(CleanItem {
+                id: format!("inst:{}", normalize_key(&path)),
+                category: Category::Installers,
+                bytes: len,
+                requires_admin: false,
+                target: CleanTarget::Download { path, written },
+            });
         }
-        inst_total = inst_total.saturating_add(len);
-        clean_items.push(CleanItem {
-            id: format!("inst:{}", normalize_key(&p)),
-            category: Category::Installers,
-            bytes: len,
-            requires_admin: false,
-            target: CleanTarget::Download { path: p, written },
-        });
     }
     if inst_total > 0 {
         categories[Category::Installers.index()].record_top_folder("Downloads", inst_total);
     }
 
-    let dup_raw = shared
-        .dup_candidates
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-    drop(shared);
     if dup_raw.len() > 1 && !cancel.load(Ordering::Relaxed) {
         let bytes = std::array::from_fn(|i| categories[i].bytes);
         on_progress("Comparing duplicate files…".into(), bytes, final_used);
@@ -3148,7 +2913,7 @@ pub fn run_scan_sync(
         clean_items,
         ..Default::default()
     };
-    snapshot.retain_targets(|_| true);
+    snapshot.retain_targets(|_, _| true);
     trim_working_set();
     Some(snapshot)
 }
@@ -3158,8 +2923,15 @@ pub fn spawn_scan(
     deep_mode: bool,
     tx: Sender<WorkerEvent>,
     cancel: Arc<AtomicBool>,
+    previous_items: Vec<CleanItem>,
 ) {
     std::thread::spawn(move || {
+        // A large previous scan can own thousands of path allocations. Release
+        // them here so switching drives never stalls the first animation frame.
+        drop(previous_items);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let result = run_scan_sync(
             drive_root,
             deep_mode,
@@ -3186,32 +2958,31 @@ pub fn spawn_scan(
     });
 }
 
-fn build_extended_dir_prefix(dir: &str, buf: &mut Vec<u16>) -> usize {
+fn build_extended_path(path: &str, buf: &mut Vec<u16>) {
     buf.clear();
-    let trimmed = dir.trim_end_matches(['\\', '/']);
-    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
-        for b in br"\\?\" {
-            buf.push(*b as u16);
-        }
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    // UTF-8 byte length bounds the UTF-16 unit count. Leave room for \\?\ and \* plus NUL.
+    buf.reserve(trimmed.len() + 7);
+    if !trimmed.starts_with(r"\\") {
+        buf.extend(br"\\?\".iter().map(|&b| u16::from(b)));
     }
-    for w in trimmed.encode_utf16() {
-        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
+    if trimmed.is_ascii() && !trimmed.as_bytes().contains(&b'/') {
+        buf.extend(trimmed.as_bytes().iter().map(|&b| u16::from(b)));
+    } else {
+        buf.extend(trimmed.encode_utf16().map(|w| {
+            if w == b'/' as u16 { b'\\' as u16 } else { w }
+        }));
     }
+}
+
+fn build_extended_dir_prefix(dir: &str, buf: &mut Vec<u16>) -> usize {
+    build_extended_path(dir, buf);
     buf.push(b'\\' as u16);
     buf.len()
 }
 
 fn build_extended_file_path(path: &str, buf: &mut Vec<u16>) {
-    buf.clear();
-    let trimmed = path.trim_end_matches(['\\', '/']);
-    if !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\") {
-        for b in br"\\?\" {
-            buf.push(*b as u16);
-        }
-    }
-    for w in trimmed.encode_utf16() {
-        buf.push(if w == b'/' as u16 { b'\\' as u16 } else { w });
-    }
+    build_extended_path(path, buf);
     buf.push(0);
 }
 
@@ -3326,8 +3097,7 @@ fn delete_single_dir(
             && !is_auth_or_session_segment_u16(name_u16)
         {
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                let written = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-                    | find_data.ftLastWriteTime.dwLowDateTime as u64;
+                let written = last_written(&find_data);
                 scratch.wide_path.truncate(prefix_len);
                 scratch.wide_path.extend_from_slice(name_u16);
                 scratch.wide_path.push(0);
@@ -3407,8 +3177,28 @@ pub struct ClearSummary {
     pub disk_free: u64,
 }
 
-pub fn run_clear_selected_sync(
-    items: impl IntoIterator<Item = CleanItem>,
+/// Validate the selection again on the worker. DISM always operates on the
+/// running Windows installation, even if a different drive is selected.
+fn target_on_drive(target: &CleanTarget, letter: char) -> bool {
+    let selected = Some(letter);
+    match target {
+        CleanTarget::CacheDir(path)
+        | CleanTarget::BrowserCache(path)
+        | CleanTarget::BuildDir(path)
+        | CleanTarget::SingleFile(path)
+        | CleanTarget::Download { path, .. } => drive_letter(path) == selected,
+        CleanTarget::Duplicate { path, original, .. } => {
+            drive_letter(path) == selected && drive_letter(original) == selected
+        }
+        CleanTarget::DismComponentCleanup => drive_letter(&crate::tweaks::windows_dir()) == selected,
+        CleanTarget::RecycleBin { .. }
+        | CleanTarget::RegistryValue { .. }
+        | CleanTarget::RegistrySubkey { .. } => true,
+    }
+}
+
+pub fn run_clear_selected_sync<T: std::borrow::Borrow<CleanItem>>(
+    items: impl IntoIterator<Item = T>,
     drive_root: String,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(Category, String, u64, [u64; 9]),
@@ -3423,21 +3213,28 @@ pub fn run_clear_selected_sync(
     let mut dism_item: Option<String> = None;
     let mut to_recycle = Vec::new();
 
-    for item in items {
-        if item.category == Category::SystemData {
+    let selected = drive_letter(Path::new(&drive_root));
+    for entry in items {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item: &CleanItem = entry.borrow();
+        if item.category == Category::SystemData
+            || !selected.is_some_and(|letter| target_on_drive(&item.target, letter))
+        {
             continue;
         }
-        match item.target {
+        match &item.target {
             CleanTarget::SingleFile(p) => {
                 let Some(path) = p.to_str() else { continue };
-                if contains_auth_or_session_path(&p) {
+                if contains_auth_or_session_path(p) {
                     continue;
                 }
-                if let Ok(meta) = fs::symlink_metadata(&p) {
+                if let Ok(meta) = fs::symlink_metadata(p) {
                     let attrs = meta.file_attributes();
                     if !is_reparse_or_cloud_only(attrs) && meta.is_file() {
                         initial_tasks.push(ClearTask::SingleFile {
-                            id: item.id.into_boxed_str(),
+                            id: Box::from(item.id.as_str()),
                             path: Box::from(path),
                             cat: item.category,
                             bytes: meta.len(),
@@ -3447,9 +3244,9 @@ pub fn run_clear_selected_sync(
                 }
             }
             CleanTarget::Download { .. } | CleanTarget::Duplicate { .. } => {
-                to_recycle.push(item);
+                to_recycle.push(entry);
             }
-            CleanTarget::BrowserCache(ref root)
+            CleanTarget::BrowserCache(root)
                 if !user_profile
                     .as_deref()
                     .is_some_and(|user| browser::available(root, user)) =>
@@ -3458,38 +3255,35 @@ pub fn run_clear_selected_sync(
             }
             CleanTarget::BrowserCache(root) | CleanTarget::CacheDir(root) => {
                 let Some(path) = root.to_str() else { continue };
-                if contains_auth_or_session_path(&root) || is_browser_cache_in_use(&root) {
+                if contains_auth_or_session_path(root) || is_browser_cache_in_use(root) {
                     continue;
                 }
-                if let Ok(meta) = fs::symlink_metadata(&root) {
+                if let Ok(meta) = fs::symlink_metadata(root) {
                     if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
-                        let is_temp = root
-                            .file_name()
-                            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("temp"));
                         let root_index = directories.len();
-                        directories.push((item.id, item.bytes));
+                        directories.push((item.id.clone(), item.bytes));
                         initial_tasks.push(ClearTask::Dir {
                             path: Box::from(path),
                             cat: item.category,
                             root_index,
                             depth: 0,
-                            keep_after: is_temp.then(|| filetime_now().saturating_sub(TEMP_KEEP_TICKS)),
+                            keep_after: temp_cutoff(root),
                         });
                     }
                 }
             }
             CleanTarget::BuildDir(root) => {
-                if contains_auth_or_session_path(&root) {
+                if contains_auth_or_session_path(root) {
                     continue;
                 }
-                if let Ok(meta) = fs::symlink_metadata(&root) {
+                if let Ok(meta) = fs::symlink_metadata(root) {
                     if !is_reparse_or_cloud_only(meta.file_attributes()) && meta.is_dir() {
                         let Some(root_str) = root.to_str() else { continue };
                         let mut root_wide = Vec::new();
                         build_extended_file_path(root_str, &mut root_wide);
                         prune.add(1, root_wide.into_boxed_slice());
                         let root_index = directories.len();
-                        directories.push((item.id, item.bytes));
+                        directories.push((item.id.clone(), item.bytes));
                         initial_tasks.push(ClearTask::Dir {
                             path: Box::from(root_str),
                             cat: item.category,
@@ -3501,13 +3295,13 @@ pub fn run_clear_selected_sync(
                 }
             }
             CleanTarget::RecycleBin { count } => {
-                recycle_item = Some((item.id, item.bytes, count));
+                recycle_item = Some((item.id.clone(), item.bytes, *count));
             }
             CleanTarget::RegistryValue { .. } | CleanTarget::RegistrySubkey { .. } => {
-                registry_ids.insert(item.id);
+                registry_ids.insert(item.id.clone());
             }
             CleanTarget::DismComponentCleanup => {
-                dism_item = Some(item.id);
+                dism_item = Some(item.id.clone());
             }
         }
     }
@@ -3673,12 +3467,13 @@ pub fn run_clear_selected_sync(
     // change categories but don't release disk space.
     let mut bytes_recycled = 0u64;
     if !to_recycle.is_empty() && !cancel.load(Ordering::Relaxed) {
-        let mut buf = vec![0u8; DUP_BUFFER_BYTES];
+        let mut buf = Vec::new();
         let mut last_report: Option<(Instant, Category)> = None;
-        for item in to_recycle {
+        for entry in to_recycle {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            let item: &CleanItem = entry.borrow();
             let cat = item.category;
             let path = match &item.target {
                 CleanTarget::Download { path, .. } | CleanTarget::Duplicate { path, .. } => path,
@@ -3700,6 +3495,7 @@ pub fn run_clear_selected_sync(
                 CleanTarget::Download { written, .. } => shared.user_profile.as_deref()
                     .is_some_and(|user| recycle_download(path, item.bytes, *written, user)),
                 CleanTarget::Duplicate { original, written, .. } => {
+                    buf.resize(DUP_BUFFER_BYTES, 0);
                     recycle_verified_duplicate(path, original, item.bytes, *written, &mut buf, &cancel)
                 }
                 _ => false,
@@ -3709,7 +3505,7 @@ pub fn run_clear_selected_sync(
                 shared.removed_files[cat.index()].fetch_add(1, Ordering::Relaxed);
                 bytes_recycled = bytes_recycled.saturating_add(item.bytes);
                 if let Ok(mut ids) = shared.cleared_ids.lock() {
-                    ids.push(item.id);
+                    ids.push(item.id.clone());
                 }
             }
         }
@@ -3730,12 +3526,11 @@ pub fn run_clear_selected_sync(
                     shared.total_freed.load(Ordering::Relaxed),
                     by_cat,
                 );
-                if let Ok(mut child) = Command::new("dism.exe")
+                if let Ok(mut child) = crate::tweaks::system_command("dism.exe")
                     .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                 {
                     loop {
@@ -3853,16 +3648,18 @@ impl ClearSummary {
 
         let removed: HashSet<&str> = self.cleared_item_ids.iter().map(String::as_str).collect();
         let mut partial = false;
-        snapshot.retain_targets(|item| {
-            if let CleanTarget::RecycleBin { count } = &mut item.target {
-                let Some((remaining, items)) = self.remaining_trash else {
-                    partial |= selection.includes(item) && !removed.contains(item.id.as_str());
+        snapshot.retain_targets(|index, item| {
+            if matches!(item.target, CleanTarget::RecycleBin { .. }) {
+                partial |= selection.includes(index, item) && !removed.contains(item.id.as_str());
+                let Some((remaining, count)) = self.remaining_trash else {
                     return false;
                 };
-                *count = items;
+                item.target = CleanTarget::RecycleBin { count };
                 item.bytes = remaining;
-                partial |= selection.includes(item) && !removed.contains(item.id.as_str());
-                return item.bytes > 0;
+                return remaining > 0;
+            }
+            if !selection.includes(index, item) {
+                return true;
             }
             if removed.contains(item.id.as_str()) {
                 return false;
@@ -3870,7 +3667,7 @@ impl ClearSummary {
             if let Some(&remaining) = self.partial_dirs.get(&item.id) {
                 item.bytes = remaining;
             }
-            partial |= selection.includes(item);
+            partial = true;
             true
         });
         partial
@@ -3884,14 +3681,14 @@ pub fn spawn_clear_selected(
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-
-        // Feed the task queue directly, keeping the originals for a partial
-        // cleanup or retry without materializing a second full list.
+        // Borrow the selected entries through verification. Large duplicate
+        // selections can share both paths with the snapshot until compaction.
         let items = snapshot
             .clean_items
             .iter()
-            .filter(|item| selection.includes(item))
-            .cloned();
+            .enumerate()
+            .filter(|(index, item)| selection.includes(*index, item))
+            .map(|(_, item)| item);
         let summary = run_clear_selected_sync(
             items,
             snapshot.drive_root.clone(),
@@ -4097,9 +3894,19 @@ mod tests {
         fs::create_dir_all(&gpu).unwrap();
         fs::create_dir_all(&cdata).unwrap();
         fs::create_dir_all(&ff).unwrap();
+        let app = base.join("SomeApp");
+        fs::write(app.join("data.bin"), b"12345").unwrap();
+        fs::write(app.join("empty"), []).unwrap();
+        fs::create_dir_all(app.join("Local Storage")).unwrap();
 
-        let found = discover_dynamic_caches_under(&base, &AtomicBool::new(false));
-        let norm: Vec<PathBuf> = finalize_non_nested_roots(found);
+        let cancel = AtomicBool::new(false);
+        let found = discover_dynamic_caches_under(&[&base], &[], &cancel);
+        let listing = &found.listings[app.to_str().unwrap()];
+        assert_eq!((listing.files, listing.bytes), (2, 5));
+        let children: HashSet<_> = listing.children().map(String::from_utf16_lossy).collect();
+        assert_eq!(children, HashSet::from(["Cache".to_owned(), "Local Storage".to_owned()]));
+        assert!(!found.listings.contains_key(app.join("Local Storage").to_str().unwrap()));
+        let norm: Vec<PathBuf> = finalize_non_nested_roots(found.roots, &cancel);
         assert!(norm.contains(&gpu));
         assert!(norm.contains(&ff));
         assert!(norm.contains(&base.join("SomeApp").join("Cache")));
@@ -4253,7 +4060,9 @@ mod tests {
         fs::write(&nupkg, b"zip_payload_nupkg").unwrap();
         fs::write(&releases, b"SHA1 GitHubDesktop-4.0.0-full.nupkg 17").unwrap();
 
-        let found = discover_squirrel_nupkg_files(&base);
+        let cancel = AtomicBool::new(false);
+        let discovery = discover_dynamic_caches_under(&[&base], &[], &cancel);
+        let found = discover_squirrel_nupkg_files(&base, &discovery.listings, &cancel);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "GitHubDesktop");
         assert_eq!(found[0].1, nupkg);
@@ -4316,7 +4125,7 @@ mod tests {
         fs::create_dir_all(&ac_cookies).unwrap();
         fs::create_dir_all(&local_cache).unwrap();
 
-        let uwp = discover_uwp_package_caches(&base);
+        let uwp = discover_uwp_package_caches(&base, &AtomicBool::new(false));
         assert!(uwp.contains(&temp_state));
         assert!(uwp.contains(&ac_inet));
         assert!(!uwp.contains(&ac_cookies));
@@ -4405,20 +4214,6 @@ mod tests {
     }
 
     #[test]
-    fn fnv1a_128_word_mixer_detects_bit_flips_and_tail_lengths() {
-        let seed = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58Du128;
-        let a = vec![0xAAu8; 64];
-        let mut b = a.clone();
-        b[0] ^= 1;
-        let mut c = a.clone();
-        c[63] ^= 1;
-        assert_ne!(fnv1a_128_step(seed, &a), fnv1a_128_step(seed, &b));
-        assert_ne!(fnv1a_128_step(seed, &a), fnv1a_128_step(seed, &c));
-        assert_ne!(fnv1a_128_step(seed, &b), fnv1a_128_step(seed, &c));
-        assert_ne!(fnv1a_128_step(seed, &[0u8; 4]), fnv1a_128_step(seed, &[0u8; 8]));
-    }
-
-    #[test]
     fn checked_delete_refuses_paths_redirected_through_a_junction() {
         let base = std::env::temp_dir().join(format!("dopamine_junction_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -4427,7 +4222,7 @@ mod tests {
         let victim = real.join("victim.txt");
         fs::write(&victim, b"keep").unwrap();
         let link = base.join("link");
-        let status = Command::new("cmd")
+        let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&real)

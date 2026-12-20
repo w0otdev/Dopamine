@@ -1,16 +1,21 @@
 use super::windows::{check, power_schemes, Location, Value};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Write};
-use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{ERROR_DIRECTORY, MAX_PATH};
 use windows_sys::Win32::System::Power::{
     GetPwrCapabilities, PowerDeleteScheme, SYSTEM_POWER_CAPABILITIES,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) const PLAN: u128 = 0x8ae61178_2c55_43f2_afb2_f83725823657;
+pub(crate) const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
 const CLASS: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
 
 #[derive(Default)]
@@ -27,14 +32,32 @@ pub(super) struct Machine {
     pub errors: HashMap<String, String>,
 }
 
-fn windows_dir() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+// Use the same OS path for the executable and its working directory, even
+// when the parent process inherited a stale SystemRoot.
+pub(crate) fn system_dir() -> &'static Path {
+    static DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
+        let mut buffer = [0; MAX_PATH as usize + 1];
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if len > 0 && len < buffer.len() {
+            return PathBuf::from(OsString::from_wide(&buffer[..len]));
+        }
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+    });
+    &DIRECTORY
 }
 
-pub(super) fn system_command(name: &str) -> Command {
-    let directory = windows_dir().join("System32");
+pub(crate) fn windows_dir() -> PathBuf {
+    let mut root = system_dir().to_owned();
+    root.pop();
+    root
+}
+
+pub(crate) fn system_command(name: &str) -> Command {
+    let directory = system_dir();
     let mut command = Command::new(directory.join(name));
     command
         .current_dir(directory)
@@ -42,8 +65,26 @@ pub(super) fn system_command(name: &str) -> Command {
     command
 }
 
-pub(super) fn run(command: &mut Command) -> io::Result<String> {
-    let output = command.output()?;
+pub(crate) fn run(command: &mut Command) -> io::Result<String> {
+    // Only retry a failed spawn. A package command may already have removed
+    // the app by the time we collect its output or its exit code.
+    let started = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let child = match started {
+        Err(error)
+            if error.raw_os_error() == Some(ERROR_DIRECTORY as i32)
+                && command.get_program() == system_dir().join(POWERSHELL) =>
+        {
+            let mut directory = system_dir().join(POWERSHELL);
+            directory.pop();
+            command.current_dir(directory).spawn()?
+        }
+        result => result?,
+    };
+    let output = child.wait_with_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if output.status.success() {
         return Ok(stdout);
@@ -62,7 +103,7 @@ pub(super) fn run(command: &mut Command) -> io::Result<String> {
 }
 
 fn devices(action: &str, target: &str, value: &str) -> io::Result<String> {
-    run(system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+    run(system_command(POWERSHELL)
         .args([
             "-NoLogo",
             "-NoProfile",

@@ -1,8 +1,7 @@
 use super::{
-    apply_glass_widget_visuals, back_button, bold_font, button, dropdown, paint_line,
-    last_toolbar_action, motion, muted_ink, paint_glass_capsule,
-    primary_button, refresh_button, reg_font, sub_bold_font,
-    tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
+    apply_glass_widget_visuals, back_button, bold_font, button, dropdown, last_toolbar_action,
+    motion, muted_ink, paint_glass_capsule, paint_line, primary_button, refresh_button, reg_font,
+    sub_bold_font, tertiary_label, AMBER, BLUE, GREEN, PAD_X, WHITE,
 };
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
 use crate::tweaks::advanced::{plans, Plan, Profile, Row, Source, Values};
@@ -10,7 +9,83 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Ui};
 use std::borrow::Cow;
 use std::io;
 
+/// A worker owns the requested plan and an immutable copy of the draft.
+pub(super) struct Request {
+    plan: Option<u128>,
+    source: Source,
+    changes: Option<Box<Profile>>,
+}
+
+pub(super) struct Loaded {
+    plans: Vec<Plan>,
+    selected: usize,
+    source: Source,
+    profile: Profile,
+    notice: Option<(String, Color32)>,
+}
+
+impl Request {
+    pub(super) fn open() -> Self {
+        Self {
+            plan: None,
+            source: Source::PluggedIn,
+            changes: None,
+        }
+    }
+
+    pub(super) fn saving(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    pub(super) fn run(self) -> io::Result<Box<Loaded>> {
+        let result = self.changes.map(|draft| draft.apply());
+        let plans = plans().map_err(|error| match &result {
+            Some(Err(failure)) => io::Error::other(failure.to_string()),
+            Some(Ok(())) => io::Error::other(format!("Changes saved. Refresh failed. {error}")),
+            None => error,
+        })?;
+        let selected = self
+            .plan
+            .and_then(|id| plans.iter().position(|plan| plan.id == id));
+        let missing = self.plan.is_some() && selected.is_none();
+        let selected = selected.unwrap_or(0);
+        let plan = &plans[selected];
+        let profile = Profile::load(plan, self.source);
+        let notice = match result {
+            Some(Err(error)) => Some((error.to_string(), AMBER)),
+            _ if missing => Some((
+                "The previous plan is unavailable. Showing the active plan.".into(),
+                AMBER,
+            )),
+            Some(Ok(())) if plan.active => {
+                Some(("Changes saved to the active plan.".into(), GREEN))
+            }
+            Some(Ok(())) => Some((
+                "Changes saved. They take effect when this plan is active.".into(),
+                GREEN,
+            )),
+            None => None,
+        };
+        Ok(Box::new(Loaded {
+            plans,
+            selected,
+            source: self.source,
+            profile,
+            notice,
+        }))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Caption {
+    context: String,
+    message: Cow<'static, str>,
+    color: Color32,
+}
+
 pub(super) struct Editor {
+    caption: Option<motion::Blend<Caption>>,
+    pub(super) request: Option<Request>,
     plans: Vec<Plan>,
     selected: usize,
     source: Source,
@@ -25,47 +100,53 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn new() -> io::Result<Self> {
-        let plans = plans()?;
-        let source = Source::PluggedIn;
-        let profile = Profile::load(&plans[0], source);
-        Ok(Self {
-            plans,
-            selected: 0,
-            source,
-            profile,
+    pub(super) fn new(loaded: Loaded) -> Self {
+        Self {
+            caption: None,
+            request: None,
+            plans: loaded.plans,
+            selected: loaded.selected,
+            source: loaded.source,
+            profile: loaded.profile,
             previous_profile: None,
             profile_side: false,
             rows: motion::Blend::new((false, 0)),
             tab: 0,
             tab_slide: motion::Slide::new(0),
-            source_slide: motion::Slide::new(0),
-            notice: None,
-        })
+            source_slide: motion::Slide::new(usize::from(loaded.source == Source::Battery)),
+            notice: loaded.notice,
+        }
     }
 
-    fn select(&mut self, selected: usize, source: Source) {
-        self.selected = selected;
-        self.source = source;
-        let next = Profile::load(&self.plans[selected], source);
-        self.previous_profile = Some(std::mem::replace(&mut self.profile, next));
-        self.profile_side = !self.profile_side;
-        self.notice = None;
-    }
-
-    fn refresh(&mut self) {
-        let id = self.plans[self.selected].id;
-        match plans() {
-            Ok(plans) => {
-                let selected = plans.iter().position(|plan| plan.id == id).unwrap_or(0);
-                self.plans = plans;
-                self.select(selected, self.source);
+    pub(super) fn finish(&mut self, result: io::Result<Box<Loaded>>) {
+        match result {
+            Ok(loaded) => {
+                self.plans = loaded.plans;
+                self.selected = loaded.selected;
+                self.source = loaded.source;
+                self.notice = loaded.notice;
+                self.previous_profile = Some(std::mem::replace(&mut self.profile, loaded.profile));
+                self.profile_side = !self.profile_side;
             }
             Err(error) => self.notice = Some((error.to_string(), AMBER)),
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, card: Rect, footer: Rect, interactive: bool) -> bool {
+    fn select(&mut self, selected: usize, source: Source) {
+        self.request = Some(Request {
+            plan: Some(self.plans[selected].id),
+            source,
+            changes: None,
+        });
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        card: Rect,
+        footer: Rect,
+        interactive: bool,
+    ) -> bool {
         let left = card.left() + PAD_X;
         let right = card.right() - PAD_X;
         let top = card.top();
@@ -80,14 +161,25 @@ impl Editor {
             WHITE,
         );
         let refresh = Rect::from_min_size(back.left_top() - vec2(92., 0.), vec2(82., 28.));
-        let reload = if dirty {
-            button(ui, refresh, "power_discard", "Discard", true, false).clicked()
-        } else {
-            refresh_button(ui, refresh)
-        };
-        if reload && interactive {
-            self.refresh();
-            ui.ctx().request_repaint();
+        let changed = motion::control(ui.ctx(), ui.id().with("power_dirty"), dirty);
+        for (discard, amount) in [(false, 1. - changed), (true, changed)] {
+            if amount <= 0. {
+                continue;
+            }
+            let mut layer = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("reload", discard))
+                    .max_rect(refresh),
+            );
+            layer.multiply_opacity(amount * amount);
+            let clicked = if discard {
+                button(&layer, refresh, "power_discard", "Discard", true, false).clicked()
+            } else {
+                refresh_button(&layer, refresh)
+            };
+            if clicked && interactive && dirty == discard && amount > 0.9 {
+                self.select(self.selected, self.source);
+            }
         }
         let plan = Rect::from_min_size(refresh.left_top() - vec2(238.0, 0.0), vec2(226.0, 28.0));
         self.plan_picker(ui, plan, dirty, interactive);
@@ -172,7 +264,10 @@ impl Editor {
         let time = ui.input(|i| i.time);
         let target = (self.profile_side, self.tab);
         let panels = self.rows.frame(ui.ctx(), time, target);
-        if panels.iter().all(|((side, _), t)| *side == self.profile_side || *t == 0.0) {
+        if panels
+            .iter()
+            .all(|((side, _), t)| *side == self.profile_side || *t == 0.0)
+        {
             self.previous_profile = None;
         }
         for ((side, tab), t) in panels {
@@ -188,7 +283,11 @@ impl Editor {
             };
             let current = (side, tab) == target;
             let editable = interactive && current && t >= 0.9;
-            let mut pane = ui.new_child(egui::UiBuilder::new().id_salt(("power_rows", side, tab)).max_rect(card));
+            let mut pane = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("power_rows", side, tab))
+                    .max_rect(card),
+            );
             pane.multiply_opacity(t * t);
             for (index, row) in profile.groups[tab].rows.iter_mut().enumerate() {
                 let shift = (1.0 - t) * (4.0 + index as f32) * if current { 1.0 } else { -1.0 };
@@ -207,35 +306,40 @@ impl Editor {
     }
 
     fn plan_picker(&mut self, ui: &mut Ui, rect: Rect, dirty: bool, interactive: bool) {
-        let mut picker = control_ui(ui, "plan", rect, 14);
-        if dirty {
-            picker.disable();
-        }
-        let mut selected = self.selected;
-        fn plan_label(plan: &Plan) -> Cow<'_, str> {
-            if plan.active {
-                Cow::Owned(format!("{}  ·  Active", plan.name))
-            } else {
-                Cow::Borrowed(plan.name.as_str())
-            }
-        }
-        let response = egui::ComboBox::from_id_salt("plans")
-            .selected_text(plan_label(&self.plans[selected]).as_ref())
-            .width(rect.width())
-            .truncate()
-            .show_ui(&mut picker, |ui| {
-                for (index, plan) in self.plans.iter().enumerate() {
-                    ui.selectable_value(&mut selected, index, plan_label(plan).as_ref())
-                        .on_hover_text(format!("{:032x}", plan.id));
+        let labels: Vec<Cow<'_, str>> = self
+            .plans
+            .iter()
+            .map(|plan| {
+                if plan.active {
+                    Cow::Owned(format!("{}  ·  Active", plan.name))
+                } else {
+                    Cow::Borrowed(plan.name.as_str())
                 }
             })
-            .response;
-        response
-            .on_hover_text("Choose the power plan to edit.")
-            .on_disabled_hover_text("Apply or discard changes before switching plans.");
-        if interactive && !dirty && selected != self.selected {
-            self.select(selected, self.source);
-            ui.ctx().request_repaint();
+            .collect();
+        let id = ui.id().with("plans");
+        let choice = dropdown(
+            ui,
+            rect,
+            id,
+            labels[self.selected].as_ref(),
+            &labels,
+            Some(self.selected),
+            interactive && !dirty,
+            Some(&|index| format!("{:032x}", self.plans[index].id)),
+        );
+        if interactive {
+            if let Some(response) = ui.ctx().read_response(id) {
+                response.on_hover_text(if dirty {
+                    "Apply or discard changes before switching plans."
+                } else {
+                    "Choose the power plan to edit."
+                });
+            }
+            if let Some(index) = choice {
+                self.select(index, self.source);
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -250,36 +354,38 @@ impl Editor {
             .groups
             .iter()
             .find_map(|group| group.validate().err());
-        let label = if count > 0 {
-            format!("Apply ({count})")
-        } else {
-            "Apply".to_owned()
-        };
-        let apply = primary_button(ui, rect, "power_apply", label, count > 0 && error.is_none());
+        let apply = primary_button(
+            ui,
+            rect,
+            "power_apply",
+            "Apply".into(),
+            count > 0 && error.is_none(),
+        );
         let restore = Rect::from_center_size(pos2(apply.rect.left() - 59.0, y), vec2(96.0, 32.0));
-        if button(ui, restore, "power_restore_all", "Restore all", can_restore, false)
-            .on_hover_text(
-                "Stage original values across all three tabs for this plan and power source.",
-            )
-            .clicked() && interactive
+        if button(
+            ui,
+            restore,
+            "power_restore_all",
+            "Restore all",
+            can_restore,
+            false,
+        )
+        .on_hover_text(
+            "Stage original values across all three tabs for this plan and power source.",
+        )
+        .clicked()
+            && interactive
         {
             self.profile.restore();
             self.notice = None;
             ui.ctx().request_repaint();
         }
         if interactive && apply.clicked() {
-            let result = self.profile.apply();
-            self.refresh();
-            if let Err(err) = result {
-                self.notice = Some((err.to_string(), AMBER));
-            } else if self.notice.is_none() {
-                let text = if self.plans[self.selected].active {
-                    "Changes saved to the active plan."
-                } else {
-                    "Changes saved. They take effect when this plan is active."
-                };
-                self.notice = Some((text.to_owned(), GREEN));
-            }
+            self.request = Some(Request {
+                plan: Some(self.plans[self.selected].id),
+                source: self.source,
+                changes: Some(Box::new(self.profile.clone())),
+            });
             ui.ctx().request_repaint();
         }
 
@@ -288,44 +394,78 @@ impl Editor {
             Source::Battery => "Battery",
         };
         let context = format!("{}  ·  {source}", self.plans[self.selected].name);
-        let (message, color): (Cow<'_, str>, Color32) = if let Some((text, color)) = &self.notice {
-            (Cow::Borrowed(text.as_str()), *color)
-        } else if let Some(error) = error {
-            (Cow::Owned(error.to_string()), AMBER)
-        } else if count > 0 {
-            (
-                Cow::Borrowed("Apply saves pending changes across all three tabs."),
-                BLUE,
-            )
-        } else if !self.plans[self.selected].active {
-            (
-                Cow::Borrowed("This plan takes effect when you activate it in Windows."),
-                muted_ink(),
-            )
-        } else {
-            (
-                Cow::Borrowed("Higher performance can increase heat and power use."),
-                muted_ink(),
-            )
-        };
-        let width = restore.left() - left - 12.0;
-        for (index, (line, text, color, font)) in [
-            (y - 9.0, context.as_str(), WHITE, sub_bold_font(12.5)),
-            (y + 9.0, message.as_ref(), color, reg_font(12.0)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (bounds, clipped) = paint_line(
-                ui.painter(), pos2(left, line), Align2::LEFT_CENTER, text, font, color, width,
-            );
-            if clipped {
-                ui.interact(
-                    bounds,
-                    ui.id().with(("power_notice", index)),
-                    Sense::hover(),
+        let (message, color): (Cow<'static, str>, Color32) =
+            if let Some((text, color)) = &self.notice {
+                (Cow::Owned(text.clone()), *color)
+            } else if let Some(error) = error {
+                (Cow::Owned(error.to_string()), AMBER)
+            } else if count == 1 {
+                (Cow::Borrowed("One change ready to apply."), BLUE)
+            } else if count > 1 {
+                (
+                    Cow::Owned(format!("{count} changes ready to apply across all tabs.")),
+                    BLUE,
                 )
-                .on_hover_text(text);
+            } else if !self.plans[self.selected].active {
+                (
+                    Cow::Borrowed("This plan takes effect when you activate it in Windows."),
+                    muted_ink(),
+                )
+            } else {
+                (
+                    Cow::Borrowed("Higher performance can increase heat and power use."),
+                    muted_ink(),
+                )
+            };
+        let width = restore.left() - left - 12.0;
+        let next = Caption {
+            context,
+            message,
+            color,
+        };
+        let caption = self
+            .caption
+            .get_or_insert_with(|| motion::Blend::new(next.clone()));
+        let time = ui.input(|i| i.time);
+        for (side, (line, amount)) in caption.layers(ui.ctx(), time, next).into_iter().enumerate() {
+            if amount <= 0.0 {
+                continue;
+            }
+            let baseline = y + (1.0 - amount) * if side == 0 { -3.0 } else { 3.0 };
+            for (index, (at, text, ink, font)) in [
+                (
+                    baseline - 9.,
+                    line.context.as_str(),
+                    WHITE,
+                    sub_bold_font(12.5),
+                ),
+                (
+                    baseline + 9.,
+                    line.message.as_ref(),
+                    line.color,
+                    reg_font(12.),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (bounds, clipped) = paint_line(
+                    ui.painter(),
+                    pos2(left, at),
+                    Align2::LEFT_CENTER,
+                    text,
+                    font,
+                    ink.gamma_multiply(amount * amount),
+                    width,
+                );
+                if clipped && amount > 0.9 && interactive {
+                    ui.interact(
+                        bounds,
+                        ui.id().with(("power_notice", index)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(text);
+                }
             }
         }
     }
@@ -410,7 +550,11 @@ fn segmented_control(
     let pos = slide.position(ui.ctx(), time, target);
     for (rect, hover) in seg_rects.iter().zip(hovers) {
         if hover > 0.0 {
-            p.rect_filled(*rect, inner_r, Color32::from_white_alpha((14.0 * hover) as u8));
+            p.rect_filled(
+                *rect,
+                inner_r,
+                Color32::from_white_alpha((14.0 * hover) as u8),
+            );
         }
     }
 
@@ -455,7 +599,9 @@ fn segmented_control(
         let enabled = motion::control(ui.ctx(), id.with("enabled"), seg.enabled);
         let edited = motion::control(ui.ctx(), id.with("edited"), seg.enabled && seg.changed);
         let active_ink = muted_ink().lerp_to_gamma(WHITE, proximity.max(hovers[index]));
-        let ink = tertiary_label().lerp_to_gamma(active_ink, enabled).lerp_to_gamma(BLUE, 0.85 * edited);
+        let ink = tertiary_label()
+            .lerp_to_gamma(active_ink, enabled)
+            .lerp_to_gamma(BLUE, 0.85 * edited);
         p.text(
             seg_rects[index].center(),
             Align2::CENTER_CENTER,
@@ -496,7 +642,13 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, interactive: bool) -> bool {
         WHITE,
     );
     let (bounds, clipped) = paint_line(
-        painter, pos2(x, y), Align2::LEFT_CENTER, setting.detail, reg_font(11.8), muted_ink(), width,
+        painter,
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        setting.detail,
+        reg_font(11.8),
+        muted_ink(),
+        width,
     );
     if clipped {
         ui.interact(
@@ -538,10 +690,20 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, interactive: bool) -> bool {
     let edited = motion::control(ui.ctx(), id.with("edited"), values.changed());
     color = color.lerp_to_gamma(BLUE, edited);
     if edited > 0.0 {
-        painter.rect_filled(rect.shrink2(vec2(4.0, 2.0)), 10.0, Color32::from_white_alpha((10.0 * edited) as u8));
+        painter.rect_filled(
+            rect.shrink2(vec2(4.0, 2.0)),
+            10.0,
+            Color32::from_white_alpha((10.0 * edited) as u8),
+        );
     }
     let (bounds, clipped) = paint_line(
-        painter, pos2(x, y + 17.0), Align2::LEFT_CENTER, &status, sub_bold_font(11.5), color, width,
+        painter,
+        pos2(x, y + 17.0),
+        Align2::LEFT_CENTER,
+        &status,
+        sub_bold_font(11.5),
+        color,
+        width,
     );
     if clipped {
         ui.interact(
@@ -574,6 +736,7 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, interactive: bool) -> bool {
             setting.choices,
             Some(values.draft as usize),
             interactive,
+            None,
         ) {
             values.draft = index as u32;
         }
@@ -582,13 +745,21 @@ fn edit_row(ui: &mut Ui, rect: Rect, row: &mut Row, interactive: bool) -> bool {
     let restorable = values.current != values.original;
     let visible = motion::control(ui.ctx(), id.with("reset"), restorable || values.changed());
     if visible > 0.0 {
-        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt(id.with("action")).max_rect(reset));
+        let mut layer = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(id.with("action"))
+                .max_rect(reset),
+        );
         layer.multiply_opacity(visible);
         let revert = values.changed() || !restorable;
         let label = if revert { "Revert" } else { "Restore" };
         let response = button(&layer, reset, label, label, true, false);
         if interactive && visible > 0.9 && response.clicked() {
-            values.draft = if revert { values.current } else { values.original };
+            values.draft = if revert {
+                values.current
+            } else {
+                values.original
+            };
         }
     }
     previous != values.draft

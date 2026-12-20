@@ -1,3 +1,4 @@
+mod apps;
 mod clean_button;
 mod dropdown;
 mod footer;
@@ -7,6 +8,7 @@ mod review;
 mod sheet;
 mod subtitle;
 mod tweak_pc;
+mod update;
 
 use crate::bar::StorageBarState;
 use crate::glass_ui::{paint_glass, GlassMode, GlassSpec};
@@ -67,6 +69,34 @@ fn category_rect(bar: Rect, index: usize) -> Rect {
     let x = bar.left() + (index % 3) as f32 * (width + gap);
     let y = bar.bottom() + 24.0 + (index / 3) as f32 * 38.0;
     Rect::from_min_size(pos2(x - 8.0, y + 3.0), vec2(width + 16.0, 30.0))
+}
+
+fn category_input(
+    ui: &egui::Ui,
+    bar: Rect,
+    bar_click: Option<Category>,
+    scanning: bool,
+    enabled: bool,
+) -> (Option<Category>, Option<Category>) {
+    if !enabled {
+        return (None, None);
+    }
+    let mut hovered = None;
+    let mut clicked = bar_click.filter(|_| !scanning);
+    for (idx, cat) in Category::ALL.into_iter().enumerate() {
+        if scanning && cat != Category::Apps {
+            continue;
+        }
+        let response = ui.interact(category_rect(bar, idx), ui.id().with(("legend", idx)), Sense::click());
+        if response.hovered() {
+            hovered = Some(cat);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            clicked = Some(cat);
+        }
+    }
+    (hovered, clicked)
 }
 
 fn paint_category(
@@ -385,12 +415,14 @@ pub struct DopamineApp {
     pinned_cat: Option<Category>,
     rescan_spin_vel: f32,
     subtitle: subtitle::Subtitle,
+    release: update::Indicator,
     category_tabs: motion::Categories,
     drive_tabs: motion::Slide,
     page_slide: motion::Slide,
     footer: footer::Footer,
     legal_page: sheet::Sheet<legal::Page>,
     tweak_page: Option<tweak_pc::Page>,
+    apps_page: Option<apps::Page>,
     devices: crate::tweaks::DeviceCache,
     bar: StorageBarState,
     rx: Receiver<WorkerEvent>,
@@ -401,7 +433,7 @@ pub struct DopamineApp {
 }
 
 impl DopamineApp {
-    pub fn new(hwnd: HWND, launch: LaunchOptions) -> Self {
+    pub fn new(hwnd: HWND, launch: LaunchOptions, ctx: &egui::Context) -> Self {
         let drives = list_fixed_drives();
         let selected_drive = launch
             .drive
@@ -424,7 +456,7 @@ impl DopamineApp {
             .and_then(parse_clear_scope);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        spawn_scan(selected_drive.clone(), deep_mode, tx.clone(), cancel.clone());
+        spawn_scan(selected_drive.clone(), deep_mode, tx.clone(), cancel.clone(), Vec::new());
 
         Self {
             hwnd,
@@ -455,12 +487,14 @@ impl DopamineApp {
             pinned_cat: None,
             rescan_spin_vel: 5.8,
             subtitle: subtitle::Subtitle::default(),
+            release: update::Indicator::check(ctx),
             category_tabs: motion::Categories::default(),
             drive_tabs: motion::Slide::snappy(drive_index),
             page_slide: motion::Slide::new(usize::from(tweaks.is_some())),
             footer: footer::Footer::default(),
             legal_page: sheet::Sheet::default(),
-            tweak_page: tweaks.map(|pending| tweak_pc::Page::new(pending, devices.clone())),
+            tweak_page: tweaks.map(|pending| tweak_pc::Page::new(pending, devices.clone(), ctx)),
+            apps_page: None,
             devices,
             bar: StorageBarState::default(),
             rx,
@@ -498,6 +532,7 @@ impl DopamineApp {
             self.deep_mode,
             self.tx.clone(),
             cancel,
+            std::mem::take(&mut self.snapshot.clean_items),
         );
     }
 
@@ -506,15 +541,15 @@ impl DopamineApp {
             return;
         }
         self.selected_drive = drive;
+        self.start_rescan();
         self.snapshot = DiskSnapshot::default();
         self.bar.display_bytes = [0.0; 9];
         self.display_free_f = 0.0;
         self.display_used_f = 0.0;
-        self.start_rescan();
     }
 
     fn start_clear(&mut self, selection: ClearSelection) {
-        if self.is_scanning || self.clearing.is_some() || self.tweak_page.is_some() {
+        if self.is_scanning || self.clearing.is_some() || self.detail_open() {
             return;
         }
         let (label, active_cat) = match &selection {
@@ -526,7 +561,7 @@ impl DopamineApp {
                 }
                 ("Clearing browser cache", Category::SocialBrowser)
             }
-            ClearSelection::Reviewed(groups) => {
+            ClearSelection::Reviewed { groups, .. } => {
                 let Some(first) = groups.first().map(|group| group.category()) else {
                     return;
                 };
@@ -534,13 +569,16 @@ impl DopamineApp {
                 let mut needs_admin = false;
                 for &group in groups {
                     let cat = group.category();
-                    if !self.snapshot.groups.contains_key(&group) || !self.is_cat_clearable(cat) {
+                    let Some(summary) = self.snapshot.groups.get(&group) else {
+                        return;
+                    };
+                    if !self.is_cat_clearable(cat) {
                         return;
                     }
                     if first != cat {
                         scope = ClearScope::All;
                     }
-                    needs_admin |= self.scope_needs_admin(ClearScope::Single(cat));
+                    needs_admin |= self.deep_mode && !self.is_elevated && summary.requires_admin;
                 }
                 if needs_admin {
                     if relaunch_as_admin(
@@ -691,16 +729,10 @@ impl DopamineApp {
         }
     }
 
-    fn scope_needs_admin(&self, scope: ClearScope) -> bool {
-        if !self.deep_mode || self.is_elevated {
-            return false;
-        }
-        match scope {
-            ClearScope::All => Category::ALL.into_iter().any(|cat| {
-                self.snapshot.requires_admin[cat.index()] && self.is_cat_clearable(cat)
-            }),
-            ClearScope::Single(cat) => self.snapshot.requires_admin[cat.index()],
-        }
+    fn category_needs_admin(&self, category: Category) -> bool {
+        self.deep_mode && !self.is_elevated && self.snapshot.groups.iter().any(|(group, stats)| {
+            group.category() == category && stats.requires_admin
+        })
     }
 
     fn clearable_all_summary(&self) -> (u64, usize, u64) {
@@ -730,7 +762,11 @@ impl DopamineApp {
 }
 
 impl eframe::App for DopamineApp {
-    fn on_exit(&mut self) {}
+    fn on_exit(&mut self) {
+        if self.is_scanning {
+            self.worker_cancel.store(true, Ordering::Relaxed);
+        }
+    }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [
@@ -764,16 +800,24 @@ impl eframe::App for DopamineApp {
             }
         }
 
-        let busy = self.clearing.is_some() || self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing);
+        if self.apps_page.as_mut().is_some_and(|page| page.poll(ctx)) {
+            self.start_rescan();
+        }
+        let busy = self.clearing.is_some() || self.page_writing();
         if busy && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let sheet_visible = self.legal_page.visible()
             || self.review.visible()
+            || self.apps_page.as_ref().is_some_and(apps::Page::modal)
             || self.tweak_page.as_ref().is_some_and(tweak_pc::Page::options_visible);
         if !sheet_visible && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());
+            } else if let Some(page) = &mut self.apps_page {
+                if page.back() {
+                    self.page_slide.position(ctx, time, 0);
+                }
             } else if let Some(page) = &mut self.tweak_page {
                 if !page.back() {
                     self.page_slide.position(ctx, time, 0);
@@ -844,6 +888,7 @@ impl eframe::App for DopamineApp {
         let page_t = self.page_slide.sample(ctx, time);
         if self.page_slide.returning() && page_t == 0.0 {
             self.tweak_page = None;
+            self.apps_page = None;
         }
         let tabs = self.category_tabs.sample(ctx, time);
         let bar_animating = self.bar.step_animations(
@@ -910,14 +955,14 @@ impl eframe::App for DopamineApp {
                 }
 
                 if page_t >= 1.0 {
-                    self.show_tweaks(ui, card, footer_rect, page_t, time);
-                    let writing = self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing);
+                    self.show_page(ui, card, footer_rect, page_t, time);
+                    let writing = self.page_writing();
                     close_button(ui, card, !writing && !sheet_visible);
                     return;
                 }
 
                 // --- HEADER LINE 1 ---
-                let storage_active = self.tweak_page.is_none() && !sheet_visible;
+                let storage_active = !self.detail_open() && !sheet_visible;
                 let slide = vec2(-6.0 * page_t, 0.0);
                 let window = card;
                 let card = card.translate(slide);
@@ -958,13 +1003,13 @@ impl eframe::App for DopamineApp {
                 let tweak_rect = last_toolbar_action(card, 96.0);
                 let rescan_rect = Rect::from_min_size(tweak_rect.left_top() - vec2(92.0, 0.0), vec2(82.0, 28.0));
                 let deep_rect = Rect::from_min_size(rescan_rect.left_top() - vec2(118.0, 0.0), vec2(108.0, 28.0));
-                let can_open = !sheet_visible && self.clearing.is_none()
+                let can_open = storage_active && self.clearing.is_none()
                     && self.pending_auto_clear.is_none() && self.page_slide.returning();
                 if tweak_pc::open_button(ui, tweak_rect, can_open) {
                     self.hovered_bar = None;
                     self.hovered_legend = None;
                     self.tweak_page.get_or_insert_with(|| {
-                        tweak_pc::Page::new(String::new(), self.devices.clone())
+                        tweak_pc::Page::new(String::new(), self.devices.clone(), ctx)
                     });
                     self.page_slide.position(ctx, time, 1);
                 }
@@ -1104,28 +1149,24 @@ impl eframe::App for DopamineApp {
                     time,
                 );
                 self.hovered_bar = hbar.filter(|_| can_switch);
-                if let Some(c) = cbar {
-                    if can_switch && !self.is_scanning {
-                        self.pinned_cat = if self.pinned_cat == Some(c) { None } else { Some(c) };
-                    }
-                }
-
-                // Read every tab before drawing the selection or resolving the footer action.
                 let legend_rect = |idx: usize| category_rect(bar_rect, idx);
                 let col_w = legend_rect(0).width() - 16.0;
-                self.hovered_legend = None;
-                if can_switch && !self.is_scanning {
-                    for (idx, cat) in Category::ALL.into_iter().enumerate() {
-                        let resp = ui.interact(legend_rect(idx), ui.id().with(("legend", idx)), Sense::click());
-                        if resp.hovered() {
-                            self.hovered_legend = Some(cat);
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            self.pinned_cat = if self.pinned_cat == Some(cat) { None } else { Some(cat) };
-                        }
+                let (hovered, clicked) = category_input(
+                    ui, bar_rect, cbar, self.is_scanning, can_switch && self.pending_auto_clear.is_none(),
+                );
+                self.hovered_legend = hovered;
+                if let Some(category) = clicked {
+                    if category == Category::Apps {
+                        self.hovered_bar = None;
+                        self.hovered_legend = None;
+                        self.pinned_cat = None;
+                        self.apps_page = Some(apps::Page::new(&self.selected_drive, ctx));
+                        self.page_slide.position(ctx, time, 1);
+                    } else {
+                        self.pinned_cat = (self.pinned_cat != Some(category)).then_some(category);
                     }
                 }
+                let can_switch = can_switch && self.apps_page.is_none();
                 let hovered = self.hovered_category();
                 if self.category_tabs.retarget(time, tabs, hovered, self.pinned_cat) {
                     ctx.request_repaint();
@@ -1192,17 +1233,21 @@ impl eframe::App for DopamineApp {
                     }
                 }
                 if page_t > 0.0 {
-                    self.show_tweaks(ui, window, footer_rect, page_t, time);
+                    self.show_page(ui, window, footer_rect, page_t, time);
                 }
-                close_button(ui, window, self.clearing.is_none() && !sheet_visible);
+                let writing = self.page_writing();
+                close_button(ui, window, !writing && self.clearing.is_none() && !sheet_visible);
             });
 
+        if let Some(page) = &mut self.apps_page {
+            page.show_sheet(ctx);
+        }
         self.legal_page.show(ctx, egui::Id::new("legal"), legal::Page::show, |_| ());
         if let Some(selection) = self.review.show(
             ctx,
             egui::Id::new("cleanup_review"),
-            review::Review::show,
-            |review| review.selection(),
+            |ui, review, phase| review.show(ui, phase, &self.snapshot),
+            review::Review::take_selection,
         ) {
             self.start_clear(selection);
         }
@@ -1212,7 +1257,7 @@ impl eframe::App for DopamineApp {
             return;
         }
 
-        if self.tweak_page.is_some() {
+        if self.detail_open() {
             if self.is_scanning {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -1231,10 +1276,16 @@ impl eframe::App for DopamineApp {
 }
 
 impl DopamineApp {
-    fn show_tweaks(&mut self, ui: &mut egui::Ui, card: Rect, footer: Rect, t: f32, time: f64) {
-        let Some(page) = &mut self.tweak_page else {
-            return;
-        };
+    fn detail_open(&self) -> bool {
+        self.tweak_page.is_some() || self.apps_page.is_some()
+    }
+
+    fn page_writing(&self) -> bool {
+        self.tweak_page.as_ref().is_some_and(tweak_pc::Page::writing)
+            || self.apps_page.as_ref().is_some_and(apps::Page::writing)
+    }
+
+    fn show_page(&mut self, ui: &mut egui::Ui, card: Rect, footer: Rect, t: f32, time: f64) {
         // Composite over the rendered storage layer so the matrix bloom, text
         // and footer all travel and fade together. The window frame stays fixed.
         if t < 1.0 {
@@ -1254,11 +1305,19 @@ impl DopamineApp {
             painter.rect_filled(body_rect, 0, body);
             painter.rect_filled(footer.shrink2(vec2(16.0, 2.0)), 0, bottom);
         }
-        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt("tweak_page").max_rect(card));
+        let id = if self.apps_page.is_some() { "apps_page" } else { "tweak_page" };
+        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(card));
         let offset = vec2(12.0 * (1.0 - t), 0.0);
         let interactive = !self.page_slide.returning() && t >= 0.9;
         layer.multiply_opacity(t * t);
-        if page.show(&mut layer, card.translate(offset), footer.translate(offset), interactive) {
+        let card = card.translate(offset);
+        let footer = footer.translate(offset);
+        let back = if let Some(page) = &mut self.apps_page {
+            page.show(&mut layer, card, footer, interactive)
+        } else {
+            self.tweak_page.as_mut().is_some_and(|page| page.show(&mut layer, card, footer, interactive))
+        };
+        if back {
             self.page_slide.position(ui.ctx(), time, 0);
         }
     }
@@ -1326,6 +1385,7 @@ fn drive_menu(
         &labels,
         current,
         enabled,
+        None,
     )
     .map(|index| drives[index].clone())
 }

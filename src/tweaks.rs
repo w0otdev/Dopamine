@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+pub(crate) use system::{run as run_system, system_command, system_dir, windows_dir, POWERSHELL};
 use system::{Machine, Target};
-use windows::{ChangeGuard, Value};
+pub(crate) use windows::ChangeGuard;
+use windows::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Group {
@@ -317,7 +319,7 @@ fn is_policy(path: &str) -> bool {
 /// Asks System Restore for a checkpoint before Windows settings change. Fails when
 /// System Restore is off; Windows silently skips it if one was made in the last 24 h.
 pub fn create_restore_point() -> io::Result<String> {
-    system::run(system::system_command(r"WindowsPowerShell\v1.0\powershell.exe").args([
+    system::run(system::system_command(POWERSHELL).args([
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
@@ -346,7 +348,7 @@ impl DeviceCache {
         }
 
         let machine = Arc::new(Machine::scan(catalog::TASKS));
-        *latest = Some((Instant::now(), Arc::clone(&machine)));
+        *latest = machine.errors.is_empty().then(|| (Instant::now(), Arc::clone(&machine)));
         machine
     }
 

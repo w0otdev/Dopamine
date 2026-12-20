@@ -124,6 +124,8 @@ impl FilteredRows {
 }
 
 pub(super) struct Page {
+    ctx: egui::Context,
+    started: std::time::Instant,
     devices: DeviceCache,
     rows: Vec<Row>,
     filtered: [FilteredRows; 2],
@@ -141,13 +143,18 @@ pub(super) struct Page {
     pending: String,
     notice: Option<(String, Color32)>,
     panels: motion::Blend<Panel>,
+    previewing_suggestions: bool,
+    suggestion_reveal: motion::Slide,
+    suggestion_label: Option<motion::Blend<Option<Pick>>>,
     editing: bool,
     options: sheet::Sheet<quick::Options>,
 }
 
 impl Page {
-    pub(super) fn new(pending: String, devices: DeviceCache) -> Self {
+    pub(super) fn new(pending: String, devices: DeviceCache, ctx: &egui::Context) -> Self {
         let mut page = Self {
+            ctx: ctx.clone(),
+            started: std::time::Instant::now(),
             devices,
             rows: Vec::new(),
             filtered: Default::default(),
@@ -165,6 +172,9 @@ impl Page {
             pending,
             notice: None,
             panels: motion::Blend::new(Panel::Settings(View::Home, false)),
+            previewing_suggestions: false,
+            suggestion_reveal: motion::Slide::new(0),
+            suggestion_label: None,
             editing: false,
             options: sheet::Sheet::default(),
         };
@@ -177,7 +187,7 @@ impl Page {
     }
 
     pub(super) fn writing(&self) -> bool {
-        self.receiver.is_some() && !matches!(self.work, Work::Reading)
+        self.receiver.is_some() && !matches!(self.work, Work::Reading | Work::ReadingPlan)
     }
 
     fn start(&mut self, job: Job) {
@@ -186,23 +196,56 @@ impl Page {
         }
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.work = if job.reading() {
-            Work::Reading
-        } else {
-            Work::Preparing
-        };
+        self.started = std::time::Instant::now();
+        self.work = job.stage();
         let devices = self.devices.clone();
         if self.loading.returning() {
             self.work_label = motion::Blend::new(self.work);
         }
-        std::thread::spawn(move || job.run(devices, sender));
+        // A pending manual selection must be restored before Quick can decide
+        // which bindings are available. A normal first visit has no selections.
+        let preview = matches!(job, Job::Read) && self.rows.is_empty() && self.pending.is_empty();
+        let ctx = self.ctx.clone();
+        ctx.request_repaint();
+        std::thread::spawn(move || {
+            if preview {
+                let rows = crate::tweaks::load_suggestions();
+                if sender.send(Update::Suggestions(rows)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            job.run(devices, sender);
+            ctx.request_repaint();
+        });
     }
 
     fn poll(&mut self, ui: &egui::Ui) {
         while let Some(receiver) = &self.receiver {
             match receiver.try_recv() {
+                Ok(Update::Suggestions(rows)) => {
+                    self.previewing_suggestions = true;
+                    self.rows = rows;
+                    self.selection_changed();
+                }
                 Ok(Update::Progress(work)) => self.work = work,
+                Ok(Update::Power(result)) => {
+                    self.receiver = None;
+                    if let Some(editor) = self.advanced.as_mut().filter(|_| self.editing) {
+                        editor.finish(result);
+                    } else {
+                        match result {
+                            Ok(loaded) => {
+                                self.advanced = Some(advanced::Editor::new(*loaded));
+                                self.editing = true;
+                            }
+                            Err(error) => self.notice = Some((error.to_string(), AMBER)),
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
                 Ok(Update::Ready { rows, changed_only, notice }) => {
+                    self.previewing_suggestions = false;
                     if changed_only {
                         for row in rows {
                             if let Some(old) = self.rows.iter_mut().find(|old| {
@@ -226,11 +269,14 @@ impl Page {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.previewing_suggestions = false;
                     self.receiver = None;
-                    self.notice = Some((
-                        "Windows settings could not be loaded. Refresh to retry.".into(),
-                        AMBER,
-                    ));
+                    let message = "Windows settings could not be loaded. Refresh to retry.";
+                    if let Some(editor) = self.advanced.as_mut().filter(|_| self.editing) {
+                        editor.finish(Err(std::io::Error::other(message)));
+                    } else {
+                        self.notice = Some((message.into(), AMBER));
+                    }
                 }
             }
         }
@@ -304,6 +350,10 @@ impl Page {
         if self.writing() {
             return true;
         }
+        if self.work == Work::ReadingPlan {
+            // Drop the channel before leaving so a late read cannot reopen the editor.
+            self.receiver = None;
+        }
         if self.editing {
             self.editing = false;
             self.pending = self.selection();
@@ -349,7 +399,14 @@ impl Page {
 
     fn show_page(&mut self, ui: &mut egui::Ui, card: Rect, footer: Rect, time: f64, active: bool) -> bool {
         let busy = self.receiver.is_some();
-        let loading = self.loading.position(ui.ctx(), time, usize::from(busy));
+        // Fast plan reads can finish in a frame. Keep the outgoing values
+        // visible until the new rows are ready, with no intervening flash.
+        let plan_work = matches!(self.work, Work::ReadingPlan | Work::SavingPlan);
+        let show_loader = busy && (!plan_work || self.started.elapsed().as_millis() >= 100);
+        let loading = self.loading.position(ui.ctx(), time, usize::from(show_loader));
+        let quick_reveal = self.suggestion_reveal.position(
+            ui.ctx(), time, usize::from(self.previewing_suggestions || !show_loader),
+        );
         if loading > 0.0 {
             let mut status = ui.new_child(egui::UiBuilder::new().id_salt("status").max_rect(card));
             status.multiply_opacity(loading * loading);
@@ -412,10 +469,17 @@ impl Page {
             let direction = if panel == Panel::Settings(View::Home, false) { -1.0 } else { 1.0 };
             let offset = vec2(direction * 9.0 * (1.0 - amount), 0.0);
             let Panel::Settings(view, searching) = panel else {
+                if loading >= 1.0 {
+                    continue;
+                }
                 if let Some(editor) = &mut self.advanced {
-                    if editor.show(&mut layer, card.translate(offset), footer.translate(offset), interactive) {
+                    layer.multiply_opacity((1.0 - loading).powi(2));
+                    let enabled = interactive && !busy && loading < 0.1;
+                    if editor.show(&mut layer, card.translate(offset), footer.translate(offset), enabled) {
                         self.back();
                         ui.ctx().request_repaint();
+                    } else if let Some(request) = editor.request.take() {
+                        self.start(Job::Power(request));
                     }
                 }
                 continue;
@@ -435,6 +499,11 @@ impl Page {
                 return_to_storage = !self.back();
                 ui.ctx().request_repaint();
             }
+            if view == View::Home && !searching && quick_reveal > 0.0 {
+                let enabled = interactive && !return_to_storage && quick_reveal > 0.92
+                    && (self.previewing_suggestions || !busy);
+                self.suggestions(&mut layer, card.translate(offset), quick_reveal, enabled);
+            }
             if loading >= 1.0 {
                 continue;
             }
@@ -444,14 +513,7 @@ impl Page {
             let power = matches!(view, View::Section(i) if SECTIONS[i].groups.contains(&Group::Power));
             if power && !searching {
                 if button(&layer, refresh, "edit_plan", "Edit plan", true, false).clicked() && can_edit {
-                    match advanced::Editor::new() {
-                        Ok(editor) => {
-                            self.advanced = Some(editor);
-                            self.editing = true;
-                        }
-                        Err(error) => self.notice = Some((error.to_string(), AMBER)),
-                    }
-                    ui.ctx().request_repaint();
+                    self.start(Job::Power(advanced::Request::open()));
                 }
             } else if refresh_button(&layer, refresh) && can_edit {
                 self.pending = self.selection();
@@ -473,12 +535,34 @@ impl Page {
         return_to_storage
     }
 
+    fn suggestions(&mut self, ui: &mut egui::Ui, card: Rect, reveal: f32, enabled: bool) {
+        let (rect, _) = quick::buttons(card);
+        let mut layer = ui.new_child(egui::UiBuilder::new().id_salt("suggestions").max_rect(rect));
+        layer.multiply_opacity(reveal * reveal);
+        let pick = self.counts.suggestions;
+        let labels = self.suggestion_label.get_or_insert_with(|| motion::Blend::new(pick));
+        let Some(pick) = quick::suggestions(&layer, rect, pick, labels, enabled) else {
+            return;
+        };
+        match Batch::suggestions(&self.rows, pick) {
+            Ok(batch) => {
+                self.pending = self.selection();
+                let need_catalog = std::mem::take(&mut self.previewing_suggestions);
+                if need_catalog {
+                    // Discard the initial read's result. It can finish concurrently
+                    // and must never overwrite the verified settings after a write.
+                    self.receiver = None;
+                }
+                self.start(Job::Suggestions { batch, need_catalog });
+            }
+            Err(error) => self.notice = Some((error.to_string(), AMBER)),
+        }
+        ui.ctx().request_repaint();
+    }
+
     fn home(&mut self, ui: &egui::Ui, card: Rect, footer: Rect, active: bool) {
-        let quick_rect = Rect::from_min_size(
-            card.min + vec2(PAD_X + 6.0, 70.0),
-            vec2(card.width() - 2.0 * PAD_X - 12.0, 48.0),
-        );
-        let action = quick::actions(ui, quick_rect, self.counts.suggestions);
+        let (_, more) = quick::buttons(card);
+        let more = button(ui, more, "more_tweaks", "More options", true, false);
         let bounds = Rect::from_min_max(
             card.min + vec2(PAD_X, 126.0),
             footer.right_top() - vec2(PAD_X, 8.0),
@@ -487,25 +571,12 @@ impl Page {
         if !active {
             return;
         }
-        match action {
-            Some(quick::Command::Suggestions(pick)) => {
-                match Batch::suggestions(&self.rows, pick) {
-                    Ok(batch) => {
-                        self.pending = self.selection();
-                        self.start(Job::Suggestions(batch));
-                    }
-                    Err(error) => self.notice = Some((error.to_string(), AMBER)),
-                }
-                ui.ctx().request_repaint();
-            }
-            Some(quick::Command::More) => self.options.present(quick::Options::new(&self.rows)),
-            None => {
-                if let Some(i) = section {
-                    self.view = View::Section(i);
-                    self.search.clear();
-                    ui.ctx().request_repaint();
-                }
-            }
+        if more.clicked() {
+            self.options.present(quick::Options::new(&self.rows));
+        } else if let Some(i) = section {
+            self.view = View::Section(i);
+            self.search.clear();
+            ui.ctx().request_repaint();
         }
     }
 
@@ -898,7 +969,7 @@ fn refresh_button(ui: &egui::Ui, rect: Rect) -> bool {
     response.clicked()
 }
 
-fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
+pub(super) fn back_button(ui: &egui::Ui, rect: Rect, label: &str, enabled: bool) -> bool {
     let response = button_response(ui, rect, "back", label, enabled);
     let hover = button_hover(ui, &response, enabled);
     let press = button_press(ui, &response, enabled);

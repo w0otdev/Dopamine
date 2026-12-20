@@ -48,7 +48,9 @@ fn gamma_from_linear_rgb(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn fresnel_schlick(cos_theta: f32) -> f32 {
-    return F0 + (1.0 - F0) * pow(1.0 - clamp(cos_theta, 0.0, 1.0), 5.0);
+    let d = 1.0 - clamp(cos_theta, 0.0, 1.0);
+    let d2 = d * d;
+    return F0 + (1.0 - F0) * (d2 * d2 * d);
 }
 
 // GGX microfacet specular reflection matching the storage lens physics.
@@ -85,13 +87,15 @@ fn sd_rounded_box(p: vec2<f32>, half_ext: vec2<f32>, radius: f32, outward: ptr<f
     return corner_len + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn rim_luma(outward: vec2<f32>) -> f32 {
+    let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
+    let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
+    let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
+    return 0.006 + 0.040 * top_arc + 0.013 * bot_arc;
+}
+
 // Evaluate the physical optical field underneath the glass element.
-fn sample_backdrop_field(
-    sample_uv: vec2<f32>,
-    p: vec2<f32>,
-    half_ext: vec2<f32>,
-    mode: i32,
-) -> vec3<f32> {
+fn sample_backdrop_field(sample_uv: vec2<f32>, mode: i32) -> vec3<f32> {
     let ny = clamp(sample_uv.y, 0.0, 1.0);
     let nx = clamp(sample_uv.x, 0.0, 1.0);
     if mode == 1 {
@@ -114,6 +118,11 @@ fn sample_backdrop_field(
     let grad = mix(u.backdrop_a.rgb * 1.12, u.backdrop_a.rgb * 0.90, ny);
     let bleed = u.backdrop_b.rgb * (0.18 * (1.0 - abs(nx * 2.0 - 1.0)));
     return grad + bleed;
+}
+
+fn diffuse_backdrop(uv: vec2<f32>, blur: vec2<f32>, mode: i32) -> vec3<f32> {
+    return sample_backdrop_field(uv, mode) * 0.52
+        + (sample_backdrop_field(uv + blur, mode) + sample_backdrop_field(uv - blur, mode)) * 0.24;
 }
 
 @fragment
@@ -147,10 +156,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if rim_cov == 0.0 {
             return vec4<f32>(0.0);
         }
-        let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
-        let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
-        let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
-        let luma = 0.006 + 0.040 * top_arc + 0.013 * bot_arc;
+        let luma = rim_luma(outward);
         let a = select(gamma_from_linear_rgb(vec3<f32>(luma)).x, luma, is_srgb_target) * rim_cov * master_alpha;
         let c = select(u.rim_rgba.rgb, gamma_from_linear_rgb(u.rim_rgba.rgb), !is_srgb_target);
         return vec4<f32>(c * a, a);
@@ -187,35 +193,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let nz = sqrt(max(0.01, 1.0 - curved_slope * curved_slope));
         let normal = normalize(vec3<f32>(outward.x * curved_slope, -outward.y * curved_slope, nz));
 
-        let local_uv = (pixel - u.rect_px.xy) / max(u.rect_px.zw, vec2<f32>(1.0));
-
-        // Snell's Law refraction with RGB chromatic dispersion across the curved glass bevel.
-        let ior_g = 1.50;
-        let disp_delta = 0.028 * dispersion * (0.5 + 0.5 * curved_slope);
-        let ray_r = refract(-VIEW, normal, 1.0 / (ior_g - disp_delta));
-        let ray_g = refract(-VIEW, normal, 1.0 / ior_g);
-        let ray_b = refract(-VIEW, normal, 1.0 / (ior_g + disp_delta));
-
+        let size = max(u.rect_px.zw, vec2<f32>(1.0));
+        let local_uv = (pixel - u.rect_px.xy) / size;
         let thickness = (1.5 + 0.9 * normal.z + 0.6 * press) * scale;
-        let shift_r = vec2<f32>(ray_r.x, -ray_r.y) * (thickness / max(-ray_r.z, 0.15)) / max(u.rect_px.zw, vec2<f32>(1.0));
-        let shift_g = vec2<f32>(ray_g.x, -ray_g.y) * (thickness / max(-ray_g.z, 0.15)) / max(u.rect_px.zw, vec2<f32>(1.0));
-        let shift_b = vec2<f32>(ray_b.x, -ray_b.y) * (thickness / max(-ray_b.z, 0.15)) / max(u.rect_px.zw, vec2<f32>(1.0));
-
-        // Multi-tap frosted diffusion + chromatic dispersion.
-        let blur_r = vec2<f32>(1.25 * scale) / max(u.rect_px.zw, vec2<f32>(1.0));
-        var refracted_r = sample_backdrop_field(local_uv + shift_r, p, half_ext, mode).r * 0.52;
-        refracted_r += (sample_backdrop_field(local_uv + shift_r + blur_r, p, half_ext, mode).r
-            + sample_backdrop_field(local_uv + shift_r - blur_r, p, half_ext, mode).r) * 0.24;
-
-        var refracted_g = sample_backdrop_field(local_uv + shift_g, p, half_ext, mode).g * 0.52;
-        refracted_g += (sample_backdrop_field(local_uv + shift_g + vec2<f32>(blur_r.x, -blur_r.y), p, half_ext, mode).g
-            + sample_backdrop_field(local_uv + shift_g - vec2<f32>(blur_r.x, -blur_r.y), p, half_ext, mode).g) * 0.24;
-
-        var refracted_b = sample_backdrop_field(local_uv + shift_b, p, half_ext, mode).b * 0.52;
-        refracted_b += (sample_backdrop_field(local_uv + shift_b + blur_r, p, half_ext, mode).b
-            + sample_backdrop_field(local_uv + shift_b - blur_r, p, half_ext, mode).b) * 0.24;
-
-        var transmitted = vec3<f32>(refracted_r, refracted_g, refracted_b);
+        let blur = vec2<f32>(1.25 * scale) / size;
+        var transmitted: vec3<f32>;
+        if slope == 0.0 {
+            // All rays coincide here. Each backdrop adds an X field to a Y
+            // field, so flipping the blur diagonal gives the same paired sum.
+            transmitted = diffuse_backdrop(local_uv, blur, mode);
+        } else {
+            let ior_g = 1.50;
+            let disp_delta = 0.028 * dispersion * (0.5 + 0.5 * curved_slope);
+            let ray_r = refract(-VIEW, normal, 1.0 / (ior_g - disp_delta));
+            let ray_g = refract(-VIEW, normal, 1.0 / ior_g);
+            let ray_b = refract(-VIEW, normal, 1.0 / (ior_g + disp_delta));
+            let shift_r = vec2<f32>(ray_r.x, -ray_r.y) * (thickness / max(-ray_r.z, 0.15)) / size;
+            let shift_g = vec2<f32>(ray_g.x, -ray_g.y) * (thickness / max(-ray_g.z, 0.15)) / size;
+            let shift_b = vec2<f32>(ray_b.x, -ray_b.y) * (thickness / max(-ray_b.z, 0.15)) / size;
+            transmitted = vec3<f32>(
+                diffuse_backdrop(local_uv + shift_r, blur, mode).r,
+                diffuse_backdrop(local_uv + shift_g, vec2<f32>(blur.x, -blur.y), mode).g,
+                diffuse_backdrop(local_uv + shift_b, blur, mode).b,
+            );
+        }
 
         // Beer-Lambert absorption & optical tinting.
         if mode == 1 {
@@ -246,18 +247,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             spec_ptr = ggx_reflection(normal, to_ptr, 0.32) * (0.26 + 0.16 * hover);
         }
 
-        // Anisotropic Apple iOS 26/27 Dark Mode Liquid Glass hairline rim (~8% side, ~26% sRGB top-left arc).
-        let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);
-        let rim_dir = normalize(vec2<f32>(outward.x, -outward.y));
-        let top_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(-0.35, 0.94))), 0.0), 1.8);
-        let bot_arc = pow(max(dot(rim_dir, normalize(vec2<f32>(0.35, -0.94))), 0.0), 2.4);
-        let rim_scale = select(1.0, 0.72 + 1.15 * press, mode == 1);
-        let rim_intensity = (0.006 + 0.040 * top_arc + 0.013 * bot_arc)
-            * (1.0 + 0.45 * hover)
-            * (1.0 - 0.30 * press)
-            * rim_scale;
         let top_sheen = fres * (0.014 + 0.028 * smoothstep(0.15, 0.9, normal.y));
-        let rim_light = u.rim_rgba.rgb * rim_cov * rim_intensity;
+        let rim_cov = clamp(0.55 * scale + 0.35 - abs(d + 0.45 * scale), 0.0, 1.0);
+        var rim_light = vec3<f32>(0.0);
+        if rim_cov > 0.0 {
+            let rim_scale = select(1.0, 0.72 + 1.15 * press, mode == 1);
+            let intensity = rim_luma(outward) * (1.0 + 0.45 * hover) * (1.0 - 0.30 * press) * rim_scale;
+            rim_light = u.rim_rgba.rgb * rim_cov * intensity;
+        }
 
         let glass_linear = transmitted * (1.0 - fres * 0.30)
             + vec3<f32>(spec_key + spec_fill + spec_ptr + top_sheen) * u.rim_rgba.rgb

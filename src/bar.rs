@@ -2,6 +2,7 @@ mod dust;
 mod glass;
 mod matrix;
 
+use crate::glass_ui::color_to_linear_unpremul;
 use crate::model::Category;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Vec2};
 use eframe::egui_wgpu::CallbackResources;
@@ -11,6 +12,7 @@ pub const BAR_COLS: usize = 103;
 pub const BAR_ROWS: usize = 22;
 const MIN_HIT_WIDTH: f32 = 4.0;
 const HOVER_WIDTH: f32 = 36.0;
+const GLOW_RADIUS: f32 = 42.0;
 const END_RADIUS: f32 = 14.0;
 const LIGHT_UP_TIME: f32 = 0.42;
 const SCAN_FADE: f32 = 0.48;
@@ -36,21 +38,22 @@ struct SparkParticle {
 
 type DotGrid = [[u8; 4]; BAR_COLS * BAR_ROWS];
 
-#[derive(PartialEq)]
-struct BarGridKey {
-    frame: Rect,
-    pixels_per_point: f32,
-    spans: [(f32, f32); 9],
-    used_cols: f32,
-    highlights: [f32; 9],
-    magnification: [f32; 9],
-    hover: Option<(Category, Pos2)>,
+#[derive(Clone, Copy, PartialEq)]
+struct PanelKey {
+    span: (f32, f32),
+    focus: f32,
+    highlight: f32,
+    magnification: f32,
+    animated: bool,
 }
 
 struct CachedBarOutput {
-    key: BarGridKey,
+    frame: Rect,
+    pixels_per_point: f32,
+    panels: [PanelKey; 9],
+    hover: Option<(Category, Pos2)>,
     bands: [[f32; 4]; 9],
-    backings: [Color32; 9],
+    backings: [[f32; 4]; 9],
     dots: Arc<DotGrid>,
 }
 
@@ -208,7 +211,7 @@ impl StorageBarState {
                     && (pos.x < column_x(end) || end == used_cols)
             })
         };
-        let hovered_cat = pointer.and_then(category_at);
+        let hovered_cat = pointer.filter(|_| hit.hovered()).and_then(category_at);
         let interactive = !is_scanning && clearing_cat.is_none();
         if hovered_cat.is_some() && interactive {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -243,29 +246,27 @@ impl StorageBarState {
             clean[brush_count] = [start, end, phase, 1.0];
             brush_count += 1;
         }
-        let dynamic_anim = self.dissolving_category().is_some()
-            || self.light_up.iter().any(|&v| v > 0.0)
-            || self
-                .highlights
-                .iter()
-                .any(|&h| h > 0.0 && h < 1.0);
-
         let active_hover_pos = if interactive {
             hovered_cat.and(pointer)
         } else {
             None
         };
-        // Only the projected spans affect the LEDs. The scan head, cleaning
-        // brushes, cursor reflection and dust still update on every paint.
-        let key = BarGridKey {
-            frame,
-            pixels_per_point: ppp,
-            spans,
-            used_cols,
-            highlights: self.highlights,
-            magnification: self.magnification,
-            hover: hovered_cat.zip(active_hover_pos),
-        };
+        // Track LED changes per panel. The scan head, cleaning brushes,
+        // cursor reflection and dust still update on every paint.
+        let panels = Category::ALL.map(|cat| {
+            let i = cat.index();
+            let highlight = self.highlights[i];
+            PanelKey {
+                span: spans[i],
+                focus: self.focus(cat),
+                highlight,
+                magnification: self.magnification[i],
+                animated: self.waves[i].is_some()
+                    || self.light_up[i] > 0.0
+                    || (highlight > 0.0 && highlight < 1.0),
+            }
+        });
+        let hover = hovered_cat.zip(active_hover_pos);
         let empty_backing = Color32::from_rgb(0x12, 0x13, 0x16);
         let empty_dot = Color32::from_rgb(0x25, 0x27, 0x2B);
         let paint = |bar: &Self, grid: &CachedBarOutput| {
@@ -288,13 +289,18 @@ impl StorageBarState {
                 },
             );
         };
-        if let Some(cached) = self.cached_state.as_ref().filter(|g| !dynamic_anim && g.key == key) {
+        let previous = self.cached_state.as_ref().filter(|cached| {
+            cached.frame == frame && cached.pixels_per_point == ppp
+        });
+        let changed: [bool; 9] = std::array::from_fn(|i| {
+            // The transition back to a static panel also needs one final paint.
+            panels[i].animated || previous.is_none_or(|old| old.panels[i] != panels[i])
+        });
+        if let Some(cached) = previous.filter(|c| c.hover == hover && !changed.contains(&true)) {
             paint(self, cached);
             return (hovered_cat, clicked_cat);
         }
 
-        let mut dots = Arc::new([empty_dot.to_array(); BAR_COLS * BAR_ROWS]);
-        let pixels = Arc::get_mut(&mut dots).expect("new grid is unique");
         // The panel clips dots horizontally. Their vertical bounds are shared
         // by every panel, including the narrow ones that split a column.
         let dot_center = |origin: f32, step: f32, index: usize, min: f32, max: f32| {
@@ -303,21 +309,80 @@ impl StorageBarState {
             let start = start.max(min);
             (end > start).then_some((start + end) / 2.0)
         };
+        // Repaint both owners of a split column in display order. A moving
+        // boundary can uncover an empty LED, so clear its old footprint too.
+        let mut dirty = [previous.is_none(); BAR_COLS];
+        let mut reuse_pixels = false;
+        if let Some(cached) = previous {
+            for (i, &redraw) in changed.iter().enumerate() {
+                if redraw {
+                    let old = cached.panels[i].span;
+                    for span in [old, spans[i]] {
+                        dirty[matrix::dot_columns(span)].fill(true);
+                    }
+                } else if spans[i].1 > spans[i].0 {
+                    reuse_pixels = true;
+                }
+            }
+            if cached.hover != hover {
+                for (cat, pos) in [cached.hover, hover].into_iter().flatten() {
+                    let i = cat.index();
+                    if changed[i] {
+                        continue;
+                    }
+                    let (start, end) = spans[i];
+                    for col in matrix::dot_columns((start, end)) {
+                        let x = dot_center(left, step_x, col, column_x(start), column_x(end));
+                        if x.is_some_and(|x| (x - pos.x).abs() <= GLOW_RADIUS) {
+                            dirty[col] = true;
+                        }
+                    }
+                }
+            }
+            if !dirty.contains(&true) {
+                paint(self, cached);
+                return (hovered_cat, clicked_cat);
+            }
+        }
         let rows: [Option<f32>; BAR_ROWS] =
             std::array::from_fn(|row| dot_center(top, step_y, row, frame.top(), frame.bottom()));
-        let mut bands = [[0.0; 4]; 9];
-        let mut backings = [empty_backing; 9];
-        let time = time as f32;
+        let empty = empty_dot.to_array();
+        let mut pixels = if let Some(cached) = previous.filter(|_| reuse_pixels) {
+            let mut pixels = *cached.dots;
+            for (old, new) in cached.panels.iter().zip(&panels) {
+                if old.span != new.span && old.span.1 > old.span.0 {
+                    let columns = matrix::dot_columns(old.span);
+                    for row in pixels.chunks_exact_mut(BAR_COLS) {
+                        row[columns.clone()].fill(empty);
+                    }
+                }
+            }
+            pixels
+        } else {
+            [empty; BAR_COLS * BAR_ROWS]
+        };
+        let (mut bands, mut backings) = match previous {
+            Some(grid) => (grid.bands, grid.backings),
+            None => ([[0.0; 4]; 9], [color_to_linear_unpremul(empty_backing); 9]),
+        };
+        let mut pulse = matrix::Pulse::new(time as f32);
         for ((band, backing_slot), cat) in bands.iter_mut().zip(backings.iter_mut()).zip(matrix::ORDER) {
             let i = cat.index();
             let (start, end) = spans[i];
             if end <= start {
+                if band[3] > 0.0 {
+                    *band = [0.0; 4];
+                    *backing_slot = color_to_linear_unpremul(empty_backing);
+                }
+                continue;
+            }
+            if !dirty[matrix::dot_columns((start, end))].contains(&true) {
                 continue;
             }
             let block = frame.with_min_x(column_x(start)).with_max_x(column_x(end));
             let style = matrix::Phosphor::for_category(cat);
-            let focus = self.focus(cat);
-            let highlight = self.highlight(cat);
+            let focus = panels[i].focus;
+            let highlight = panels[i].highlight;
             let age = 1.0 - self.light_up[i] / LIGHT_UP_TIME;
             let flash = 6.75 * age * (1.0 - age).powi(2);
             let strength = focus * (1.0 + 0.38 * flash) + 0.22 * highlight;
@@ -325,15 +390,18 @@ impl StorageBarState {
             let backing = empty_backing
                 .blend(style.backing.gamma_multiply(focus))
                 .blend(emitter.gamma_multiply(0.14 * highlight));
-            *backing_slot = backing;
-            let edge = self.waves[i].map_or(1.0, dust::Dissolve::edge_strength);
-            let emission = strength * edge / 255.0;
-            *band = [
-                emitter.r() as f32 * emission,
-                emitter.g() as f32 * emission,
-                emitter.b() as f32 * emission,
-                column_px(end),
-            ];
+            if changed[i] {
+                *backing_slot = color_to_linear_unpremul(backing);
+                let edge = self.waves[i].map_or(1.0, dust::Dissolve::edge_strength);
+                let emission = strength * edge / 255.0;
+                let linear = |channel: u8| (channel as f32 * emission).max(0.0).powf(2.2);
+                *band = [
+                    linear(emitter.r()),
+                    linear(emitter.g()),
+                    linear(emitter.b()),
+                    column_px(end),
+                ];
+            }
 
             let hover = active_hover_pos.filter(|_| hovered_cat == Some(cat));
             let hover_motion = 4.0 * highlight * (1.0 - highlight);
@@ -344,7 +412,7 @@ impl StorageBarState {
             let single_col = (end - start) < 1.0;
             for (local, col) in matrix::dot_columns((start, end)).enumerate() {
                 let mid = col as f32 + 0.5;
-                if col >= BAR_COLS || (mid >= used_cols && !(col == 0 && used_cols > 0.0)) {
+                if !dirty[col] || (mid >= used_cols && !(col == 0 && used_cols > 0.0)) {
                     continue;
                 }
                 if !single_col && (mid < start || mid >= end) {
@@ -355,16 +423,17 @@ impl StorageBarState {
                 };
                 let fraction = (mid - start) / (end - start);
                 let column = style.column(fraction, end - start);
+                let hover = hover.filter(|pos| (pos.x - x).abs() <= GLOW_RADIUS);
                 for (row, &center) in rows.iter().enumerate() {
                     let Some(y) = center else { continue };
-                    let mut intensity = column.intensity(row, col, i, time, pulse_amp)
+                    let mut intensity = column.intensity(row, col, i, &mut pulse, pulse_amp)
                         + 0.16 * highlight
                         + 0.08 * flash;
                     let sparkle = lattice_hash(col as i32, row as i32, i as u32 + 47);
                     let mut white = ((sparkle - 0.91) / 0.09).max(0.0) * 0.78;
                     intensity = intensity.max((sparkle - 0.988) * 70.0);
                     if let Some(pos) = hover {
-                        let glow = (1.0 - pos.distance(pos2(x, y)) / 42.0).max(0.0).powi(2)
+                        let glow = (1.0 - pos.distance(pos2(x, y)) / GLOW_RADIUS).max(0.0).powi(2)
                             * self.magnification[i];
                         white += glow * 0.42;
                         intensity += glow * 0.38;
@@ -379,9 +448,17 @@ impl StorageBarState {
             }
         }
 
-        let grid = CachedBarOutput { key, bands, backings, dots };
+        let grid = CachedBarOutput {
+            frame,
+            pixels_per_point: ppp,
+            panels,
+            hover,
+            bands,
+            backings,
+            dots: Arc::new(pixels),
+        };
         paint(self, &grid);
-        self.cached_state = (!dynamic_anim).then_some(grid);
+        self.cached_state = Some(grid);
         (hovered_cat, clicked_cat)
     }
 }
@@ -405,12 +482,16 @@ pub fn compute_segment_spans(
 }
 
 fn lattice_hash(x: i32, y: i32, seed: u32) -> f32 {
+    lattice_byte(x, y, seed) as f32 / 255.0
+}
+
+fn lattice_byte(x: i32, y: i32, seed: u32) -> u8 {
     let h = (x as u32)
         .wrapping_mul(374761393)
         .wrapping_add((y as u32).wrapping_mul(668265263))
         .wrapping_add(seed.wrapping_mul(1442695041));
     let mixed = (h ^ (h >> 13)).wrapping_mul(1274126177);
-    (mixed & 0xFF) as f32 / 255.0
+    mixed as u8
 }
 
 fn blend_white(c: Color32, amt: f32) -> Color32 {
@@ -464,6 +545,50 @@ mod tests {
                 assert!(right - left >= min_hit - 1e-5);
                 assert!(right <= used);
             }
+        }
+    }
+
+    #[test]
+    fn incremental_grid_matches_full_paint_across_split_columns_and_fades() {
+        let ctx = egui::Context::default();
+        let draw = |bar: &mut StorageBarState, time: f64| {
+            let used = bar.display_bytes.iter().sum();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(pos2(12.0, 20.0), vec2(672.0, 144.0));
+                    bar.paint(ui, rect, 1000, used, false, None, time);
+                });
+            });
+        };
+        let mut bar = StorageBarState::default();
+        bar.display_bytes[Category::Apps.index()] = 357.0;
+        bar.display_bytes[Category::Developer.index()] = 2.0;
+        bar.display_bytes[Category::Media.index()] = 148.0;
+        let i = Category::Caches.index();
+        bar.display_bytes[i] = 224.0;
+        draw(&mut bar, 0.0);
+
+        // Keep one neighbour stationary while another shares a fractional
+        // column, flashes, fades back to static, and finally disappears.
+        for (step, (bytes, light, highlight)) in [
+            (224.0, 0.35, 0.0),
+            (224.0, 0.18, 0.0),
+            (224.0, 0.0, 0.0),
+            (5.0, 0.0, 0.4),
+            (5.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+        ].into_iter().enumerate() {
+            let time = (step + 1) as f64 * 0.1;
+            bar.display_bytes[i] = bytes;
+            bar.light_up[i] = light;
+            bar.highlights[i] = highlight;
+            draw(&mut bar, time);
+            let incremental = bar.cached_state.take().unwrap();
+            draw(&mut bar, time);
+            let fresh = bar.cached_state.as_ref().unwrap();
+            assert!(incremental.dots == fresh.dots, "grid at step {step}");
+            assert_eq!(incremental.bands, fresh.bands);
+            assert_eq!(incremental.backings, fresh.backings);
         }
     }
 

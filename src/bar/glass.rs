@@ -60,7 +60,6 @@ pub(super) struct StorageGlassResources {
     dust_vbo: wgpu::Buffer,
     dust_capacity: usize,
     bloom_ubo: wgpu::Buffer,
-    downsample_ubos: [wgpu::Buffer; (BLOOM_MIPS - 1) as usize],
     glass_bg: wgpu::BindGroup,
     dust_bg: wgpu::BindGroup,
     dummy_tex_view: wgpu::TextureView,
@@ -97,7 +96,9 @@ impl StorageGlassResources {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            // Color32 stores sRGB bytes. Decode the transfer curve on texture
+            // reads, including the diagonal samples around each LED.
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -141,14 +142,6 @@ impl StorageGlassResources {
             contents: bytemuck::bytes_of(&BloomUniform::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let downsample_ubos = std::array::from_fn(|_| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bloom_ds_uniform"),
-                contents: bytemuck::bytes_of(&BloomUniform::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-        });
-
         let glass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bar_glass_bgl"),
             entries: &[
@@ -425,7 +418,6 @@ impl StorageGlassResources {
             dust_vbo,
             dust_capacity,
             bloom_ubo,
-            downsample_ubos,
             glass_bg,
             dust_bg,
             dummy_tex_view,
@@ -487,16 +479,14 @@ impl StorageGlassResources {
             ..Default::default()
         });
 
-        let make_bloom_bg = |ubo: &wgpu::Buffer,
-                             scene: &wgpu::TextureView,
-                             bloom: &wgpu::TextureView| {
+        let make_bloom_bg = |scene: &wgpu::TextureView, bloom: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bar_bloom_bg"),
                 layout: &self.bloom_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ubo.as_entire_binding(),
+                        resource: self.bloom_ubo.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -514,15 +504,11 @@ impl StorageGlassResources {
             })
         };
 
-        let extract_bg = make_bloom_bg(&self.bloom_ubo, &scene_view, &self.dummy_tex_view);
+        let extract_bg = make_bloom_bg(&scene_view, &self.dummy_tex_view);
         let downsample_bgs = std::array::from_fn(|i| {
-            make_bloom_bg(
-                &self.downsample_ubos[i],
-                &self.dummy_tex_view,
-                &highlight_mips[i],
-            )
+            make_bloom_bg(&self.dummy_tex_view, &highlight_mips[i])
         });
-        let composite_bg = make_bloom_bg(&self.bloom_ubo, &scene_view, &highlight_full);
+        let composite_bg = make_bloom_bg(&scene_view, &highlight_full);
 
         self.targets = Some(Targets {
             size: [width, height],
@@ -549,17 +535,6 @@ impl StorageGlassResources {
             viewport_px: [width as f32, height as f32, scale, margin],
         };
         queue.write_buffer(&self.dust_ubo, 0, bytemuck::bytes_of(&dust));
-
-        let half_w = width.div_ceil(2);
-        let half_h = height.div_ceil(2);
-        for (mip, buffer) in self.downsample_ubos.iter().enumerate() {
-            let src_w = (half_w >> mip).max(1);
-            let src_h = (half_h >> mip).max(1);
-            let downsample = BloomUniform {
-                params: [src_w as f32, src_h as f32, scale, 0.0],
-            };
-            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&downsample));
-        }
     }
 }
 
@@ -580,7 +555,7 @@ pub(super) struct BarPaintInput {
     pub frame: egui::Rect,
     pub pointer: Option<egui::Pos2>,
     pub bands: [[f32; 4]; 9],
-    pub backings: [Color32; 9],
+    pub backings: [[f32; 4]; 9],
     pub scan: [f32; 4],
     pub clean: [[f32; 4]; 9],
     pub empty_backing: Color32,
@@ -618,15 +593,6 @@ impl GlassRim {
         let used_px = input.bands.iter().map(|b| b[3]).fold(0.0_f32, f32::max);
         let callback_rect = input.frame.expand(margin_px / scale);
 
-        let bands = input.bands.map(|b| {
-            [
-                b[0].max(0.0).powf(2.2),
-                b[1].max(0.0).powf(2.2),
-                b[2].max(0.0).powf(2.2),
-                b[3],
-            ]
-        });
-        let backings = input.backings.map(color_to_linear_unpremul);
         let empty_backing = color_to_linear_unpremul(input.empty_backing);
         let empty_dot = color_to_linear_unpremul(input.empty_dot);
 
@@ -645,8 +611,8 @@ impl GlassRim {
                 clean: input.clean,
                 empty_backing,
                 empty_dot,
-                bands,
-                backings,
+                bands: input.bands,
+                backings: input.backings,
                 dots: input.dots,
                 dust: input.dust,
             },

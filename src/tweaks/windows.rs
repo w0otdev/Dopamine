@@ -25,10 +25,10 @@ pub(super) fn check(code: u32) -> io::Result<()> {
 }
 
 // A second instance must not replace the saved original between backup and verification.
-pub(super) struct ChangeGuard(HANDLE);
+pub(crate) struct ChangeGuard(HANDLE);
 
 impl ChangeGuard {
-    pub(super) fn acquire() -> io::Result<Self> {
+    pub(crate) fn acquire() -> io::Result<Self> {
         let handle = unsafe { CreateMutexW(null(), 0, w!("Global\\Dopamine.TweakPC")) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
