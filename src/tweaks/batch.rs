@@ -114,9 +114,12 @@ impl Batch {
                         failed.push(previous.target.label());
                     }
                 }
-                let mut reason = format!("{}: {error}", edit.target.label());
+                let mut reason = edit.target.error_message(&error);
                 if !failed.is_empty() {
-                    reason.push_str(&format!("\nRollback incomplete: {}", failed.join(", ")));
+                    reason = format!(
+                        "Rollback incomplete. {reason}\nCould not restore {}",
+                        failed.join(", ")
+                    );
                 }
                 return Err(io::Error::other(reason));
             }

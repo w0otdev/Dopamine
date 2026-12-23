@@ -78,13 +78,27 @@ impl Footer {
                 }
             }
         }
-        let (painted, clipped) = paint_line(
-            ui.painter(), pos2(left, y), Align2::LEFT_CENTER, &self.message,
+        let mut lines = self.message.lines();
+        let summary = lines.next().unwrap_or_default();
+        let detail = lines.next();
+        let summary_y = if detail.is_some() { y - 9.0 } else { y };
+        let (mut painted, clipped) = paint_line(
+            ui.painter(), pos2(left, summary_y), Align2::LEFT_CENTER, summary,
             sub_bold_font(12.4), self.color, end - left,
         );
-        if clipped && active {
+        if let Some(detail) = detail {
+            let (second, _) = paint_line(
+                ui.painter(), pos2(left, y + 9.0), Align2::LEFT_CENTER, detail,
+                sub_bold_font(11.5), muted_ink(), end - left,
+            );
+            painted = painted.union(second);
+        }
+        if active && (clipped || detail.is_some()) {
             ui.interact(painted, ui.id().with("notice"), Sense::hover())
-                .on_hover_text(&self.message);
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(&self.message);
+                });
         }
         command
     }

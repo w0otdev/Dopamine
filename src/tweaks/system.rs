@@ -137,6 +137,16 @@ impl Target {
         }
     }
 
+    pub fn error_message(&self, error: &io::Error) -> String {
+        match self {
+            Self::Registry(key, name) if !name.is_empty() => format!("{error} · {name}\n{key}"),
+            Self::Adapter(property) => {
+                format!("{error} · {}\n{}", property.keyword, property.adapter.path)
+            }
+            _ => format!("{error} · {}", self.label()),
+        }
+    }
+
     // None means this device/service is absent. A missing registry value is a
     // valid, restorable state, distinct from a target that does not exist.
     pub fn read(&self, machine: Option<&Machine>) -> io::Result<Option<Value>> {

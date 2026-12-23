@@ -259,7 +259,7 @@ impl Row {
             .retain_mut(|binding| match binding.observe(machine) {
                 Ok(present) => present,
                 Err(error) => {
-                    self.blocked = Some(format!("{}: {error}", binding.target.label()));
+                    self.blocked = Some(binding.target.error_message(&error));
                     false
                 }
             });
