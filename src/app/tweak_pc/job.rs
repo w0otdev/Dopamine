@@ -1,5 +1,5 @@
 use super::{advanced, AMBER, GREEN};
-use crate::tweaks::{self, debloat, Batch, DeviceCache, Row};
+use crate::tweaks::{self, debloat, Batch, DeviceCache, RestorePoint, Row};
 use eframe::egui::Color32;
 use std::sync::mpsc::Sender;
 
@@ -57,9 +57,8 @@ impl Job {
     }
 
     pub(super) fn run(self, devices: DeviceCache, sender: Sender<Update>) {
-        // Each edit is backed up and verified even when System Restore is off.
-        let checkpoint_failed =
-            self.stage() == Work::Preparing && tweaks::create_restore_point().is_err();
+        let removing_apps = matches!(&self, Self::Remove(_));
+        let checkpoint = (self.stage() == Work::Preparing).then(tweaks::create_restore_point);
         let (rows, mut notice) = match self {
             Self::Read => (Some(devices.load(false)), None),
             Self::Refresh => (Some(devices.load(true)), None),
@@ -83,10 +82,24 @@ impl Job {
                 (None, Some(result))
             }
         };
-        if checkpoint_failed {
-            if let Some((text, color)) = &mut notice {
-                text.push_str(" Windows could not create a restore point.");
-                *color = AMBER;
+        if let (Some(checkpoint), Some((text, color))) = (checkpoint, &mut notice) {
+            match checkpoint {
+                Ok(RestorePoint::Accepted) => {}
+                Ok(RestorePoint::Disabled) => {
+                    text.push_str("\nNo restore point created. Windows reported a disabled service.");
+                    // Dopamine backs up individual settings, but cannot undo app removal.
+                    if removing_apps {
+                        *color = AMBER;
+                    }
+                }
+                Ok(RestorePoint::Warning(message)) => {
+                    text.push_str(&format!("\nSystem Restore · {message}"));
+                    *color = AMBER;
+                }
+                Err(error) => {
+                    text.push_str(&format!("\nRestore point failed · {error}"));
+                    *color = AMBER;
+                }
             }
         }
         let _ = sender.send(Update::Ready { rows, notice });

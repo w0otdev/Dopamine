@@ -343,17 +343,29 @@ fn is_policy(path: &str) -> bool {
     path.to_ascii_lowercase().contains(r"\policies\")
 }
 
-/// Asks System Restore for a checkpoint before Windows settings change. Fails when
-/// System Restore is off; Windows silently skips it if one was made in the last 24 h.
-pub fn create_restore_point() -> io::Result<String> {
-    system::run(system::system_command(POWERSHELL).args([
+pub enum RestorePoint {
+    // Windows can accept the request using a recent point.
+    Accepted,
+    Disabled,
+    Warning(String),
+}
+
+pub fn create_restore_point() -> io::Result<RestorePoint> {
+    let status = system::run(system::system_command(POWERSHELL).args([
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Checkpoint-Computer -Description 'Dopamine' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop",
-    ]))
+        include_str!("tweaks/checkpoint.ps1"),
+    ]))?;
+    match status.as_str() {
+        "accepted" => Ok(RestorePoint::Accepted),
+        "disabled" => Ok(RestorePoint::Disabled),
+        "" => Err(io::Error::other("Windows returned no restore point status.")),
+        _ => Ok(RestorePoint::Warning(status)),
+    }
 }
+
 #[cfg(test)]
 fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
     let indices = suggested_indices(rows, keep_bing);
