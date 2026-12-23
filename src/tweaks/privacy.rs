@@ -258,33 +258,31 @@ fn personalization(rows: &mut Vec<Row>, machine: &Machine) {
             ),
         ],
     ));
-    rows.push(Row::new(
-        Privacy,
-        "Hide news and interests",
-        "Turn off the taskbar news feed or the Windows 11 Widgets policy.",
-        Safe,
-        "Restart Explorer",
-        if win11 {
-            vec![dword(
-                r"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
-                "AllowNewsAndInterests",
-                0,
-            )]
-        } else {
-            vec![
-                dword(
-                    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds",
-                    "EnableFeeds",
-                    0,
-                ),
-                dword(
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Feeds",
-                    "ShellFeedsTaskbarViewMode",
-                    2,
-                ),
-            ]
-        },
-    ));
+    // The policy disables the feed without writing Explorer's per-user view mode.
+    let news_policy = if win11 {
+        dword(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
+            "AllowNewsAndInterests",
+            0,
+        )
+    } else {
+        dword(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds",
+            "EnableFeeds",
+            0,
+        )
+    };
+    rows.push(
+        Row::new(
+            Privacy,
+            "Hide news and interests",
+            "Disable taskbar news on Windows 10 or Widgets on Windows 11.",
+            Safe,
+            "Restart Explorer",
+            vec![news_policy],
+        )
+        .requires(win10 || win11, "Requires Windows 10 or 11."),
+    );
     rows.push(
         Row::new(
             Privacy,

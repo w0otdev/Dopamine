@@ -1,6 +1,6 @@
-//! Restore-only access to records left by the previous FPS page.
+//! Restore-only access to settings retired from Tweak PC and the previous FPS page.
 use super::windows::{Location, Value};
-use super::{Backup, Binding, Group, Risk, Row, Target};
+use super::{Backup, Binding, Group, Machine, Risk, Row, Target};
 use crate::registry::{enum_reg_values_hkcu, SUBKEY_COMPAT_LAYERS};
 use windows_sys::Win32::System::SystemServices::GUID_MIN_POWER_SAVINGS;
 
@@ -9,8 +9,25 @@ const GPU_BACKUPS: &str = r"Software\Dopamine\TweakPC\GPU";
 const FULLSCREEN_BACKUPS: &str = r"Software\Dopamine\TweakPC\Fullscreen";
 const FULLSCREEN_FLAG: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
 
-pub(super) fn backups() -> Vec<Row> {
+pub(super) fn backups(machine: &Machine) -> Vec<Row> {
     let mut rows = Vec::new();
+    let mut feeds = Row::new(
+        Group::Legacy,
+        "News and interests display mode",
+        "Restore the Windows 10 taskbar view saved by an earlier version of Dopamine.",
+        Risk::Preference,
+        "Restart Explorer",
+        vec![Binding::registry(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Feeds",
+            "ShellFeedsTaskbarViewMode",
+            Vec::new(),
+        )],
+    );
+    feeds.load(machine);
+    if feeds.restorable() {
+        rows.push(feeds);
+    }
+
     let mut add = |label: String,
                    target: Target,
                    key: &'static str,

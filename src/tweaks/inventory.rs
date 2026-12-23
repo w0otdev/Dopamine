@@ -129,7 +129,7 @@ impl DeviceCache {
         for row in &mut rows {
             row.load(&machine);
         }
-        rows.extend(legacy::backups());
+        rows.extend(legacy::backups(&machine));
         rows
     }
 }
