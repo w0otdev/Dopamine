@@ -34,17 +34,14 @@ pub(super) enum Job {
     Refresh,
     Power(advanced::Request),
     Apply(Batch),
-    Suggestions { batch: Batch, need_catalog: bool },
     Remove(Vec<debloat::App>),
 }
 
 pub(super) enum Update {
-    Suggestions(Vec<Row>),
     Progress(Work),
     Power(std::io::Result<Box<advanced::Loaded>>),
     Ready {
-        rows: Vec<Row>,
-        changed_only: bool,
+        rows: Option<Vec<Row>>,
         notice: Option<(String, Color32)>,
     },
 }
@@ -63,9 +60,9 @@ impl Job {
         // Each edit is backed up and verified even when System Restore is off.
         let checkpoint_failed =
             self.stage() == Work::Preparing && tweaks::create_restore_point().is_err();
-        let (rows, changed_only, mut notice) = match self {
-            Self::Read => (devices.load(false), false, None),
-            Self::Refresh => (devices.load(true), false, None),
+        let (rows, mut notice) = match self {
+            Self::Read => (Some(devices.load(false)), None),
+            Self::Refresh => (Some(devices.load(true)), None),
             Self::Power(request) => {
                 let _ = sender.send(Update::Power(request.run()));
                 return;
@@ -73,20 +70,7 @@ impl Job {
             Self::Apply(batch) => {
                 let refresh = batch.changes_devices_or_tasks();
                 let result = apply(batch, &sender);
-                (devices.load(refresh), false, Some(result))
-            }
-            Self::Suggestions {
-                batch,
-                need_catalog,
-            } => {
-                let result = apply(batch, &sender);
-                if need_catalog {
-                    // The first read may have sampled the registry before this
-                    // write. Reuse its device inventory and read live settings.
-                    (devices.load(false), false, Some(result))
-                } else {
-                    (tweaks::load_suggestions(), true, Some(result))
-                }
+                (Some(devices.load(refresh)), Some(result))
             }
             Self::Remove(apps) => {
                 let _ = sender.send(Update::Progress(Work::Removing));
@@ -96,7 +80,7 @@ impl Job {
                     Err(error) => (error.to_string(), AMBER),
                 };
                 // App inventory is independent of the Windows settings catalog.
-                (Vec::new(), true, Some(result))
+                (None, Some(result))
             }
         };
         if checkpoint_failed {
@@ -105,11 +89,7 @@ impl Job {
                 *color = AMBER;
             }
         }
-        let _ = sender.send(Update::Ready {
-            rows,
-            changed_only,
-            notice,
-        });
+        let _ = sender.send(Update::Ready { rows, notice });
     }
 }
 
@@ -118,8 +98,16 @@ fn apply(batch: Batch, sender: &Sender<Update>) -> (String, Color32) {
     match batch.apply(|done, total| {
         let _ = sender.send(Update::Progress(Work::Saving(done, total)));
     }) {
-        Ok(()) if restarts.is_empty() => ("Changes saved.".into(), GREEN),
-        Ok(()) => (format!("Changes saved. {restarts}"), GREEN),
+        Ok(skipped) => {
+            let mut message = "Changes saved.".to_owned();
+            if !skipped.is_empty() {
+                message.push_str(&format!(" Skipped services: {}.", skipped.join(", ")));
+            }
+            if !restarts.is_empty() {
+                message.push_str(&format!(" {restarts}"));
+            }
+            (message, GREEN)
+        }
         Err(error) => (error.to_string(), AMBER),
     }
 }

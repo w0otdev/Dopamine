@@ -1,7 +1,7 @@
 mod files;
 
 use super::{
-    bold_font, motion, paint_line, reg_font, sheet, DopamineApp, SECONDARY_LABEL, SYSTEM_BLUE,
+    bold_font, motion, paint_line, reg_font, sheet, Storage, SECONDARY_LABEL, SYSTEM_BLUE,
 };
 use crate::icons::{draw_category_icon, draw_check_icon};
 use crate::model::{format_count, format_gb, Category, CleanGroup, ClearSelection, DiskSnapshot};
@@ -54,7 +54,7 @@ fn description(group: CleanGroup, count: u64) -> String {
 }
 
 impl Review {
-    pub(super) fn new(app: &DopamineApp) -> Self {
+    pub(super) fn new(app: &Storage) -> Self {
         let snapshot = &app.snapshot;
         let drive = snapshot.drive_root.trim_end_matches('\\');
         let mut entries = Vec::new();

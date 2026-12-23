@@ -1,19 +1,33 @@
 pub mod advanced;
+mod ai;
+mod batch;
 mod catalog;
 mod customize;
 pub mod debloat;
+mod experience;
+mod gaming;
+mod gputweaks;
+mod inventory;
 mod legacy;
+mod networktweaks;
+mod performance;
+mod power;
+mod presets;
+mod privacy;
 mod restore;
+mod service_control;
+mod services;
 mod system;
 mod windows;
 
+pub use batch::Batch;
+pub use inventory::DeviceCache;
+use inventory::Machine;
+pub use presets::{suggested_indices, suggestion_action};
 use restore::{Backup, Edit};
-use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use system::Target;
 pub(crate) use system::{run as run_system, system_command, system_dir, windows_dir, POWERSHELL};
-use system::{Machine, Target};
 pub(crate) use windows::ChangeGuard;
 use windows::Value;
 
@@ -107,8 +121,7 @@ impl Binding {
         };
         self.current = value;
         self.backup = Backup::read(&self.target, &self.current)?;
-        // An already disabled service must stay disabled when a preset only
-        // requests manual startup.
+        // A manual startup choice must never enable a user-disabled service.
         if matches!(self.target, Target::Service(_))
             && self.current == Value::Text("disabled".into())
         {
@@ -176,7 +189,7 @@ impl Binding {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preset {
-    Suggestions,
+    Quick,
     Extended,
     Manual,
 }
@@ -203,9 +216,18 @@ impl Row {
         restart: &'static str,
         bindings: Vec<Binding>,
     ) -> Self {
+        // Decide before discovery removes absent services from mixed rows.
+        let preset = if bindings
+            .iter()
+            .any(|b| matches!(b.target, Target::Service(_)))
+        {
+            Preset::Manual
+        } else {
+            Preset::Extended
+        };
         Self {
             group,
-            preset: Preset::Extended,
+            preset,
             title: title.into(),
             detail,
             risk,
@@ -297,7 +319,12 @@ impl Row {
         let default_pick = (self.options.len() == 1).then_some(Pick::Set(0));
         let saved_only = self.selected == Some(Pick::Undo) && self.restorable();
         for item in &self.bindings {
-            let _ = write!(text, "\n{}  ·  {}", item.target.label(), item.current.display());
+            let _ = write!(
+                text,
+                "\n{}  ·  {}",
+                item.target.label(),
+                item.current.display()
+            );
             if saved_only && item.backup.is_none() {
                 continue;
             }
@@ -327,118 +354,6 @@ pub fn create_restore_point() -> io::Result<String> {
         "Checkpoint-Computer -Description 'Dopamine' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop",
     ]))
 }
-
-/// Share the expensive Windows device inventory between nearby visits. The
-/// worker holds the lock during discovery so a fast Back → Tweak PC cannot
-/// spawn two concurrent PowerShell scans. UI code only clones the Arc.
-#[derive(Clone, Default)]
-pub struct DeviceCache {
-    latest: Arc<Mutex<Option<(Instant, Arc<Machine>)>>>,
-}
-
-impl DeviceCache {
-    fn machine(&self, refresh: bool) -> Arc<Machine> {
-        let mut latest = self.latest.lock().unwrap_or_else(|error| error.into_inner());
-        if !refresh {
-            if let Some((created, machine)) = &*latest {
-                if created.elapsed() < Duration::from_secs(30) {
-                    return Arc::clone(machine);
-                }
-            }
-        }
-
-        let machine = Arc::new(Machine::scan(catalog::TASKS));
-        *latest = machine.errors.is_empty().then(|| (Instant::now(), Arc::clone(&machine)));
-        machine
-    }
-
-    pub fn load(&self, refresh: bool) -> Vec<Row> {
-        let machine = self.machine(refresh);
-        let mut rows = catalog::optimize(&machine);
-        rows.extend(customize::preferences(&machine));
-        // Always read live registry values, power settings and saved originals.
-        for row in &mut rows {
-            row.load(&machine);
-        }
-        rows.extend(legacy::backups());
-        rows
-    }
-}
-
-/// These rows depend solely on the current user's registry values. Re-read
-/// them after the quick action without another hardware and scheduled-task scan.
-pub fn load_suggestions() -> Vec<Row> {
-    let machine = Machine::default();
-    let mut rows = vec![catalog::promoted_content(), catalog::suggested_apps()];
-    for row in &mut rows {
-        row.load(&machine);
-    }
-    rows
-}
-
-/// The one-click action only uses the two per-user suggestion settings. Its
-/// inverse is available when Dopamine has matching, verified originals.
-pub fn suggestion_action(rows: &[Row]) -> Option<Pick> {
-    let mut restore = false;
-    for row in rows.iter().filter(|row| row.preset == Preset::Suggestions) {
-        if row.blocked.is_some() || row.selected.is_some() || row.admin() {
-            continue;
-        }
-        if row.active().is_none() {
-            return Some(Pick::Set(0));
-        }
-        restore |= row.restorable();
-    }
-    restore.then_some(Pick::Undo)
-}
-
-/// Manual selections reserve their targets without joining the suggested
-/// changes. Discovery only inspects bindings; build actual edits on confirmation.
-pub fn suggested_indices(rows: &[Row], keep_bing: bool) -> Vec<usize> {
-    let mut reserved = std::collections::HashSet::new();
-    for row in rows.iter().filter(|row| row.selected.is_some()) {
-        reserved.extend(row.bindings.iter().map(|binding| binding.target.label().to_lowercase()));
-    }
-    let mut indices = Vec::new();
-    let mut keys = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let low_risk = match row.risk {
-            Risk::Safe => true,
-            Risk::Moderate => matches!(row.group, Group::Privacy | Group::Ai),
-            Risk::High | Risk::Preference => false,
-        };
-        if !low_risk
-            || row.preset == Preset::Manual
-            || row.selected.is_some()
-            || row.blocked.is_some()
-            || row.group == Group::Legacy
-            || row.options.len() != 1
-            || row.active().is_some()
-        {
-            continue;
-        }
-        keys.clear();
-        let overlaps = row.bindings.iter().any(|binding| {
-            let key = binding.target.label().to_lowercase();
-            if reserved.contains(&key)
-                || (keep_bing && ["bing", "websearch", "searchuseweb", "disablesearchboxsuggestions"]
-                    .iter().any(|keyword| key.contains(*keyword)))
-            {
-                return true;
-            }
-            if binding.choices.first().is_some_and(|value| *value != binding.current) {
-                keys.push(key);
-            }
-            false
-        });
-        if !overlaps && !keys.is_empty() {
-            reserved.extend(keys.drain(..));
-            indices.push(index);
-        }
-    }
-    indices
-}
-
 #[cfg(test)]
 fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
     let indices = suggested_indices(rows, keep_bing);
@@ -448,103 +363,23 @@ fn select_quick(rows: &mut [Row], keep_bing: bool) -> usize {
     indices.len()
 }
 
-pub struct Batch {
-    edits: Vec<Edit>,
-    pub restarts: Vec<&'static str>,
-}
-
-impl Batch {
-    pub fn changes_devices_or_tasks(&self) -> bool {
-        self.edits.iter().any(|edit| matches!(edit.target, Target::Hub(_) | Target::Task(_)))
-    }
-
-    pub fn prepare(rows: &[Row]) -> io::Result<Self> {
-        Self::from_picks(rows.iter().filter_map(|row| Some((row, row.selected?))))
-    }
-
-    pub fn suggestions(rows: &[Row], pick: Pick) -> io::Result<Self> {
-        let candidates = rows.iter().filter(|row| {
-            row.preset == Preset::Suggestions
-                && row.selected.is_none()
-                && row.blocked.is_none()
-                && !row.admin()
-                && match pick {
-                    Pick::Undo => row.restorable(),
-                    Pick::Set(_) => row.active().is_none(),
-                }
-        });
-        Self::from_picks(candidates.map(|row| (row, pick)))
-    }
-
-    pub fn extended(rows: &[Row], selected: &[usize]) -> io::Result<Self> {
-        let available = suggested_indices(rows, true);
-        if selected.iter().any(|index| available.binary_search(index).is_err()) {
-            return Err(io::Error::other("Settings changed. Review your choices again."));
-        }
-        Self::from_picks(selected.iter().map(|&index| (&rows[index], Pick::Set(0))))
-    }
-
-    fn from_picks<'a>(picks: impl IntoIterator<Item = (&'a Row, Pick)>) -> io::Result<Self> {
-        let mut edits = Vec::new();
-        let mut targets = HashMap::new();
-        let mut restarts = Vec::new();
-        for (row, pick) in picks {
-            if let Some(reason) = &row.blocked {
-                return Err(io::Error::other(reason.clone()));
-            }
-            for edit in row.edits(pick) {
-                if let Some(previous) =
-                    targets.insert(edit.target.label().to_lowercase(), edit.desired.clone())
-                {
-                    if previous == edit.desired {
-                        continue;
-                    }
-                    return Err(io::Error::other(format!(
-                        "{} overlaps another selection. Apply separately.",
-                        row.title
-                    )));
-                }
-                edits.push(edit);
-            }
-            if !row.restart.is_empty() && !restarts.contains(&row.restart) {
-                restarts.push(row.restart);
-            }
-        }
-        if edits.is_empty() {
-            return Err(io::Error::other("No changes to apply."));
-        }
-        Ok(Self { edits, restarts })
-    }
-
-    pub fn apply(self, mut progress: impl FnMut(usize, usize)) -> io::Result<()> {
-        let _guard = ChangeGuard::acquire()?;
-        for (index, edit) in self.edits.iter().enumerate() {
-            progress(index, self.edits.len());
-            if let Err(error) = edit.commit() {
-                let mut failed = Vec::new();
-                for previous in self.edits[..index].iter().rev() {
-                    if previous.rollback().is_err() {
-                        failed.push(previous.target.label());
-                    }
-                }
-                let mut reason = format!("{}: {error}", edit.target.label());
-                if !failed.is_empty() {
-                    reason.push_str(&format!("\nRollback incomplete: {}", failed.join(", ")));
-                }
-                return Err(io::Error::other(reason));
-            }
-        }
-        progress(self.edits.len(), self.edits.len());
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn row(group: Group, risk: Risk, key: &str, value: u32) -> Row {
-        Row::new(group, key, "", risk, "", vec![Binding::registry(r"HKCU\Test", key, vec![Value::Number(value)])])
+        Row::new(
+            group,
+            key,
+            "",
+            risk,
+            "",
+            vec![Binding::registry(
+                r"HKCU\Test",
+                key,
+                vec![Value::Number(value)],
+            )],
+        )
     }
 
     #[test]
@@ -568,14 +403,21 @@ mod tests {
     fn registry_tweak_without_backup_reverts_to_windows_default() {
         let mut binding = Binding::registry(r"HKCU\Test", "X", vec![Value::Number(1)]);
         binding.current = Value::Number(1);
-        assert_eq!(binding.edit(Pick::Undo).map(|e| e.desired), Some(Value::Absent));
+        assert_eq!(
+            binding.edit(Pick::Undo).map(|e| e.desired),
+            Some(Value::Absent)
+        );
         binding.target = Target::Service("svc");
         assert!(binding.edit(Pick::Undo).is_none());
     }
 
     #[test]
     fn policy_value_set_outside_dopamine_is_not_deleted_on_undo() {
-        let mut binding = Binding::registry(r"HKLM\SOFTWARE\Policies\Microsoft\Test", "X", vec![Value::Number(1)]);
+        let mut binding = Binding::registry(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Test",
+            "X",
+            vec![Value::Number(1)],
+        );
         binding.current = Value::Number(1);
         assert!(binding.edit(Pick::Undo).is_none());
     }

@@ -84,11 +84,40 @@ pub(super) struct Backup {
 }
 
 impl Backup {
+    fn name(target: &Target) -> String {
+        match target {
+            // A new adapter can inherit the same numbered class subkey.
+            Target::Adapter(property) => format!(
+                r"Network adapter {}\{}",
+                property.adapter.id, property.keyword
+            ),
+            _ => target.label(),
+        }
+    }
+
     pub fn read(target: &Target, current: &Value) -> io::Result<Option<Self>> {
-        let name = target.label();
+        let name = Self::name(target);
         let path = if target.admin() { MACHINE } else { USER };
-        let Some(record) = Location::Registry(path, &name).read()? else {
-            return Ok(None);
+        let mut legacy = None;
+        let record = match Location::Registry(path, &name).read()? {
+            Some(record) => record,
+            None => {
+                // Older releases saved these two REG_SZ switches by class path.
+                let Target::Adapter(property) = target else {
+                    return Ok(None);
+                };
+                if !matches!(property.keyword, "*RSS" | "*InterruptModeration")
+                    || !matches!(current, Value::Text(_))
+                {
+                    return Ok(None);
+                }
+                let old_name = target.label();
+                let Some(record) = Location::Registry(path, &old_name).read()? else {
+                    return Ok(None);
+                };
+                legacy = Some((path, old_name));
+                record
+            }
         };
         let Value::Text(text) = &record else {
             return Err(invalid());
@@ -108,7 +137,7 @@ impl Backup {
         Ok((matches && original != *current).then_some(Self {
             original,
             record,
-            legacy: None,
+            legacy,
         }))
     }
 }
@@ -127,7 +156,7 @@ pub(super) struct Edit {
 impl Edit {
     pub fn new(target: Target, current: Value, desired: Value, backup: Option<Backup>) -> Self {
         let path = if target.admin() { MACHINE } else { USER };
-        let name = target.label();
+        let name = Backup::name(&target);
         let original = backup
             .as_ref()
             .map_or_else(|| current.clone(), |b| b.original.clone());

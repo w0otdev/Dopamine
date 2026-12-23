@@ -7,11 +7,9 @@ const TASKBAR_DEV: &str =
 const ICONS: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel";
 const EXPLORER: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-const GAME: &str = r"HKCU\System\GameConfigStore";
-const BAR: &str = r"HKCU\Software\Microsoft\GameBar";
 const SEARCH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search";
 
-fn numbers(path: &str, name: &str, values: &[u32], default: usize) -> Binding {
+pub(super) fn numbers(path: &str, name: &str, values: &[u32], default: usize) -> Binding {
     Binding::registry(
         path,
         name,
@@ -20,7 +18,7 @@ fn numbers(path: &str, name: &str, values: &[u32], default: usize) -> Binding {
     .default_at(default)
 }
 
-fn preference(
+pub(super) fn preference(
     group: Group,
     title: &str,
     detail: &'static str,
@@ -37,20 +35,23 @@ fn preference(
     row
 }
 
-pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
-    let win11 = machine.build >= 22000;
-    let toggle: &'static [&'static str] = &["Off", "On"];
-    let search_modes: &'static [&'static str] = if win11 {
-        &["Hidden", "Icon", "Icon + label", "Search box"]
-    } else {
-        &["Hidden", "Icon", "Search box"]
-    };
-    let mut rows = Vec::new();
+pub(super) const TOGGLE: &[&str] = &["Off", "On"];
+
+pub(super) fn append(rows: &mut Vec<Row>, machine: &Machine) {
+    desktop(rows);
+    taskbar(rows, machine);
+    explorer(rows, machine);
+    super::gaming::append(rows);
+    super::gputweaks::preferences(rows, machine);
+    system(rows, machine);
+}
+
+fn desktop(rows: &mut Vec<Row>) {
     rows.push(preference(
         Desktop,
         "This PC",
         "Show the computer icon on your desktop.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             ICONS,
             "{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
@@ -62,7 +63,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Desktop,
         "Recycle Bin",
         "Show the Recycle Bin on your desktop.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             ICONS,
             "{645FF040-5081-101B-9F08-00AA002F954E}",
@@ -74,7 +75,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Desktop,
         "User files",
         "Show your personal folder on the desktop.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             ICONS,
             "{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
@@ -86,7 +87,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Desktop,
         "Network",
         "Show network locations on your desktop.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             ICONS,
             "{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
@@ -98,7 +99,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Desktop,
         "Control Panel",
         "Add the Control Panel icon to the desktop.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             ICONS,
             "{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}",
@@ -110,14 +111,14 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Desktop,
         "Desktop icons",
         "Show all desktop icons, including files and shortcuts.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "HideIcons", &[1, 0], 1)],
     ));
     rows.push(preference(
         Desktop,
         "Shortcut arrows",
         "Show the small arrow overlay on shortcut icons.",
-        toggle,
+        TOGGLE,
         vec![Binding::registry(
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons",
             "29",
@@ -127,6 +128,10 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             ],
         )],
     ));
+}
+
+fn taskbar(rows: &mut Vec<Row>, machine: &Machine) {
+    let win11 = machine.build >= 22000;
     rows.push(
         preference(
             Preferences,
@@ -152,7 +157,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             Preferences,
             "Widgets",
             "Show the Widgets button and allow the Windows news feed.",
-            toggle,
+            TOGGLE,
             vec![
                 numbers(EXPLORER, "TaskbarDa", &[0, 1], 1),
                 numbers(
@@ -170,7 +175,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Task View",
         "Show Task View on the taskbar.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "ShowTaskViewButton", &[0, 1], 1)],
     ));
     rows.push(
@@ -178,7 +183,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             Preferences,
             "End task shortcut",
             "End a process from the taskbar context menu.",
-            toggle,
+            TOGGLE,
             vec![numbers(TASKBAR_DEV, "TaskbarEndTask", &[0, 1], 0)],
         )
         .requires(win11, "Requires Windows 11."),
@@ -187,7 +192,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Dark mode",
         "Use dark colors for Windows and apps.",
-        toggle,
+        TOGGLE,
         vec![
             numbers(
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -207,7 +212,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Transparency",
         "Let the desktop show through translucent surfaces.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "EnableTransparency",
@@ -219,14 +224,14 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Taskbar animations",
         "Animate taskbar buttons and transitions.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "TaskbarAnimations", &[0, 1], 1)],
     ));
     rows.push(preference(
         Preferences,
         "Explorer sync notifications",
         "Show notices from cloud storage providers.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             EXPLORER,
             "ShowSyncProviderNotifications",
@@ -238,7 +243,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "System suggestions",
         "Allow Windows to suggest apps and features.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
             "SystemPaneSuggestionsEnabled",
@@ -250,7 +255,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Toast notifications",
         "Show notification banners, including on the lock screen.",
-        toggle,
+        TOGGLE,
         vec![
             numbers(
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications",
@@ -267,12 +272,21 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             .secondary(),
         ],
     ));
+}
+
+fn explorer(rows: &mut Vec<Row>, machine: &Machine) {
+    let win11 = machine.build >= 22000;
+    let search_modes: &'static [&'static str] = if win11 {
+        &["Hidden", "Icon", "Icon + label", "Search box"]
+    } else {
+        &["Hidden", "Icon", "Search box"]
+    };
     rows.push(
         preference(
             Preferences,
             "Compact view",
             "Reduce space between items in File Explorer.",
-            toggle,
+            TOGGLE,
             vec![numbers(EXPLORER, "UseCompactMode", &[0, 1], 0)],
         )
         .requires(win11, "Requires Windows 11."),
@@ -282,7 +296,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             Preferences,
             "Snap layouts",
             "Show the layout picker over the maximize button.",
-            toggle,
+            TOGGLE,
             vec![numbers(EXPLORER, "EnableSnapAssistFlyout", &[0, 1], 1)],
         )
         .requires(win11, "Requires Windows 11."),
@@ -291,28 +305,28 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Item checkboxes",
         "Select files and folders using checkboxes.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "AutoCheckSelect", &[0, 1], 0)],
     ));
     rows.push(preference(
         Preferences,
         "File extensions",
         "Display the suffix of known file types.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "HideFileExt", &[1, 0], 0)],
     ));
     rows.push(preference(
         Preferences,
         "Hidden files",
         "Show hidden files and folders in Explorer.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "Hidden", &[2, 1], 0)],
     ));
     rows.push(preference(
         Preferences,
         "Clipboard history",
         "Keep recent copied items available through Win + V.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKCU\Software\Microsoft\Clipboard",
             "EnableClipboardHistory",
@@ -324,14 +338,14 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Title bar shake",
         "Shake the active window to minimize other windows.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "DisallowShaking", &[1, 0], 1)],
     ));
     rows.push(preference(
         Preferences,
         "Clock seconds",
         "Display seconds on the taskbar clock.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "ShowSecondsInSystemClock", &[0, 1], 0)],
     ));
     rows.push(preference(
@@ -345,7 +359,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Bing search suggestions",
         "Include online suggestions in Windows search.",
-        toggle,
+        TOGGLE,
         {
             let policy = numbers(
                 r"HKCU\Software\Policies\Microsoft\Windows\Explorer",
@@ -368,7 +382,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             Preferences,
             "Classic context menu",
             "Show the full right-click menu in Windows 11.",
-            toggle,
+            TOGGLE,
             vec![Binding::registry(
                 MENU,
                 "",
@@ -394,145 +408,18 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         Preferences,
         "Last active window",
         "Click a grouped app to return to its most recent window.",
-        toggle,
+        TOGGLE,
         vec![numbers(EXPLORER, "LastActiveClick", &[0, 1], 0)],
     ));
-    rows.push(preference(
-        Gaming,
-        "Game Mode",
-        "Prioritize gameplay when Windows detects a game.",
-        toggle,
-        vec![
-            numbers(BAR, "AllowAutoGameMode", &[0, 1], 1),
-            numbers(BAR, "AutoGameModeEnabled", &[0, 1], 1),
-        ],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Game Bar",
-        "Use the Xbox overlay, startup panel and controller shortcut.",
-        toggle,
-        vec![
-            numbers(GAME, "GameBarEnabled", &[0, 1], 1),
-            numbers(BAR, "ShowStartupPanel", &[0, 1], 1).secondary(),
-            numbers(BAR, "UseNexusForGameBarEnabled", &[0, 1], 1).secondary(),
-            numbers(BAR, "GamePanelStartupTipIndex", &[0, 3], 1).secondary(),
-        ],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Background recording",
-        "Allow Game DVR and capture recent gameplay.",
-        toggle,
-        vec![
-            numbers(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
-                "AppCaptureEnabled",
-                &[0, 1],
-                1,
-            ),
-            numbers(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
-                "HistoricalCaptureEnabled",
-                &[0, 1],
-                0,
-            )
-            .secondary(),
-            numbers(GAME, "GameDVR_Enabled", &[0, 1], 1),
-            numbers(GAME, "GameDVR_HistoricalCaptureEnabled", &[0, 1], 0).secondary(),
-            numbers(
-                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR",
-                "AllowGameDVR",
-                &[0, 1],
-                1,
-            ),
-        ],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Mouse acceleration",
-        "Change pointer speed with mouse movement velocity.",
-        toggle,
-        vec![
-            Binding::registry(
-                r"HKCU\Control Panel\Mouse",
-                "MouseSpeed",
-                vec![Value::Text("0".into()), Value::Text("1".into())],
-            )
-            .default_at(0),
-            Binding::registry(
-                r"HKCU\Control Panel\Mouse",
-                "MouseThreshold1",
-                vec![Value::Text("0".into()), Value::Text("6".into())],
-            )
-            .default_at(0),
-            Binding::registry(
-                r"HKCU\Control Panel\Mouse",
-                "MouseThreshold2",
-                vec![Value::Text("0".into()), Value::Text("10".into())],
-            )
-            .default_at(0),
-        ],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Fullscreen optimizations",
-        "Allow Windows to optimize fullscreen presentation.",
-        toggle,
-        vec![
-            numbers(GAME, "GameDVR_DXGIHonorFSEWindowsCompatible", &[1, 0], 1),
-            numbers(GAME, "GameDVR_FSEBehavior", &[2, 0], 1),
-            numbers(GAME, "GameDVR_FSEBehaviorMode", &[2, 0], 1),
-            numbers(GAME, "GameDVR_HonorUserFSEBehaviorMode", &[1, 0], 1),
-        ],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Hardware GPU scheduling",
-        "Let a supported GPU schedule its own work.",
-        toggle,
-        vec![numbers(
-            r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-            "HwSchMode",
-            &[1, 2],
-            0,
-        )],
-    ));
-    rows.push(preference(
-        Gaming,
-        "Multi-Plane Overlay",
-        "Allow hardware composition of multiple display surfaces.",
-        toggle,
-        vec![Binding::registry(
-            r"HKLM\SOFTWARE\Microsoft\Windows\Dwm",
-            "OverlayTestMode",
-            vec![Value::Number(5), Value::Absent],
-        )
-        .default_at(1)],
-    ));
-    rows.push(
-        preference(
-            Gaming,
-            "NVIDIA DLSS indicator",
-            "Choose which DLSS builds show an on-screen indicator.",
-            &["Off", "Debug", "All versions"],
-            vec![numbers(
-                r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
-                "ShowDlssIndicator",
-                &[0, 1, 1024],
-                0,
-            )],
-        )
-        .requires(
-            machine.graphics.iter().any(|(vendor, _)| vendor == "10DE"),
-            "Requires NVIDIA graphics.",
-        ),
-    );
+}
+
+fn system(rows: &mut Vec<Row>, machine: &Machine) {
+    let win11 = machine.build >= 22000;
     rows.push(preference(
         System,
         "Num Lock at startup",
         "Set the Num Lock bit for sign-in and your profile.",
-        toggle,
+        TOGGLE,
         vec![
             Binding::registry(
                 r"HKCU\Control Panel\Keyboard",
@@ -550,7 +437,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         System,
         "Verbose status",
         "Show detailed startup and shutdown messages.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
             "VerboseStatus",
@@ -562,7 +449,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         System,
         "UTC hardware clock",
         "Interpret the hardware clock as UTC for dual boot.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
             "RealTimeIsUniversal",
@@ -570,23 +457,12 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             0,
         )],
     ));
-    rows.push(preference(
-        System,
-        "Disable smart name resolution",
-        "Restrict parallel name lookups across network interfaces.",
-        toggle,
-        vec![numbers(
-            r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-            "DisableSmartNameResolution",
-            &[0, 1],
-            0,
-        )],
-    ));
+    super::networktweaks::name_resolution(rows);
     rows.push(preference(
         System,
         "Developer Mode",
         "Allow development and debugging of local apps.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
             "AllowDevelopmentWithoutDevLicense",
@@ -598,7 +474,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         System,
         "Sideload trusted apps",
         "Allow installation of trusted application packages.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
             "AllowAllTrustedApps",
@@ -610,7 +486,7 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
         System,
         "Long paths",
         "Enable long paths for compatible Win32 applications.",
-        toggle,
+        TOGGLE,
         vec![numbers(
             r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
             "LongPathsEnabled",
@@ -623,10 +499,9 @@ pub(super) fn preferences(machine: &Machine) -> Vec<Row> {
             System,
             "Battery percentage",
             "Show the battery level beside the system tray icon.",
-            toggle,
+            TOGGLE,
             vec![numbers(EXPLORER, "IsBatteryPercentageEnabled", &[0, 1], 0)],
         )
         .requires(win11, "Requires Windows 11."),
     );
-    rows
 }

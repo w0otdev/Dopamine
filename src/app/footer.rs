@@ -1,4 +1,4 @@
-use super::{clean_button, paint_line, sub_bold_font, DopamineApp, PAD_X};
+use super::{clean_button, paint_line, sub_bold_font, Storage, PAD_X};
 use crate::icons::{draw_category_icon, draw_spinner};
 use crate::model::{format_count, format_gb, Category, CleanGroup, CLEAR_CACHE_THRESHOLD};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense};
@@ -217,7 +217,7 @@ impl Footer {
     }
 }
 
-impl DopamineApp {
+impl Storage {
     pub(super) fn footer_row(&self, freed: f64) -> Row {
         if self.is_scanning {
             return Row {

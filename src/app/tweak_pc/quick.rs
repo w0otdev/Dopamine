@@ -24,14 +24,14 @@ pub(super) fn buttons(card: Rect) -> (Rect, Rect) {
 fn copy(pick: Option<Pick>) -> (&'static str, &'static str) {
     match pick {
         Some(Pick::Set(_)) => (
-            "Quick Dopamine",
-            "Hide Windows tips and suggested app installs for this account",
+            "Quick Optimize",
+            "Hide Windows suggestions and tune supported network adapters",
         ),
         Some(Pick::Undo) => (
-            "Restore suggestions",
-            "Bring back your saved Windows tips and app suggestions",
+            "Restore quick settings",
+            "Restore saved suggestion and network settings",
         ),
-        None => ("Quick Dopamine", "No suggestion settings to change"),
+        None => ("Quick Optimize", "No quick settings to change"),
     }
 }
 

@@ -101,19 +101,19 @@ impl DopamineApp {
         active: bool,
         tabs: &motion::CategoryFrame,
     ) {
-        let drive = self.selected_drive.chars().next().unwrap_or_default();
-        let next = if self.is_scanning {
-            let lead = if self.deep_mode {
+        let drive = self.storage.selected_drive.chars().next().unwrap_or_default();
+        let next = if self.storage.is_scanning {
+            let lead = if self.storage.deep_mode {
                 "Deep scanning"
             } else {
                 "Calculating"
             };
             Kind::Progress(lead, drive)
-        } else if let Some(lead) = self.clearing {
+        } else if let Some(lead) = self.storage.clearing {
             Kind::Progress(lead, drive)
-        } else if let Some(cat) = self.active_focus() {
+        } else if let Some(cat) = self.storage.active_focus() {
             Kind::Category(cat)
-        } else if let Some(result) = &self.last_cleanup {
+        } else if let Some(result) = &self.storage.last_cleanup {
             Kind::Result(result.complete)
         } else {
             Kind::Available
@@ -132,13 +132,13 @@ impl DopamineApp {
             if kind == next {
                 match kind {
                     Kind::Progress(..) => {
-                        self.subtitle.paths[slot].update(&self.status_path, time, changed);
+                        self.subtitle.paths[slot].update(&self.storage.status_path, time, changed);
                     }
                     Kind::Category(cat) if changed => {
-                        *detail = self.snapshot.categories[cat.index()].detail_summary(cat);
+                        *detail = self.storage.snapshot.categories[cat.index()].detail_summary(cat);
                     }
                     Kind::Result(_) => {
-                        if let Some(result) = &self.last_cleanup {
+                        if let Some(result) = &self.storage.last_cleanup {
                             if *detail != result.message {
                                 detail.clone_from(&result.message);
                             }
@@ -186,7 +186,7 @@ impl DopamineApp {
                         bold_font(12.5),
                         white,
                     );
-                    let bytes = format_gb(self.bar.visible_bytes(cat).round().max(0.0) as u64);
+                    let bytes = format_gb(self.storage.bar.visible_bytes(cat).round().max(0.0) as u64);
                     let size = painter.text(
                         pos2(label.right() + 8.0, origin.y),
                         Align2::LEFT_TOP,
@@ -202,7 +202,7 @@ impl DopamineApp {
                     let mut end = right;
                     if cat == Category::Trash && pin > 0.0 {
                         let enabled =
-                            active && kind == next && self.pinned_cat == Some(cat) && t > 0.9;
+                            active && kind == next && self.storage.pinned_cat == Some(cat) && t > 0.9;
                         open_trash(ui, pos2(right, cy), alpha * pin, enabled);
                         end -= 68.0;
                     }
@@ -219,7 +219,7 @@ impl DopamineApp {
                 Kind::Result(_) | Kind::Available => {
                     let available = format!(
                         "{} available",
-                        format_gb(self.display_free_f.round().max(0.0) as u64)
+                        format_gb(self.storage.display_free_f.round().max(0.0) as u64)
                     );
                     if let Kind::Result(complete) = kind {
                         if complete {

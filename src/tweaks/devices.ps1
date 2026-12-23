@@ -46,9 +46,18 @@ if ($action -eq 'scan') {
 
     try {
         $network = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+        # Class keys can outlive removed hardware. Match present physical NICs by GUID.
+        $present = @{}
+        foreach ($adapter in Get-NetAdapter -Physical -ErrorAction Stop) {
+            if ($adapter.InterfaceGuid) {
+                $present[([guid]$adapter.InterfaceGuid).ToString('B')] = $true
+            }
+        }
         foreach ($key in Get-ChildItem -LiteralPath $network) {
-            if ($key.PSChildName -match '^[0-9]{4}$' -and ($key.GetValue('Characteristics') -band 4)) {
-                Report 'nic' 'physical' $key.PSChildName
+            if ($key.PSChildName -notmatch '^[0-9]{4}$' -or -not ($key.GetValue('Characteristics') -band 4)) { continue }
+            $id = [string]$key.GetValue('NetCfgInstanceId')
+            if ($present.ContainsKey($id)) {
+                Report 'nic' $id $key.PSChildName
             }
         }
     } catch { Report 'error' 'nic' $_.Exception.Message }

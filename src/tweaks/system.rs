@@ -1,5 +1,5 @@
 use super::windows::{check, power_schemes, Location, Value};
-use std::collections::HashMap;
+use super::{networktweaks::Property, service_control, Machine};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt};
@@ -16,21 +16,6 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) const PLAN: u128 = 0x8ae61178_2c55_43f2_afb2_f83725823657;
 pub(crate) const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
-const CLASS: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
-
-#[derive(Default)]
-pub(super) struct Machine {
-    pub build: u32,
-    pub ram_kb: u32,
-    pub laptop: bool,
-    pub integrity: Option<bool>,
-    pub recall: bool,
-    pub graphics: Vec<(String, String)>,
-    pub adapters: Vec<String>,
-    pub hubs: HashMap<String, u32>,
-    tasks: HashMap<String, u32>,
-    pub errors: HashMap<String, String>,
-}
 
 // Use the same OS path for the executable and its working directory, even
 // when the parent process inherited a stale SystemRoot.
@@ -102,7 +87,7 @@ pub(crate) fn run(command: &mut Command) -> io::Result<String> {
     )))
 }
 
-fn devices(action: &str, target: &str, value: &str) -> io::Result<String> {
+pub(super) fn devices(action: &str, target: &str, value: &str) -> io::Result<String> {
     run(system_command(POWERSHELL)
         .args([
             "-NoLogo",
@@ -116,7 +101,7 @@ fn devices(action: &str, target: &str, value: &str) -> io::Result<String> {
         .env("DOPAMINE_VALUE", value))
 }
 
-fn power() -> io::Result<SYSTEM_POWER_CAPABILITIES> {
+pub(super) fn power() -> io::Result<SYSTEM_POWER_CAPABILITIES> {
     let mut caps = unsafe { std::mem::zeroed() };
     if unsafe { GetPwrCapabilities(&mut caps) } == 0 {
         return Err(io::Error::last_os_error());
@@ -124,74 +109,10 @@ fn power() -> io::Result<SYSTEM_POWER_CAPABILITIES> {
     Ok(caps)
 }
 
-impl Machine {
-    pub fn scan(tasks: &[&str]) -> Self {
-        let mut machine = Self::default();
-        if let Ok(Some(Value::Text(build))) = Location::Registry(
-            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "CurrentBuildNumber",
-        )
-        .read()
-        {
-            machine.build = build.parse().unwrap_or_default();
-        }
-        machine.laptop = power().is_ok_and(|p| p.LidPresent != 0 || p.SystemBatteriesPresent != 0);
-        let dir = windows_dir();
-        machine.recall = dir.join(r"System32\CoreAISpeech").is_dir()
-            || dir
-                .join(r"SystemApps\MicrosoftWindows.Client.CoreAI_cw5n1h2txyewy")
-                .is_dir();
-
-        let output = match devices("scan", &tasks.join("|"), "") {
-            Ok(output) => output,
-            Err(error) => {
-                for kind in ["gpu", "nic", "usb", "task", "integrity"] {
-                    machine.errors.insert(kind.into(), error.to_string());
-                }
-                return machine;
-            }
-        };
-        for line in output.lines() {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(kind), Some(key), Some(value)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            match (kind, key) {
-                ("os", "build") => machine.build = value.parse().unwrap_or(machine.build),
-                ("os", "memory") => machine.ram_kb = value.parse().unwrap_or_default(),
-                ("os", "integrity") => machine.integrity = Some(value == "1"),
-                ("gpu", _) => {
-                    let path = format!(r"{CLASS}\{value}");
-                    if !machine.graphics.iter().any(|(_, p)| p == &path) {
-                        machine.graphics.push((key.to_owned(), path));
-                    }
-                }
-                ("nic", _) => machine.adapters.push(format!(
-                    r"{CLASS}\{{4d36e972-e325-11ce-bfc1-08002be10318}}\{value}"
-                )),
-                ("usb" | "task", _) if matches!(value, "0" | "1") => {
-                    let map = if kind == "usb" {
-                        &mut machine.hubs
-                    } else {
-                        &mut machine.tasks
-                    };
-                    map.insert(key.to_owned(), u32::from(value == "1"));
-                }
-                ("error", _) => {
-                    machine.errors.insert(key.to_owned(), value.to_owned());
-                }
-                _ => {}
-            }
-        }
-        machine
-    }
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Target {
     Registry(String, String),
+    Adapter(Property),
     Service(&'static str),
     Task(&'static str),
     Hub(String),
@@ -207,6 +128,7 @@ impl Target {
     pub fn label(&self) -> String {
         match self {
             Self::Registry(key, name) => format!(r"{key}\{name}"),
+            Self::Adapter(property) => format!(r"{}\{}", property.adapter.path, property.keyword),
             Self::Service(name) => format!("Service startup: {name}"),
             Self::Task(path) => format!("Scheduled task: {path}"),
             Self::Hub(id) => format!("USB power saving: {id}"),
@@ -224,24 +146,8 @@ impl Target {
                     .read()?
                     .unwrap_or(Value::Absent),
             )),
-            Self::Service(name) => {
-                let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}");
-                let Some(Value::Number(start)) = Location::Registry(&key, "Start").read()? else {
-                    return Ok(None);
-                };
-                let mode = match start {
-                    2 if Location::Registry(&key, "DelayedAutoStart").read()?
-                        == Some(Value::Number(1)) =>
-                    {
-                        "delayed-auto"
-                    }
-                    2 => "auto",
-                    3 => "demand",
-                    4 => "disabled",
-                    _ => return Err(io::Error::other("Unsupported service startup type.")),
-                };
-                Ok(Some(Value::Text(mode.into())))
-            }
+            Self::Adapter(property) => property.read(),
+            Self::Service(name) => service_control::read(name),
             Self::Hibernate => {
                 let caps = power()?;
                 let state = if caps.HiberFilePresent == 0 {
@@ -281,14 +187,8 @@ impl Target {
             (Self::Registry(key, name), _) => {
                 Location::Registry(key, name).write((*value != Value::Absent).then_some(value))?;
             }
-            (Self::Service(name), Value::Text(mode))
-                if matches!(
-                    mode.as_str(),
-                    "auto" | "delayed-auto" | "demand" | "disabled"
-                ) =>
-            {
-                run(system_command("sc.exe").args(["config", *name, "start=", mode.as_str()]))?;
-            }
+            (Self::Adapter(property), value) => property.write(value)?,
+            (Self::Service(name), value) => service_control::write(name, value)?,
             (Self::Hibernate, Value::Number(mode @ 0..=2)) => {
                 run(system_command("powercfg.exe")
                     .args(["/hibernate", if *mode == 0 { "off" } else { "on" }]))?;

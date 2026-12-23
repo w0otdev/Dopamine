@@ -24,28 +24,28 @@ pub(super) struct Footer {
 
 impl Footer {
     pub(super) fn new(page: &Page, view: View, searching: bool) -> Self {
-        let count = page.counts.selected;
+        let count = page.selection.counts.selected;
         let home = view == View::Home && !searching;
         let action = if count > 0 {
             Action::Apply {
                 count,
-                restore: page.counts.restoring == count,
-                valid: page.prepared.as_ref().is_some_and(Result::is_ok),
+                restore: page.selection.counts.restoring == count,
+                valid: page.selection.prepared.as_ref().is_some_and(Result::is_ok),
             }
-        } else if home && page.counts.backups > 0 {
-            Action::Backups(page.counts.backups)
+        } else if home && page.selection.counts.backups > 0 {
+            Action::Backups(page.selection.counts.backups)
         } else {
             Action::None
         };
         let muted = muted_ink();
-        let (message, color) = match (&page.prepared, &page.notice) {
+        let (message, color) = match (&page.selection.prepared, &page.notice) {
             (Some(Err(error)), _) => (error.to_string(), AMBER),
             (_, Some(notice)) => notice.clone(),
             (Some(Ok(batch)), _) if !batch.restarts.is_empty() => (batch.restarts.join(" · "), AMBER),
             _ if count > 1 => (format!("{count} changes selected"), muted),
             _ if count == 1 => ("1 change selected".into(), muted),
             _ if view == View::Backups => ("Choose which settings to restore.".into(), muted),
-            _ if home => (format!("{} settings available on this PC", page.counts.available), muted),
+            _ if home => (format!("{} settings available on this PC", page.selection.counts.available), muted),
             _ => ("Original values are saved before each change.".into(), muted),
         };
         Self { action, message, color }
@@ -94,8 +94,8 @@ impl Page {
     pub(super) fn footer(&mut self, ui: &mut Ui, rect: Rect, slot: usize, view: View, searching: bool, active: bool) {
         // Only rebuild edits when the selection changes. The displayed footer
         // can outlive the batch while the worker starts saving it.
-        if self.counts.selected > 0 && self.prepared.is_none() && self.receiver.is_none() {
-            self.prepared = Some(Batch::prepare(&self.rows));
+        if self.selection.counts.selected > 0 && self.selection.prepared.is_none() && self.receiver.is_none() {
+            self.selection.prepared = Some(Batch::prepare(&self.selection.rows));
         }
         let next = Footer::new(self, view, searching);
         let action = next.action;
@@ -115,14 +115,14 @@ impl Page {
         }
         match command {
             Some(Command::Clear) => {
-                for row in &mut self.rows {
+                for row in &mut self.selection.rows {
                     row.selected = None;
                 }
-                self.selection_changed();
+                self.selection.selection_changed();
                 self.notice = None;
             }
             Some(Command::Apply) => {
-                if let Some(Ok(batch)) = self.prepared.take() {
+                if let Some(Ok(batch)) = self.selection.prepared.take() {
                     self.start(super::Job::Apply(batch));
                 }
             }
