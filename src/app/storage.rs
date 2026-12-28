@@ -1,11 +1,12 @@
-use super::LaunchOptions;
+use super::{explorer, LaunchOptions};
 use crate::bar::StorageBarState;
 use crate::model::{
     format_count, format_gb, Category, CleanGroup, ClearSelection, DiskSnapshot, WorkerEvent,
     CLEAR_CACHE_THRESHOLD,
 };
 use crate::scanner::{
-    is_process_elevated, list_fixed_drives, relaunch_as_admin, spawn_clear_selected, spawn_scan,
+    is_process_elevated, list_fixed_drives, normalize_key, relaunch_as_admin, spawn_clear_selected,
+    spawn_scan,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -442,10 +443,91 @@ impl Storage {
     pub fn clearing_bar_cat(&self) -> Option<Category> {
         self.bar.dissolving_category().or(self.clearing_active_cat)
     }
+
+    /// Sync a manual deletion performed inside Storage Explorer onto the main
+    /// snapshot and prime the LED matrix dissolve animation for return.
+    pub fn apply_explorer_cleanup(&mut self, cleanup: explorer::ExplorerCleanup) {
+        let removed_total = cleanup.bytes_freed.saturating_add(cleanup.bytes_recycled);
+        if removed_total == 0 {
+            return;
+        }
+        let cat = cleanup.category.unwrap_or(Category::Documents);
+        if self.clearing.is_none() {
+            let initial: [u64; 9] = std::array::from_fn(|i| self.snapshot.categories[i].bytes);
+            self.clearing_initial_cats = initial;
+            self.clearing_initial_used = self.snapshot.used_bytes;
+            self.reported_freed = 0;
+            self.bar.begin_cleanup(initial);
+        }
+        let cat_stats = &mut self.snapshot.categories[cat.index()];
+        cat_stats.bytes = cat_stats.bytes.saturating_sub(removed_total);
+        if cleanup.bytes_freed > 0 {
+            self.snapshot.used_bytes = self.snapshot.used_bytes.saturating_sub(cleanup.bytes_freed);
+            self.snapshot.free_bytes = self.snapshot.free_bytes.saturating_add(cleanup.bytes_freed);
+            self.reported_freed = self.reported_freed.saturating_add(cleanup.bytes_freed);
+        }
+        if cleanup.bytes_recycled > 0 {
+            let trash = &mut self.snapshot.categories[Category::Trash.index()];
+            trash.bytes = trash.bytes.saturating_add(cleanup.bytes_recycled);
+            self.trash_protected = true;
+        }
+
+        let deleted_keys: Vec<String> = cleanup
+            .deleted_paths
+            .iter()
+            .map(|p| normalize_key(p))
+            .collect();
+        let is_covered = |key: &str| {
+            deleted_keys.iter().any(|del| {
+                key == del
+                    || (key.len() > del.len()
+                        && key.as_bytes()[del.len()] == b'\\'
+                        && key.starts_with(del.as_str()))
+            })
+        };
+        for roots in &mut self.snapshot.category_roots {
+            roots.retain_mut(|root| {
+                let rk = normalize_key(&root.path);
+                if is_covered(&rk) {
+                    return false;
+                }
+                let contains_deleted = deleted_keys.iter().any(|del| {
+                    del.len() > rk.len()
+                        && del.as_bytes()[rk.len()] == b'\\'
+                        && del.starts_with(rk.as_str())
+                });
+                if contains_deleted {
+                    root.bytes = root.bytes.saturating_sub(removed_total);
+                }
+                root.bytes > 0
+            });
+        }
+        self.snapshot.retain_targets(|_, item| {
+            !item
+                .target
+                .path()
+                .is_some_and(|p| is_covered(&normalize_key(p)))
+        });
+
+        self.clearing = Some("Clearing selected items");
+        self.clearing_active_cat = Some(cat);
+        self.last_cleanup = Some(CleanupResult::new(
+            self.reported_freed,
+            cleanup.bytes_recycled,
+            0,
+            false,
+            false,
+        ));
+    }
 }
 
 impl Storage {
-    pub fn animate(&mut self, dt: f32, tabs: super::motion::CategoryFrame) -> (f64, bool) {
+    pub fn animate(
+        &mut self,
+        dt: f32,
+        tabs: super::motion::CategoryFrame,
+        pause_cleanup: bool,
+    ) -> (f64, bool) {
         let mut ui_animating = false;
         if self.is_scanning {
             self.rescan_spin_vel = 5.8;
@@ -460,7 +542,7 @@ impl Storage {
         }
 
         let target_bytes = self.current_target_bytes();
-        if self.clearing.is_some() {
+        if self.clearing.is_some() && !pause_cleanup {
             self.bar
                 .animate_cleanup(&target_bytes, self.snapshot.total_bytes, dt);
             if self.last_cleanup.is_some() && self.bar.dissolving_category().is_none() {
@@ -498,8 +580,13 @@ impl Storage {
         } else {
             self.display_free_f = target_free;
         }
+        let bar_target = if self.clearing.is_some() && pause_cleanup {
+            self.clearing_initial_cats
+        } else {
+            target_bytes
+        };
         let bar_animating = self.bar.step_animations(
-            &target_bytes,
+            &bar_target,
             tabs.highlight,
             tabs.zoom,
             self.is_scanning,

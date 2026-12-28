@@ -41,6 +41,21 @@ pub(super) fn classify_extension_bytes(ext_lower: &[u8]) -> Category {
     }
 }
 
+pub(crate) fn classify_path_category(path: &std::path::Path) -> Category {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return Category::Documents;
+    };
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return Category::Documents;
+    }
+    let mut lower = [0u8; 16];
+    for (i, &b) in bytes.iter().enumerate() {
+        lower[i] = b.to_ascii_lowercase();
+    }
+    classify_extension_bytes(&lower[..bytes.len()])
+}
+
 #[cfg(test)]
 pub fn classify_extension(ext: &str) -> Category {
     let bytes = ext.as_bytes();

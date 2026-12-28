@@ -64,6 +64,14 @@ pub fn is_reparse_or_cloud_only(attrs: u32) -> bool {
         != 0
 }
 
+/// True only for name-surrogate reparse points (NTFS junctions, symlinks, mount
+/// points). Cloud-sync (OneDrive) and WOF/Dedup compressed entries clear bit 29.
+pub(crate) fn is_directory_link(attrs: u32, reparse_tag: u32) -> bool {
+    const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && (reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE) != 0
+}
+
 #[inline]
 pub(super) fn is_auth_or_session_segment_bytes(seg_lower: &[u8]) -> bool {
     matches!(
@@ -202,7 +210,7 @@ pub fn list_fixed_drives() -> Vec<String> {
     drives.into_iter().map(|(_, r)| r).collect()
 }
 
-pub(super) fn query_recycle_bin(root: &str) -> Option<(u64, u64)> {
+pub(crate) fn query_recycle_bin(root: &str) -> Option<(u64, u64)> {
     let wide = to_wide_null(root);
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
@@ -246,7 +254,7 @@ pub(super) fn temp_cutoff(root: &Path) -> Option<u64> {
         .then(|| filetime_now().saturating_sub(TEMP_KEEP_TICKS))
 }
 
-pub(super) fn last_written(data: &WIN32_FIND_DATAW) -> u64 {
+pub(crate) fn last_written(data: &WIN32_FIND_DATAW) -> u64 {
     ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64
 }
 
@@ -302,12 +310,13 @@ pub fn is_path_admin_protected(path: &Path) -> bool {
         || lower.ends_with("\\memory.dmp")
 }
 
-#[cfg(test)]
-pub fn parse_recycle_i_file(data: &[u8]) -> Option<String> {
+pub(crate) fn parse_recycle_metadata(data: &[u8]) -> Option<(String, u64, u64)> {
     if data.len() < 28 {
         return None;
     }
     let version = u64::from_le_bytes(data[0..8].try_into().ok()?);
+    let orig_size = u64::from_le_bytes(data[8..16].try_into().ok()?);
+    let deleted_ft = u64::from_le_bytes(data[16..24].try_into().ok()?);
     let path_offset = match version {
         1 => 24,
         2 => {
@@ -326,14 +335,19 @@ pub fn parse_recycle_i_file(data: &[u8]) -> Option<String> {
     if u16_slice.is_empty() {
         return None;
     }
-    let full = String::from_utf16_lossy(&u16_slice);
+    Some((String::from_utf16_lossy(&u16_slice), orig_size, deleted_ft))
+}
+
+#[cfg(test)]
+pub fn parse_recycle_i_file(data: &[u8]) -> Option<String> {
+    let (full, _, _) = parse_recycle_metadata(data)?;
     full.rsplit(['\\', '/'])
         .find(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or(Some(full))
 }
 
-pub(super) fn normalize_key(path: &Path) -> String {
+pub(crate) fn normalize_key(path: &Path) -> String {
     let mut out = String::new();
     normalize_str_key_into(&path.to_string_lossy(), &mut out);
     out
@@ -409,7 +423,7 @@ pub(super) fn build_extended_dir_prefix(dir: &str, buf: &mut Vec<u16>) -> usize 
     buf.len()
 }
 
-pub(super) fn build_extended_file_path(path: &str, buf: &mut Vec<u16>) {
+pub(crate) fn build_extended_file_path(path: &str, buf: &mut Vec<u16>) {
     build_extended_path(path, buf);
     buf.push(0);
 }
@@ -420,19 +434,19 @@ pub fn build_extended_search_pattern(dir: &str, buf: &mut Vec<u16>) {
     buf.extend_from_slice(&[b'*' as u16, 0]);
 }
 
-pub(super) fn entry_name(data: &WIN32_FIND_DATAW) -> &[u16] {
+pub(crate) fn entry_name(data: &WIN32_FIND_DATAW) -> &[u16] {
     let name = &data.cFileName;
     &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]
 }
 
-pub(super) fn is_dot_entry(name: &[u16]) -> bool {
+pub(crate) fn is_dot_entry(name: &[u16]) -> bool {
     const DOT: u16 = b'.' as u16;
     matches!(name, [DOT] | [DOT, DOT])
 }
 
 // A lossy conversion could redirect an operation to a different sibling
 // whose name actually contains the replacement character.
-pub(super) fn set_child_name(path: &mut String, prefix_len: usize, name: &[u16]) -> bool {
+pub(crate) fn set_child_name(path: &mut String, prefix_len: usize, name: &[u16]) -> bool {
     path.truncate(prefix_len);
     for decoded in char::decode_utf16(name.iter().copied()) {
         let Ok(ch) = decoded else {
@@ -443,13 +457,13 @@ pub(super) fn set_child_name(path: &mut String, prefix_len: usize, name: &[u16])
     true
 }
 
-pub(super) fn file_size(data: &WIN32_FIND_DATAW) -> u64 {
+pub(crate) fn file_size(data: &WIN32_FIND_DATAW) -> u64 {
     ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64
 }
 
 /// Both discovery and accounting use the same Win32 metadata and path rules.
 /// A partial directory can contribute to the current scan, but is never cached.
-pub(super) fn visit_entries(
+pub(crate) fn visit_entries(
     pattern: &[u16],
     cancel: &AtomicBool,
     mut visit: impl FnMut(&WIN32_FIND_DATAW),

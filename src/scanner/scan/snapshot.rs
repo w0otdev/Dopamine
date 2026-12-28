@@ -31,17 +31,26 @@ pub(super) fn finish(
         ..Default::default()
     });
 
+    let mut raw_roots: [Vec<(PathBuf, String, u64, bool)>; 9] = std::array::from_fn(|_| Vec::new());
     for worker in &outputs {
         for &idx in &worker.app_buckets {
             top_buckets[idx].cat = Category::Apps;
         }
     }
     for (i, bucket) in top_buckets.into_iter().enumerate() {
-        let bytes = outputs
-            .iter()
-            .map(|worker| worker.top_bytes[i])
-            .fold(0, u64::saturating_add);
-        categories[bucket.cat.index()].record_top_folder(bucket.label, bytes);
+        let mut totals = [0u64; 9];
+        for worker in &outputs {
+            for c in 0..9 {
+                totals[c] = totals[c].saturating_add(worker.top_bytes[i][c]);
+            }
+        }
+        categories[bucket.cat.index()]
+            .record_top_folder(bucket.label.clone(), totals[bucket.cat.index()]);
+        for (c, &bytes) in totals.iter().enumerate() {
+            if bytes > 0 {
+                raw_roots[c].push((bucket.path.clone(), bucket.label.clone(), bytes, true));
+            }
+        }
     }
     for (app_name, b) in squirrel_tops {
         if b > 0 {
@@ -79,6 +88,17 @@ pub(super) fn finish(
         }
     }
 
+    for item in squirrel_items.iter().chain(deep_items.iter()) {
+        if let Some(p) = item.target.path() {
+            if item.bytes > 0 {
+                let label = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                raw_roots[item.category.index()].push((p.to_path_buf(), label, item.bytes, false));
+            }
+        }
+    }
     clean_items.extend(squirrel_items);
     clean_items.extend(deep_items);
     for (i, cb) in shared.clean_buckets.iter().enumerate() {
@@ -118,6 +138,12 @@ pub(super) fn finish(
         for db in worker.builds {
             let b = db.bytes.load(Ordering::Relaxed);
             if b > 0 && !contains_auth_or_session_path(&db.path) {
+                raw_roots[db.category.index()].push((
+                    db.path.clone(),
+                    db.label.clone(),
+                    b,
+                    true,
+                ));
                 categories[db.category.index()].record_top_folder(db.label, b);
                 clean_items.push(CleanItem {
                     id: format!("build:{}", normalize_key(&db.path)),
@@ -179,6 +205,60 @@ pub(super) fn finish(
         });
     }
 
+    if is_os_drive {
+        let sys_idx = Category::SystemData.index();
+        for sys_file in ["pagefile.sys", "hiberfil.sys", "swapfile.sys"] {
+            let p = PathBuf::from(format!("{drive_root}{sys_file}"));
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.len() > 0 {
+                    raw_roots[sys_idx].push((p, sys_file.to_string(), meta.len(), false));
+                }
+            }
+        }
+        let other_sys: u64 = raw_roots[sys_idx]
+            .iter()
+            .fold(0u64, |acc, (_, _, b, _)| acc.saturating_add(*b));
+        let win_bytes = categories[sys_idx].bytes.saturating_sub(other_sys);
+        let windows = crate::tweaks::windows_dir();
+        if win_bytes > 0 && windows.is_dir() {
+            raw_roots[sys_idx].push((windows, "Windows".to_string(), win_bytes, true));
+        }
+    }
+
+    let category_roots: [Vec<CategoryRoot>; 9] = std::array::from_fn(|c| {
+        let mut items: Vec<(String, PathBuf, String, u64, bool)> = raw_roots[c]
+            .drain(..)
+            .map(|(path, label, bytes, is_dir)| (normalize_key(&path), path, label, bytes, is_dir))
+            .collect();
+        items.sort_unstable_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let mut merged: Vec<(String, CategoryRoot)> = Vec::new();
+        for (key, path, label, bytes, is_dir) in items {
+            if let Some((_, existing)) = merged.iter_mut().find(|(parent_key, existing)| {
+                *parent_key == key
+                    || (existing.is_dir
+                        && key.len() > parent_key.len()
+                        && key.as_bytes()[parent_key.len()] == b'\\'
+                        && key.starts_with(parent_key.as_str()))
+            }) {
+                existing.bytes = existing.bytes.saturating_add(bytes);
+            } else {
+                merged.push((
+                    key,
+                    CategoryRoot {
+                        label,
+                        path,
+                        bytes,
+                        cleanable_bytes: 0,
+                        is_dir,
+                    },
+                ));
+            }
+        }
+        let mut out: Vec<CategoryRoot> = merged.into_iter().map(|(_, root)| root).collect();
+        out.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
+        out
+    });
+
     clean_items.shrink_to_fit();
     let mut snapshot = DiskSnapshot {
         drive_root,
@@ -186,6 +266,7 @@ pub(super) fn finish(
         used_bytes: final_used,
         free_bytes: final_free,
         categories,
+        category_roots,
         clean_items,
         ..Default::default()
     };

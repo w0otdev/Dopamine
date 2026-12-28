@@ -53,7 +53,11 @@ impl Roots {
                     .unwrap_or_else(|| s.to_owned())
             });
             let idx = top_buckets.len();
-            top_buckets.push(TopBucket { cat, label });
+            top_buckets.push(TopBucket {
+                cat,
+                label,
+                path: path.clone(),
+            });
             Some(idx)
         } else {
             None
@@ -116,11 +120,17 @@ impl Roots {
                         };
                         let label = if raw_name.eq_ignore_ascii_case("imput") {
                             "Helium".to_string()
+                        } else if raw_name.eq_ignore_ascii_case("brave-browser") {
+                            "Brave".to_string()
                         } else {
                             raw_name
                         };
                         let idx = top_buckets.len();
-                        top_buckets.push(TopBucket { cat, label });
+                        top_buckets.push(TopBucket {
+                            cat,
+                            label,
+                            path: p,
+                        });
                         initial_tasks.push(DirTask {
                             path: sub_s.into_boxed_str(),
                             dynamic_clean_bytes: None,
@@ -226,8 +236,14 @@ impl Roots {
             Some("AppData\\Windows".to_string()),
             None,
         );
-        // Fan out Local\Microsoft so Edge goes to SocialBrowser while remaining goes to Apps
+        // Fan out vendor wrapper directories so Chrome, Edge, Firefox, Brave, and Helium
+        // appear as their own folders and unrelated siblings stay in Apps.
         self.fan_out_subdirs(&local_appdata.join("Microsoft"), true);
+        for base in [local_appdata, appdata] {
+            for vendor in ["Google", "Mozilla", "BraveSoftware", "imput"] {
+                self.fan_out_subdirs(&base.join(vendor), true);
+            }
+        }
 
         let locallow = user_profile.join("AppData").join("LocalLow");
         for ad_root in [local_appdata, appdata, locallow.as_path()] {

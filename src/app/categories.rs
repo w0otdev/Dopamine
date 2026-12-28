@@ -1,6 +1,6 @@
 use super::{
-    apps, bold_font, category_input, category_rect, matrix_rect, motion, paint_immutable_badge,
-    reg_font, DopamineApp, SECONDARY_LABEL, SELECTED_INK,
+    bold_font, category_input, category_rect, explorer, matrix_rect, motion,
+    paint_immutable_badge, reg_font, DopamineApp, SECONDARY_LABEL, SELECTED_INK,
 };
 use crate::icons::{category_color, draw_category_icon, draw_category_icon_tinted};
 use crate::model::{format_gb, Category};
@@ -39,18 +39,9 @@ impl DopamineApp {
         );
         self.storage.hovered_legend = hovered;
         if let Some(category) = clicked {
-            if category == Category::Apps {
-                self.storage.hovered_bar = None;
-                self.storage.hovered_legend = None;
-                self.storage.pinned_cat = None;
-                self.apps_page = Some(apps::Page::new(&self.storage.selected_drive, ctx));
-                self.page_slide.position(ctx, time, 1);
-            } else {
-                self.storage.pinned_cat =
-                    (self.storage.pinned_cat != Some(category)).then_some(category);
-            }
+            self.open_explorer(explorer::Scope::Category(category), ctx, time);
         }
-        let can_switch = can_switch && self.apps_page.is_none();
+        let can_switch = can_switch && self.apps_page.is_none() && self.explorer_page.is_none();
         let hovered = self.storage.hovered_category();
         if self
             .category_tabs

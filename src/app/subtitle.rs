@@ -1,6 +1,6 @@
 use super::{
-    bold_font, clean_button, motion, paint_immutable_badge, paint_line, reg_font, DopamineApp,
-    CARD_BG, PAD_X, SECONDARY_LABEL, SYSTEM_BLUE, SYSTEM_GREEN,
+    bold_font, clean_button, explorer, motion, paint_immutable_badge, paint_line, reg_font,
+    DopamineApp, CARD_BG, PAD_X, SECONDARY_LABEL, SYSTEM_BLUE, SYSTEM_GREEN,
 };
 use crate::icons::{draw_category_icon, draw_check_icon, draw_open_arrow_icon};
 use crate::model::{format_gb, Category};
@@ -124,6 +124,7 @@ impl DopamineApp {
         let end = card.right_top() + vec2(-PAD_X, 64.0);
         let right = end.x - self.release.show(ui, end, time, active);
         let painter = ui.painter();
+        let mut launch_explorer = false;
 
         for (slot, (kind, t)) in layers.into_iter().enumerate() {
             let detail = &mut self.subtitle.details[slot];
@@ -217,6 +218,12 @@ impl DopamineApp {
                     );
                 }
                 Kind::Result(_) | Kind::Available => {
+                    let cy = origin.y + 7.5;
+                    let enabled = active && kind == next && t > 0.9;
+                    if open_explore(ui, pos2(right, cy), alpha, enabled) {
+                        launch_explorer = true;
+                    }
+                    let text_right = right - 78.0;
                     let available = format!(
                         "{} available",
                         format_gb(self.storage.display_free_f.round().max(0.0) as u64)
@@ -238,7 +245,7 @@ impl DopamineApp {
                             detail,
                             bold_font(12.5),
                             white,
-                            right - x - 142.0,
+                            (text_right - x - 142.0).max(40.0),
                         );
                         if kind == next && clipped {
                             ui.interact(rect, ui.id().with("cleanup_result"), Sense::hover())
@@ -256,7 +263,71 @@ impl DopamineApp {
                 }
             }
         }
+        if launch_explorer {
+            self.open_explorer(explorer::Scope::Drives, ui.ctx(), time);
+        }
     }
+}
+
+fn open_explore(ui: &Ui, right: Pos2, alpha: f32, enabled: bool) -> bool {
+    let bounds = Rect::from_center_size(right - vec2(36.0, 0.0), vec2(72.0, 22.0));
+    let id = ui.id().with("open_explorer_btn");
+    let response = ui.interact(
+        bounds,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Explore storage")
+    });
+    let focus = enabled && response.has_focus();
+    let hover = motion::control(
+        ui.ctx(),
+        id.with("hover"),
+        enabled && (response.hovered() || focus),
+    );
+    let press = motion::control(
+        ui.ctx(),
+        id.with("press"),
+        enabled && response.is_pointer_button_down_on(),
+    );
+    clean_button::paint_glass_pill(
+        ui,
+        bounds,
+        Color32::from_rgb(0x23, 0x23, 0x26)
+            .lerp_to_gamma(Color32::from_rgb(0x2D, 0x2D, 0x32), hover),
+        0.78,
+        Color32::from_white_alpha((145.0 + 50.0 * hover) as u8),
+        hover,
+        press,
+        if focus {
+            SYSTEM_BLUE
+        } else {
+            Color32::TRANSPARENT
+        },
+        CARD_BG,
+        alpha,
+    );
+    let color = SECONDARY_LABEL
+        .lerp_to_gamma(Color32::WHITE, hover)
+        .gamma_multiply(alpha);
+    ui.painter().text(
+        bounds.left_center() + vec2(9.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Explore",
+        bold_font(11.0),
+        color,
+    );
+    draw_open_arrow_icon(ui.painter(), right - vec2(11.0, 0.0), 9.5, color);
+    enabled
+        && response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Browse drives, folders, and files")
+            .clicked()
 }
 
 fn open_trash(ui: &Ui, right: Pos2, alpha: f32, enabled: bool) {

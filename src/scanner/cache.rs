@@ -652,11 +652,17 @@ pub(super) fn is_social_or_browser_app_dirname(name_lower: &str) -> bool {
     matches!(
         name_lower,
         "google"
+            | "chrome"
             | "imput"
+            | "helium"
             | "mozilla"
+            | "firefox"
             | "bravesoftware"
+            | "brave-browser"
             | "opera software"
             | "vivaldi"
+            | "waterfox"
+            | "floorp"
             | "zalopc"
             | "zalodata"
             | "zalo"
@@ -665,6 +671,8 @@ pub(super) fn is_social_or_browser_app_dirname(name_lower: &str) -> bool {
             | "telegram desktop"
             | "ayugram"
             | "whatsapp"
+            | "messenger"
+            | "teams"
             | "slack"
             | "coccoc"
             | "arc"
@@ -735,9 +743,27 @@ pub(super) fn cache_display_label(path: &Path, local_appdata: &Path, appdata: &P
     {
         for base in [local_appdata, appdata] {
             if let Ok(rel) = path.strip_prefix(base) {
-                if let Some(first) = rel.components().next() {
+                let mut comps = rel.components();
+                if let Some(first) = comps.next() {
                     let app_name = first.as_os_str().to_string_lossy().into_owned();
                     if !app_name.is_empty() {
+                        let first_lower = app_name.to_ascii_lowercase();
+                        if matches!(
+                            first_lower.as_str(),
+                            "google" | "mozilla" | "bravesoftware" | "microsoft" | "imput"
+                        ) {
+                            if let Some(second) = comps.next() {
+                                let sub = second.as_os_str().to_string_lossy().into_owned();
+                                let sub_lower = sub.to_ascii_lowercase();
+                                if !sub.is_empty() && !is_universal_cache_dirname(&sub_lower) {
+                                    return if sub_lower == "brave-browser" {
+                                        "Brave".to_string()
+                                    } else {
+                                        sub
+                                    };
+                                }
+                            }
+                        }
                         return if app_name.eq_ignore_ascii_case("imput") {
                             "Helium".to_string()
                         } else {

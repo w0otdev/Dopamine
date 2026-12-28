@@ -2,6 +2,7 @@ mod apps;
 mod categories;
 mod clean_button;
 mod dropdown;
+mod explorer;
 mod footer;
 mod header;
 mod launch;
@@ -237,6 +238,7 @@ pub struct DopamineApp {
     legal_page: sheet::Sheet<legal::Page>,
     tweak_page: Option<tweak_pc::Page>,
     apps_page: Option<apps::Page>,
+    explorer_page: Option<explorer::Page>,
     devices: crate::tweaks::DeviceCache,
     last_frame: Instant,
 }
@@ -266,6 +268,7 @@ impl DopamineApp {
             legal_page: sheet::Sheet::default(),
             tweak_page: tweaks.map(|pending| tweak_pc::Page::new(pending, devices.clone(), ctx)),
             apps_page: None,
+            explorer_page: None,
             devices,
             last_frame: Instant::now(),
         }
@@ -275,6 +278,21 @@ impl DopamineApp {
         if !self.detail_open() {
             self.storage.start_clear(self.hwnd, selection);
         }
+    }
+
+    fn open_explorer(&mut self, scope: explorer::Scope, ctx: &egui::Context, time: f64) {
+        self.storage.hovered_bar = None;
+        self.storage.hovered_legend = None;
+        self.storage.pinned_cat = None;
+        self.apps_page = None;
+        self.tweak_page = None;
+        self.explorer_page = Some(explorer::Page::new(
+            scope,
+            &self.storage.drives,
+            &self.storage.snapshot,
+            ctx,
+        ));
+        self.page_slide.position(ctx, time, 1);
     }
 }
 
@@ -318,6 +336,16 @@ impl eframe::App for DopamineApp {
         if self.apps_page.as_mut().is_some_and(|page| page.poll(ctx)) {
             self.storage.start_rescan();
         }
+        if let Some(page) = &mut self.explorer_page {
+            page.poll(ctx, &self.storage.snapshot);
+            if let Some(cleanup) = page.take_cleanup() {
+                self.storage.apply_explorer_cleanup(cleanup);
+            }
+            if page.take_open_apps() {
+                self.explorer_page = None;
+                self.apps_page = Some(apps::Page::new(&self.storage.selected_drive, ctx));
+            }
+        }
         let busy = self.storage.clearing.is_some() || self.page_writing();
         if busy && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -326,12 +354,20 @@ impl eframe::App for DopamineApp {
             || self.review.visible()
             || self.apps_page.as_ref().is_some_and(apps::Page::modal)
             || self
+                .explorer_page
+                .as_ref()
+                .is_some_and(explorer::Page::modal)
+            || self
                 .tweak_page
                 .as_ref()
                 .is_some_and(tweak_pc::Page::options_visible);
         if !sheet_visible && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());
+            } else if let Some(page) = &mut self.explorer_page {
+                if page.back(ctx) {
+                    self.page_slide.position(ctx, time, 0);
+                }
             } else if let Some(page) = &mut self.apps_page {
                 if page.back() {
                     self.page_slide.position(ctx, time, 0);
@@ -358,9 +394,11 @@ impl eframe::App for DopamineApp {
         if self.page_slide.returning() && page_t == 0.0 {
             self.tweak_page = None;
             self.apps_page = None;
+            self.explorer_page = None;
         }
         let tabs = self.category_tabs.sample(ctx, time);
-        let (freed, animating) = self.storage.animate(dt, tabs);
+        let pause_cleanup = self.detail_open() && !self.page_slide.returning();
+        let (freed, animating) = self.storage.animate(dt, tabs, pause_cleanup);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -463,6 +501,9 @@ impl eframe::App for DopamineApp {
         if let Some(page) = &mut self.apps_page {
             page.show_sheet(ctx);
         }
+        if let Some(page) = &mut self.explorer_page {
+            page.show_sheet(ctx);
+        }
         self.legal_page
             .show(ctx, egui::Id::new("legal"), legal::Page::show, |_| ());
         if let Some(selection) = self.review.show(
@@ -498,7 +539,7 @@ impl eframe::App for DopamineApp {
 
 impl DopamineApp {
     fn detail_open(&self) -> bool {
-        self.tweak_page.is_some() || self.apps_page.is_some()
+        self.tweak_page.is_some() || self.apps_page.is_some() || self.explorer_page.is_some()
     }
 
     fn page_writing(&self) -> bool {
@@ -506,6 +547,10 @@ impl DopamineApp {
             .as_ref()
             .is_some_and(tweak_pc::Page::writing)
             || self.apps_page.as_ref().is_some_and(apps::Page::writing)
+            || self
+                .explorer_page
+                .as_ref()
+                .is_some_and(explorer::Page::writing)
     }
 
     fn show_page(&mut self, ui: &mut egui::Ui, card: Rect, footer: Rect, t: f32, time: f64) {
@@ -528,7 +573,9 @@ impl DopamineApp {
             painter.rect_filled(body_rect, 0, body);
             painter.rect_filled(footer.shrink2(vec2(16.0, 2.0)), 0, bottom);
         }
-        let id = if self.apps_page.is_some() {
+        let id = if self.explorer_page.is_some() {
+            "explorer_page"
+        } else if self.apps_page.is_some() {
             "apps_page"
         } else {
             "tweak_page"
@@ -539,7 +586,9 @@ impl DopamineApp {
         layer.multiply_opacity(t * t);
         let card = card.translate(offset);
         let footer = footer.translate(offset);
-        let back = if let Some(page) = &mut self.apps_page {
+        let back = if let Some(page) = &mut self.explorer_page {
+            page.show(&mut layer, card, footer, interactive)
+        } else if let Some(page) = &mut self.apps_page {
             page.show(&mut layer, card, footer, interactive)
         } else {
             self.tweak_page

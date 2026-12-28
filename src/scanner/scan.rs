@@ -19,7 +19,9 @@ use super::paths::{
 };
 use super::queue::WorkQueue;
 use super::{browser, queue};
-use crate::model::{Category, CategoryStats, CleanItem, CleanTarget, DiskSnapshot, WorkerEvent};
+use crate::model::{
+    Category, CategoryRoot, CategoryStats, CleanItem, CleanTarget, DiskSnapshot, WorkerEvent,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self};
 use std::num::{NonZeroU16, NonZeroU32};
@@ -161,6 +163,7 @@ impl DirTask {
 struct TopBucket {
     cat: Category,
     label: String,
+    path: PathBuf,
 }
 
 struct CleanBucket {
@@ -195,7 +198,7 @@ struct ScanShared {
 #[derive(Default)]
 struct ScanOutput {
     file_counts: [u64; 9],
-    top_bytes: Vec<u64>,
+    top_bytes: Vec<[u64; 9]>,
     clean_bytes: Vec<u64>,
     app_buckets: Vec<usize>,
     duplicates: Vec<Candidate>,
@@ -217,7 +220,7 @@ impl Scratch {
             child_path: String::with_capacity(512),
             key: String::with_capacity(512),
             output: ScanOutput {
-                top_bytes: vec![0; top_count],
+                top_bytes: vec![[0; 9]; top_count],
                 clean_bytes: vec![0; clean_count],
                 ..Default::default()
             },
@@ -426,9 +429,11 @@ fn scan_single_dir(
             shared.cat_bytes[i].fetch_add(local_bytes[i], Ordering::Relaxed);
         }
     }
-    if let (Some(bucket_idx), Some(cat)) = (task.top_bucket_idx(), task.bucket_cat) {
-        let total = &mut scratch.output.top_bytes[bucket_idx];
-        *total = total.saturating_add(local_bytes[cat.index()]);
+    if let Some(bucket_idx) = task.top_bucket_idx() {
+        let totals = &mut scratch.output.top_bytes[bucket_idx];
+        for i in 0..9 {
+            totals[i] = totals[i].saturating_add(local_bytes[i]);
+        }
     }
 
     // Cache and build targets own all bytes below their root. The UI totals

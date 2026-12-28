@@ -1,3 +1,4 @@
+use super::registry::Scope;
 use super::{files, leftovers, local_path, registered, store, App, Leftover, Source};
 use crate::tweaks::{debloat, ChangeGuard};
 use std::{io, path::Path, thread, time::Duration};
@@ -143,13 +144,28 @@ impl Launch {
         }
     }
 
-    fn run(&self) -> io::Result<u32> {
-        let system = crate::tweaks::system_dir();
+    fn should_run_elevated(&self, scope: Scope) -> bool {
         match self {
-            Self::Msi(code) => process::launch(
-                &system.join("msiexec.exe"),
-                &format!("/x {code} /norestart"),
-            ),
+            Self::Msi(_) => true,
+            Self::Vendor { exe, .. } => {
+                scope != Scope::User || crate::scanner::is_path_admin_protected(Path::new(exe))
+            }
+        }
+    }
+
+    fn run(&self, scope: Scope) -> io::Result<u32> {
+        let system = crate::tweaks::system_dir();
+        let elevated = self.should_run_elevated(scope);
+        match self {
+            Self::Msi(code) => {
+                let msi = system.join("msiexec.exe");
+                let args = format!("/x {code} /norestart");
+                if elevated {
+                    process::launch_elevated(&msi, &args)
+                } else {
+                    process::launch(&msi, &args)
+                }
+            }
             Self::Vendor { exe, args } => {
                 let path = Path::new(exe);
                 if !files::regular_local(path, false) || super::within(path, system) {
@@ -157,7 +173,11 @@ impl Launch {
                         "The registered uninstaller is missing or unsafe to open.",
                     ));
                 }
-                process::launch(path, args)
+                if elevated {
+                    process::launch_elevated(path, args)
+                } else {
+                    process::launch(path, args)
+                }
             }
         }
     }
@@ -217,7 +237,7 @@ pub(crate) fn uninstall(app: &App) -> io::Result<Outcome> {
             let launch = launch
                 .as_ref()
                 .ok_or_else(|| io::Error::other("Unsupported uninstaller."))?;
-            let code = launch.run()?;
+            let code = launch.run(*scope)?;
             if !verified_exit(
                 code,
                 || Ok(registered(*scope, key)?.is_some()),
@@ -329,5 +349,28 @@ mod tests {
         assert!(verified_exit(0, || Err(io::Error::other("denied")), || ()).is_err());
         let mut responses = [true, true, false].into_iter();
         assert!(verified_exit(0, || Ok(responses.next().unwrap()), || ()).unwrap());
+    }
+
+    #[test]
+    fn machine_msi_and_program_files_uninstallers_keep_admin_token() {
+        let msi = Launch::Msi(ID.into());
+        assert!(msi.should_run_elevated(Scope::User));
+        assert!(msi.should_run_elevated(Scope::Machine64));
+
+        let pf = Launch::Vendor {
+            exe: r"C:\Program Files\Acme\unins000.exe".into(),
+            args: String::new(),
+        };
+        assert!(pf.should_run_elevated(Scope::Machine64));
+        assert!(pf.should_run_elevated(Scope::Machine32));
+        assert!(pf.should_run_elevated(Scope::User));
+
+        let user_app = Launch::Vendor {
+            exe: r"C:\Users\alice\AppData\Local\Acme\Uninstall.exe".into(),
+            args: String::new(),
+        };
+        assert!(user_app.should_run_elevated(Scope::Machine64));
+        assert!(user_app.should_run_elevated(Scope::Machine32));
+        assert!(!user_app.should_run_elevated(Scope::User));
     }
 }

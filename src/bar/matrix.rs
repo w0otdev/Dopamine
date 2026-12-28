@@ -108,7 +108,7 @@ pub(super) fn dot_columns((start, end): (f32, f32)) -> std::ops::Range<usize> {
     (start.floor() as usize).min(BAR_COLS)..(end.ceil() as usize).min(BAR_COLS)
 }
 
-pub(super) struct Phosphor {
+pub(crate) struct Phosphor {
     pub backing: Color32,
     pub emitter: Color32,
     // Local samples of the number of lit cells per 4x4 tile, from top to bottom.
@@ -236,7 +236,7 @@ impl Phosphor {
 
     // All LEDs in this column use the same horizontal interpolation. Compute
     // the six density samples once, then interpolate vertically for each row.
-    pub fn column(&self, fraction: f32, width: f32) -> PhosphorColumn {
+    pub(super) fn column(&self, fraction: f32, width: f32) -> PhosphorColumn {
         let x = (fraction * 4.0 - 0.5).clamp(0.0, 3.0);
         let ix = (x as usize).min(2);
         let levels = self.density.map(|row| {

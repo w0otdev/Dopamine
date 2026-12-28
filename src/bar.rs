@@ -2,6 +2,8 @@ mod dust;
 mod glass;
 mod matrix;
 
+pub(crate) use matrix::Phosphor;
+
 use crate::glass_ui::color_to_linear_unpremul;
 use crate::model::Category;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Vec2};
@@ -485,7 +487,7 @@ fn lattice_hash(x: i32, y: i32, seed: u32) -> f32 {
     lattice_byte(x, y, seed) as f32 / 255.0
 }
 
-fn lattice_byte(x: i32, y: i32, seed: u32) -> u8 {
+pub(crate) fn lattice_byte(x: i32, y: i32, seed: u32) -> u8 {
     let h = (x as u32)
         .wrapping_mul(374761393)
         .wrapping_add((y as u32).wrapping_mul(668265263))
@@ -494,7 +496,7 @@ fn lattice_byte(x: i32, y: i32, seed: u32) -> u8 {
     mixed as u8
 }
 
-fn blend_white(c: Color32, amt: f32) -> Color32 {
+pub(crate) fn blend_white(c: Color32, amt: f32) -> Color32 {
     if amt <= 0.0 {
         return c;
     }

@@ -1,6 +1,6 @@
 use eframe::egui::Color32;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -259,6 +259,15 @@ impl CategoryStats {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryRoot {
+    pub label: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub cleanable_bytes: u64,
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum CleanTarget {
     CacheDir(PathBuf),
@@ -286,6 +295,23 @@ pub enum CleanTarget {
         subkey_name: String,
     },
     DismComponentCleanup,
+}
+
+impl CleanTarget {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::CacheDir(p)
+            | Self::BrowserCache(p)
+            | Self::BuildDir(p)
+            | Self::SingleFile(p)
+            | Self::Download { path: p, .. }
+            | Self::Duplicate { path: p, .. } => Some(p.as_path()),
+            Self::RecycleBin { .. }
+            | Self::RegistryValue { .. }
+            | Self::RegistrySubkey { .. }
+            | Self::DismComponentCleanup => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -408,6 +434,7 @@ pub struct DiskSnapshot {
     pub used_bytes: u64,
     pub free_bytes: u64,
     pub categories: [CategoryStats; 9],
+    pub category_roots: [Vec<CategoryRoot>; 9],
     pub clean_items: Vec<CleanItem>,
     pub browser_cache_bytes: u64,
     pub groups: Arc<BTreeMap<CleanGroup, GroupStats>>,
@@ -421,6 +448,7 @@ impl Default for DiskSnapshot {
             used_bytes: 0,
             free_bytes: 0,
             categories: std::array::from_fn(|_| CategoryStats::default()),
+            category_roots: std::array::from_fn(|_| Vec::new()),
             clean_items: Vec::new(),
             browser_cache_bytes: 0,
             groups: Arc::default(),
@@ -475,7 +503,29 @@ impl DiskSnapshot {
             });
         }
         self.groups = Arc::new(groups);
+        let clean_paths: Vec<(String, u64)> = self
+            .clean_items
+            .iter()
+            .filter_map(|item| Some((normalize_path_key(item.target.path()?), item.bytes)))
+            .collect();
+        for roots in &mut self.category_roots {
+            for root in roots {
+                let key = normalize_path_key(&root.path);
+                let prefix = format!("{key}\\");
+                root.cleanable_bytes = clean_paths
+                    .iter()
+                    .filter(|(p, _)| *p == key || p.starts_with(&prefix))
+                    .fold(0u64, |acc, (_, b)| acc.saturating_add(*b));
+            }
+        }
     }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug)]

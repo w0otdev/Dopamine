@@ -56,7 +56,7 @@ fn handle_resolves_to(handle: HANDLE, expected: &[u16]) -> bool {
 /// points, and only if the path was not redirected since it was listed. This keeps an
 /// elevated clean inside user-writable folders (Temp, caches) from being steered into
 /// system folders by a junction swap. `wide` is a NUL-terminated `\\?\` path.
-pub(super) fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
+pub(crate) fn delete_path_checked(wide: &[u16], clear_readonly: bool) -> bool {
     delete_verified(wide, clear_readonly, |_| true)
 }
 
@@ -65,12 +65,27 @@ pub(crate) fn delete_reviewed_path(
     path: &Path,
     matches: impl FnOnce(&fs::Metadata) -> bool,
 ) -> bool {
+    delete_reviewed_with_readonly(path, false, matches)
+}
+
+pub(crate) fn delete_reviewed_file_readonly(
+    path: &Path,
+    matches: impl FnOnce(&fs::Metadata) -> bool,
+) -> bool {
+    delete_reviewed_with_readonly(path, true, matches)
+}
+
+fn delete_reviewed_with_readonly(
+    path: &Path,
+    clear_readonly: bool,
+    matches: impl FnOnce(&fs::Metadata) -> bool,
+) -> bool {
     let Some(path) = path.to_str() else {
         return false;
     };
     let mut wide = Vec::new();
     build_extended_file_path(path, &mut wide);
-    delete_verified(&wide, false, |file| {
+    delete_verified(&wide, clear_readonly, |file| {
         file.metadata().is_ok_and(|meta| matches(&meta))
     })
 }
@@ -180,6 +195,10 @@ pub(super) fn recycle_download(path: &Path, bytes: u64, written: u64, user: &Pat
         return false;
     };
     meta.len() == bytes && meta.last_write_time() == written && recycle_file(path)
+}
+
+pub(crate) fn recycle_path(path: &Path) -> bool {
+    recycle_file(path)
 }
 
 fn recycle_file(path: &Path) -> bool {

@@ -86,7 +86,7 @@ impl Job {
             match checkpoint {
                 Ok(RestorePoint::Accepted) => {}
                 Ok(RestorePoint::Disabled) => {
-                    text.push_str("\nNo restore point created. Windows reported a disabled service.");
+                    text.push_str("\nNo restore point created. System Restore is disabled by policy or service.");
                     // Dopamine backs up individual settings, but cannot undo app removal.
                     if removing_apps {
                         *color = AMBER;

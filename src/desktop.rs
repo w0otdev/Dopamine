@@ -71,6 +71,43 @@ fn same_user(first: &OwnedHandle, second: &OwnedHandle) -> io::Result<bool> {
     })
 }
 
+fn format_sid_bytes(sid: *const u8) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    let rev = unsafe { *sid };
+    let sub_count = unsafe { *sid.add(1) } as usize;
+    if rev != 1 || sub_count > 15 {
+        return None;
+    }
+    let mut auth = 0u64;
+    for i in 0..6 {
+        auth = (auth << 8) | u64::from(unsafe { *sid.add(2 + i) });
+    }
+    use std::fmt::Write;
+    let mut out = format!("S-{rev}-{auth}");
+    for i in 0..sub_count {
+        let base = 8 + i * 4;
+        let sub = u32::from_le_bytes(unsafe {
+            [
+                *sid.add(base),
+                *sid.add(base + 1),
+                *sid.add(base + 2),
+                *sid.add(base + 3),
+            ]
+        });
+        let _ = write!(out, "-{sub}");
+    }
+    Some(out)
+}
+
+pub(crate) fn current_user_sid() -> Option<String> {
+    let own = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).ok()?;
+    let user = token_user(&own).ok()?;
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid.cast::<u8>() };
+    format_sid_bytes(sid)
+}
+
 /// UAC may have been approved with a different account's credentials.
 pub(crate) fn elevated_as_different_user() -> bool {
     let Ok(shell) = shell_token(TOKEN_QUERY) else {
@@ -120,6 +157,24 @@ fn validate_user(
     Ok(())
 }
 
+/// True when Explorer itself runs elevated for this same user and session
+/// (e.g. UAC disabled / EnableLUA = 0 or built-in Administrator account).
+pub(crate) fn shell_is_same_elevated_user() -> bool {
+    let Ok(own) = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY) else {
+        return false;
+    };
+    let Ok(shell) = shell_token(TOKEN_QUERY) else {
+        return false;
+    };
+    token_value(&shell, TokenType).is_ok_and(|t| t == TokenPrimary as u32)
+        && token_value(&shell, TokenElevation).is_ok_and(|e| e != 0)
+        && same_user(&own, &shell).unwrap_or(false)
+        && token_value(&shell, TokenSessionId)
+            .ok()
+            .zip(token_value(&own, TokenSessionId).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 /// Read the actual interactive user's primary token. A UAC linked token may
 /// only support identification and cannot reliably start a process (1346).
 pub(crate) fn standard_user_token() -> io::Result<OwnedHandle> {
@@ -159,5 +214,18 @@ mod tests {
         assert!(validate_user(true, true, true, true).is_err());
         assert!(validate_user(true, false, false, true).is_err());
         assert!(validate_user(true, false, true, false).is_err());
+    }
+
+    #[test]
+    fn formats_binary_sid_to_standard_sddl_string() {
+        let mut sid = vec![1u8, 5, 0, 0, 0, 0, 0, 5];
+        for sub in [21u32, 360_246_619, 4_022_275_580, 2_922_847_023, 1000] {
+            sid.extend_from_slice(&sub.to_le_bytes());
+        }
+        assert_eq!(
+            format_sid_bytes(sid.as_ptr()).as_deref(),
+            Some("S-1-5-21-360246619-4022275580-2922847023-1000")
+        );
+        assert!(format_sid_bytes(std::ptr::null()).is_none());
     }
 }

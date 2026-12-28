@@ -9,7 +9,9 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr::null;
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_IMPERSONATION_LEVEL, ERROR_DIRECTORY, ERROR_PRIVILEGE_NOT_HELD, WAIT_OBJECT_0,
@@ -166,9 +168,41 @@ fn wait(process: OwnedHandle) -> io::Result<u32> {
     }
 }
 
+pub(super) fn launch_elevated(exe: &Path, args: &str) -> io::Result<u32> {
+    let runner = system_dir().join(POWERSHELL);
+    let mut command = Command::new(&runner);
+    command
+        .current_dir(system_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", START])
+        .env("DOPAMINE_UNINSTALL_EXE", exe)
+        .env("DOPAMINE_UNINSTALL_ARGS", args);
+    let mut child = match command.spawn() {
+        Err(error) if error.raw_os_error() == Some(ERROR_DIRECTORY as i32) => {
+            let parent = runner
+                .parent()
+                .ok_or_else(|| io::Error::other("Missing PowerShell directory."))?;
+            command.current_dir(parent).spawn()?
+        }
+        result => result?,
+    };
+    let status = child.wait().map_err(|error| {
+        io::Error::other(format!("Could not verify uninstaller exit · {error}"))
+    })?;
+    Ok(status.code().map_or(1, |code| code as u32))
+}
+
 pub(super) fn launch(exe: &Path, args: &str) -> io::Result<u32> {
-    let token = crate::desktop::standard_user_token()
-        .map_err(|error| io::Error::other(format!("Windows desktop · {error}")))?;
+    let token = match crate::desktop::standard_user_token() {
+        Ok(token) => token,
+        Err(_) if crate::desktop::shell_is_same_elevated_user() => {
+            return launch_elevated(exe, args);
+        }
+        Err(error) => return Err(io::Error::other(format!("Windows desktop · {error}"))),
+    };
     let runner = system_dir().join(POWERSHELL);
     let block = environment(exe, args);
     let process = start_helper(|method| spawn(&token, &runner, &block, method)).map_err(
@@ -233,6 +267,29 @@ mod tests {
     #[test]
     fn real_desktop_token_launches_a_standard_user_probe() -> io::Result<()> {
         assert_eq!(launch(&system_dir().join(POWERSHELL), PROBE)?, 37);
+        Ok(())
+    }
+
+    #[test]
+    fn current_token_launch_clears_env_and_propagates_exit_code() -> io::Result<()> {
+        let expect_admin = if crate::scanner::is_process_elevated() {
+            "$true"
+        } else {
+            "$false"
+        };
+        let probe = format!(
+            concat!(
+                r#"-NoProfile -NonInteractive -WindowStyle Hidden -Command ""#,
+                "$who = [Security.Principal.WindowsIdentity]::GetCurrent(); ",
+                "$user = [Security.Principal.WindowsPrincipal]::new($who); ",
+                "$isAdmin = $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ",
+                "if ($isAdmin -ne {expect_admin}) {{ exit 2 }}; ",
+                "if ($env:DOPAMINE_UNINSTALL_EXE -or $env:DOPAMINE_UNINSTALL_ARGS) {{ exit 3 }}; ",
+                r#"exit 41""#,
+            ),
+            expect_admin = expect_admin,
+        );
+        assert_eq!(launch_elevated(&system_dir().join(POWERSHELL), &probe)?, 41);
         Ok(())
     }
 
